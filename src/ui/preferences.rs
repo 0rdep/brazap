@@ -591,7 +591,6 @@ fn set_retention(settings: &mut Settings, kind: &str, days: u32) {
         "Videos" => retention.videos = days,
         "Stickers" => retention.stickers = days,
         "Audio" => retention.audio = days,
-        "Files" => retention.files = days,
         _ => {}
     }
 }
@@ -909,7 +908,6 @@ pub(super) fn view(s: &State) -> El {
                 ("Videos", retention.videos),
                 ("Stickers", retention.stickers),
                 ("Audio", retention.audio),
-                ("Files", retention.files),
             ] {
                 let mut options = row().gap(8.0).flex_wrap();
                 for option in crate::settings::RETENTION_CHOICES {
@@ -927,7 +925,7 @@ pub(super) fn view(s: &State) -> El {
             }
             body = body.child(
                 label(
-                    super::locale::tr("Messages, chat history and their original data are always kept. Removed media is downloaded again when you open it, as long as WhatsApp or your phone still has it."),
+                    super::locale::tr("Messages, chat history and their original data are always kept. Removed media is downloaded again when you open it, as long as WhatsApp or your phone still has it. Files are not kept on this device: you choose where to save each one when you download it."),
                     11.0,
                     MUTED,
                 )

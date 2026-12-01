@@ -85,7 +85,6 @@ pub struct RetentionSettings {
     pub videos: u32,
     pub stickers: u32,
     pub audio: u32,
-    pub files: u32,
 }
 impl Default for RetentionSettings {
     fn default() -> Self {
@@ -94,19 +93,18 @@ impl Default for RetentionSettings {
             videos: 7,
             stickers: 0,
             audio: 0,
-            files: 0,
         }
     }
 }
 impl RetentionSettings {
     /// Message kinds (as stored in `payload.kind`) with their retention in days.
-    pub fn by_kind(&self) -> [(&'static str, u32); 5] {
+    /// Documents are absent: they are never kept.
+    pub fn by_kind(&self) -> [(&'static str, u32); 4] {
         [
             ("image", self.photos),
             ("video", self.videos),
             ("sticker", self.stickers),
             ("audio", self.audio),
-            ("file", self.files),
         ]
     }
 }

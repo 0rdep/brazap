@@ -874,7 +874,7 @@
   "3 months": "3 months",
   "Custom": "Custom",
   "Choose how long downloaded media stays on this device after you last opened it.": "Choose how long downloaded media stays on this device after you last opened it.",
-  "Messages, chat history and their original data are always kept. Removed media is downloaded again when you open it, as long as WhatsApp or your phone still has it.": "Messages, chat history and their original data are always kept. Removed media is downloaded again when you open it, as long as WhatsApp or your phone still has it.",
+  "Messages, chat history and their original data are always kept. Removed media is downloaded again when you open it, as long as WhatsApp or your phone still has it. Files are not kept on this device: you choose where to save each one when you download it.": "Messages, chat history and their original data are always kept. Removed media is downloaded again when you open it, as long as WhatsApp or your phone still has it. Files are not kept on this device: you choose where to save each one when you download it.",
   "Database {size} · {free} can be released": "Database {size} · {free} can be released",
   "@me": "@me",
   "history": "original history",

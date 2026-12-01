@@ -11,7 +11,7 @@ use diesel::{
     prelude::*,
     sql_types::{BigInt, Binary, Text},
 };
-use whatsapp_rust::{download::Downloadable, prelude::wa, waproto::buffa::Message as ProtoMessage};
+use whatsapp_rust::{prelude::wa, waproto::buffa::Message as ProtoMessage};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// `accessed_at` is refreshed at most this often, so reading media stays cheap.
@@ -41,19 +41,7 @@ pub struct EvictionReport {
 /// needs: the decryption key and a CDN reference.
 fn redownloadable(message: &wa::Message) -> bool {
     let base = crate::content::media_message(message);
-    let media: Option<&dyn Downloadable> = if let Some(m) = base.image_message.as_option() {
-        Some(m)
-    } else if let Some(m) = base.video_message.as_option() {
-        Some(m)
-    } else if let Some(m) = base.document_message.as_option() {
-        Some(m)
-    } else if let Some(m) = base.audio_message.as_option() {
-        Some(m)
-    } else if let Some(m) = base.sticker_message.as_option() {
-        Some(m)
-    } else {
-        None
-    };
+    let media = crate::content::downloadable(&base);
     media.is_some_and(|media| {
         media.media_key().is_some_and(|key| !key.is_empty())
             && (media.direct_path().is_some_and(|path| !path.is_empty())
@@ -70,11 +58,15 @@ impl Archive {
         let account = self.account as i64;
         let identities = self.identities().await?;
         let mut report = EvictionReport::default();
-        for (kind, days) in retention.by_kind() {
-            if days == 0 {
+        // Documents are no longer kept: those an earlier version stored go on the next pass.
+        let kinds = retention
+            .by_kind()
+            .into_iter()
+            .map(|(kind, days)| (kind, (days > 0).then(|| now_ms - i64::from(days) * DAY_MS)));
+        for (kind, cutoff) in kinds.chain([("file", Some(i64::MAX))]) {
+            let Some(cutoff) = cutoff else {
                 continue;
-            }
-            let cutoff = now_ms - i64::from(days) * DAY_MS;
+            };
             let candidates: Vec<Candidate> = self
                 .sql()
                 .read(move |conn| {

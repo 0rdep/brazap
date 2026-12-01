@@ -49,8 +49,12 @@ server is opt-in: disabled by default (Settings → MCP or `BRAZAP_MCP=1`).
 
 - Store all durable WhatsApp data in SQLite: authentication and device state,
   cryptographic sessions, chats, contacts, groups, message history, receipts,
-  attachment metadata, and retained media, file, and sticker bytes. Store binary
-  content as BLOBs; external files must not be the sole persistent copy.
+  attachment metadata, and retained photo, video, audio, and sticker bytes. Store
+  binary content as BLOBs; external files must not be the sole persistent copy.
+- Documents (`file` messages) are never kept in SQLite: sending one uploads it
+  from the user's file, and downloading streams it into a path the user chooses.
+  Media larger than `media_recovery::KEEP_LIMIT` streams the same way and is not
+  kept. Uploads stream from an encrypted temporary file, with no Brazap size cap.
 - Reuse whatsapp-rust's SQLite backend for its authentication and protocol
   state. Keep application-owned tables and migrations separate from the
   library-managed schema, even when they share a database file.
@@ -71,7 +75,7 @@ server is opt-in: disabled by default (Settings → MCP or `BRAZAP_MCP=1`).
   rebuildable from those rows) is overlaid on reads and in search. Never rewrite
   an original's payload or `encoded` with edited text.
 - Downloaded media follows the per-type retention settings (Settings → Storage;
-  defaults: videos 1 week, photos 1 month, stickers/audio/files never). Retention
+  defaults: videos 1 week, photos 1 month, stickers/audio never). Retention
   is measured from the last open (`brazap_media_usage`), only removes media that
   can be downloaded again from the retained message, skips locked chats and unsent
   uploads, and never removes messages. Videos download when played, not on open.

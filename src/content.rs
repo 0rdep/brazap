@@ -840,6 +840,25 @@ pub(crate) fn quotable(message: &wa::Message) -> Cow<'_, wa::Message> {
     Cow::Owned(copy)
 }
 
+/// The attachment a `media_message` result carries, in the order downloads look for it.
+pub(crate) fn downloadable(
+    base: &wa::Message,
+) -> Option<&dyn whatsapp_rust::download::Downloadable> {
+    if let Some(m) = base.image_message.as_option() {
+        Some(m)
+    } else if let Some(m) = base.video_message.as_option() {
+        Some(m)
+    } else if let Some(m) = base.document_message.as_option() {
+        Some(m)
+    } else if let Some(m) = base.audio_message.as_option() {
+        Some(m)
+    } else if let Some(m) = base.sticker_message.as_option() {
+        Some(m)
+    } else {
+        None
+    }
+}
+
 /// Expose media from business-message headers through the same download/cache path.
 pub fn media_message(message: &wa::Message) -> Cow<'_, wa::Message> {
     if let Cow::Owned(inner) = unwrap_audio_sticker(message) {

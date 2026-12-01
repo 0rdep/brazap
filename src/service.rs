@@ -1665,11 +1665,8 @@ impl Service {
         let metadata = tokio::fs::metadata(path)
             .await
             .context("Cannot open attachment")?;
-        ensure!(
-            metadata.is_file() && metadata.len() <= 64 * 1024 * 1024,
-            "Choose a file smaller than 64 MiB"
-        );
-        let bytes = tokio::fs::read(path).await?;
+        ensure!(metadata.is_file(), "Choose a file to attach");
+        let length = metadata.len();
         let name = path
             .file_name()
             .context("Missing file name")?
@@ -1745,8 +1742,14 @@ impl Service {
                 Ok(message)
             }
         };
-        let media = (!view_once).then(|| bytes.clone());
-        let mut pending = not_uploaded(&kind, &mime, &caption, &name, bytes.len());
+        // Photos, videos, audio and stickers are kept to view again. Documents are not;
+        // like media too large to keep, they download again when saved.
+        let media = if !view_once && kind != "file" && length <= crate::media_recovery::KEEP_LIMIT {
+            Some(tokio::fs::read(path).await?)
+        } else {
+            None
+        };
+        let mut pending = not_uploaded(&kind, &mime, &caption, &name, length);
         crate::content::tag_caption(&mut pending, mentions.clone(), mention_everyone);
         if let Some(album) = &album {
             crate::content::join_album(&mut pending, &chat, album);
@@ -1760,10 +1763,8 @@ impl Service {
         if let Some(early) = early {
             let _ = early.send(staged.clone());
         }
-        let uploaded = client
-            .upload(bytes, media_type, Default::default())
+        let uploaded = upload_file(&client, path.to_owned(), media_type)
             .await
-            .map_err(anyhow::Error::from)
             .and_then(build);
         self.send_uploaded(client, staged, uploaded, turn).await
     }
@@ -1993,21 +1994,13 @@ impl Service {
         }
         let client = self.connected().await?;
         let base = crate::content::media_message(&proto);
-        let downloadable: &dyn whatsapp_rust::download::Downloadable =
-            if let Some(m) = base.image_message.as_option() {
-                m
-            } else if let Some(m) = base.video_message.as_option() {
-                m
-            } else if let Some(m) = base.document_message.as_option() {
-                m
-            } else if let Some(m) = base.audio_message.as_option() {
-                m
-            } else if let Some(m) = base.sticker_message.as_option() {
-                m
-            } else {
-                bail!("Message has no downloadable attachment")
-            };
+        let downloadable = crate::content::downloadable(&base)
+            .context("Message has no downloadable attachment")?;
         let bytes = crate::media_recovery::download(&client, message, downloadable).await?;
+        // Documents are saved where the user chooses, never kept.
+        if base.document_message.is_set() {
+            return Ok(bytes);
+        }
         self.archive.put_media(message, bytes.clone()).await?;
         self.changed();
         Ok(bytes)
@@ -2035,6 +2028,39 @@ impl Service {
             "{}".into(),
         )
         .view;
+        let base = crate::content::media_message(&proto);
+        // Documents and media too large to keep stream straight into the file.
+        let streamed = base.document_message.is_set()
+            || crate::content::downloadable(&base)
+                .and_then(|media| media.file_length())
+                .is_some_and(|length| length > crate::media_recovery::KEEP_LIMIT);
+        if streamed && !self.config.demo {
+            self.archive.allow_chat(&view.chat).await?;
+            ensure!(
+                view.kind != "view_once" && !proto.is_view_once(),
+                crate::content::VIEW_ONCE_LOCKED
+            );
+            // A document kept by an earlier version is still served from SQLite.
+            if let Some(bytes) = self
+                .archive
+                .media(view.chat.clone(), view.sender.clone(), view.id.clone())
+                .await?
+            {
+                tokio::fs::write(path, bytes).await?;
+                return Ok(());
+            }
+            let client = self.connected().await?;
+            let media = crate::content::downloadable(&base)
+                .context("Message has no downloadable attachment")?;
+            return crate::media_recovery::download_to_file(
+                &client,
+                &view,
+                media,
+                Path::new(&path),
+            )
+            .await;
+        }
+        drop(base);
         let bytes = self.download_media(&view, proto).await?;
         tokio::fs::write(path, bytes).await?;
         Ok(())
@@ -2333,11 +2359,52 @@ pub(crate) async fn ingest_history(archive: &Archive, history: &wa::HistorySync)
     Ok(())
 }
 
+/// Encrypts a file into a temporary file and uploads it from there, so memory stays flat
+/// whatever the file's size.
+async fn upload_file(
+    client: &Client,
+    path: std::path::PathBuf,
+    media_type: whatsapp_rust::download::MediaType,
+) -> Result<whatsapp_rust::upload::UploadResponse> {
+    let (encrypted, info) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let source =
+            std::io::BufReader::new(std::fs::File::open(&path).context("Cannot open attachment")?);
+        let mut writer = std::io::BufWriter::new(tempfile::tempfile()?);
+        let info = whatsapp_rust::wacore::upload::encrypt_media_streaming(
+            source,
+            &mut writer,
+            media_type,
+        )?;
+        let file = writer.into_inner().map_err(|error| error.into_error())?;
+        let len = file.metadata()?.len();
+        Ok((Encrypted { file, len }, info))
+    })
+    .await??;
+    Ok(client.upload_stream(encrypted, info, media_type).await?)
+}
+
+struct Encrypted {
+    file: std::fs::File,
+    len: u64,
+}
+
+impl whatsapp_rust::wacore::upload::UploadSource for Encrypted {
+    fn len(&self) -> u64 {
+        self.len
+    }
+    fn reader_from(&self, offset: u64) -> std::io::Result<Box<dyn Read + Send>> {
+        use std::io::Seek;
+        let mut file = self.file.try_clone()?;
+        file.seek(std::io::SeekFrom::Start(offset))?;
+        Ok(Box::new(std::io::BufReader::new(file)))
+    }
+}
+
 /// The message a media send shows as sending while it uploads: its kind, type, caption
 /// and size, without a location yet. The upload's message replaces it when it is sent.
-fn not_uploaded(kind: &str, mime: &str, caption: &str, name: &str, length: usize) -> wa::Message {
+fn not_uploaded(kind: &str, mime: &str, caption: &str, name: &str, length: u64) -> wa::Message {
     let mut proto = wa::Message::default();
-    let length = Some(length as u64);
+    let length = Some(length);
     match kind {
         "image" => {
             let mut m = wa::message::ImageMessage::default();

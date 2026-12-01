@@ -13,7 +13,8 @@ use super::{Command, Section, State, locale, view::*};
 use crate::model::{Message, Phase};
 
 const MAX_FILES: usize = 20;
-const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// Videos up to this size are read to draw a poster before sending.
+const POSTER_SOURCE_BYTES: u64 = 64 * 1024 * 1024;
 
 pub(super) enum Source {
     File(PathBuf, bool),
@@ -154,10 +155,6 @@ fn prepare_file(source: Source) -> Result<Prepared> {
         "Folders cannot be attached. Choose files instead."
     );
     ensure!(metadata.len() > 0, "Empty files cannot be attached");
-    ensure!(
-        metadata.len() <= MAX_FILE_BYTES,
-        "Choose a file smaller than 64 MiB"
-    );
     let kind = classify(&path, document);
     // Decode only small, bounded previews, on the preparation worker. The
     // original file stays on disk and is read by the shared service at send time.
@@ -187,11 +184,9 @@ fn prepare_file(source: Source) -> Result<Prepared> {
 
 pub(super) async fn prepare(source: Source) -> Result<Prepared> {
     let mut prepared = tokio::task::spawn_blocking(move || prepare_file(source)).await??;
-    if prepared.kind == "video" {
+    if prepared.kind == "video" && prepared.size <= POSTER_SOURCE_BYTES {
         let bytes = tokio::fs::read(&prepared.path).await?;
-        if bytes.len() as u64 <= MAX_FILE_BYTES
-            && let Ok(Some(poster)) = crate::playback::poster(bytes).await
-        {
+        if let Ok(Some(poster)) = crate::playback::poster(bytes).await {
             prepared.pixels = image::load_from_memory(&poster)
                 .ok()
                 .map(|image| image.thumbnail(480, 320).into_rgba8());

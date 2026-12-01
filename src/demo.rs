@@ -616,10 +616,7 @@ impl Service {
         let meta = tokio::fs::metadata(path)
             .await
             .context("Cannot open attachment")?;
-        ensure!(
-            meta.is_file() && meta.len() <= 64 * 1024 * 1024,
-            "Choose a file smaller than 64 MiB"
-        );
+        ensure!(meta.is_file(), "Choose a file to attach");
         let bytes = tokio::fs::read(path).await?;
         let mime = mime_guess::from_path(path)
             .first_or_octet_stream()
