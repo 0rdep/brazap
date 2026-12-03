@@ -85,7 +85,7 @@ const PERSON: Icon = Icon {
     view: 24.0,
     body: r#"<circle cx="12" cy="8.5" r="3.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5 19.5c1.2-3.3 3.8-5 7-5s5.8 1.7 7 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
 };
-const BUSINESS: Icon = Icon {
+pub(super) const BUSINESS: Icon = Icon {
     name: "business-account",
     view: 24.0,
     body: r#"<path d="M4 9.5 5.5 4h13L20 9.5M4 9.5c0 1.7 1.3 2.8 2.7 2.8s2.6-1.1 2.6-2.8c0 1.7 1.2 2.8 2.7 2.8s2.7-1.1 2.7-2.8c0 1.7 1.2 2.8 2.6 2.8S20 11.2 20 9.5M5.5 12v8h13v-8M10 20v-4.5h4V20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>"#,
@@ -115,7 +115,7 @@ const CHECKS: Icon = Icon {
     view: 24.0,
     body: r#"<path d="m2 12 4 5L17 6m-6 9 2 2L23 6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
-const CLOCK: Icon = Icon {
+pub(super) const CLOCK: Icon = Icon {
     name: "sending",
     view: 24.0,
     body: r#"<circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 7v5l3 2" fill="none" stroke="currentColor" stroke-width="1.7"/>"#,
@@ -691,6 +691,16 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
     let chat = s.snapshot.current_chat.as_ref().filter(|c| c.jid == jid);
     let name = chat.map_or_else(|| super::locale::tr("Conversation"), sidebar::chat_title);
     let name = name.as_str();
+    // What WhatsApp shows under a contact's name: typing, online or last seen.
+    let status = s.snapshot.presence.as_ref().filter(|p| p.chat == jid);
+    let active = status.is_some_and(|p| p.online);
+    let presence = status.and_then(|p| match p.activity.as_str() {
+        "typing" => Some(super::locale::tr("typing…")),
+        "recording" => Some(super::locale::tr("recording audio…")),
+        _ if p.online => Some(super::locale::tr("online")),
+        _ => p.last_seen.map(super::times::last_seen),
+    });
+    let presence = presence.as_ref();
     let header = row()
         .w_full()
         .h(76.0)
@@ -709,31 +719,32 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
             chat.map_or(0, |c| c.photo_version),
             39.0,
         ))
-        .child(
-            col()
+        .child({
+            // A person's number is in their details; like WhatsApp, the header only says
+            // when they are online, typing or were last seen.
+            let subtitle = match (chat, presence) {
+                (_, Some(presence)) => Some(presence.clone()),
+                // A community's group names its community, as WhatsApp does.
+                (Some(c), _) if !c.community_name.is_empty() => Some(c.community_name.clone()),
+                _ => match sidebar::ChatKind::of_jid(jid) {
+                    sidebar::ChatKind::Groups => Some("Group conversation"),
+                    sidebar::ChatKind::Channels => Some("Channel"),
+                    sidebar::ChatKind::Lists => Some("Broadcast list"),
+                    _ => None,
+                }
+                .map(super::locale::tr),
+            };
+            let mut names = col()
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(4.0)
-                .child(title(name, 16.0).truncate())
-                .child(
-                    label(
-                        match chat {
-                            Some(c) if !c.phone.is_empty() => c.phone.clone(),
-                            // A community's group names its community, as WhatsApp does.
-                            Some(c) if !c.community_name.is_empty() => c.community_name.clone(),
-                            _ => super::locale::tr(match sidebar::ChatKind::of_jid(jid) {
-                                sidebar::ChatKind::Groups => "Group conversation",
-                                sidebar::ChatKind::Channels => "Channel",
-                                sidebar::ChatKind::Lists => "Broadcast list",
-                                _ => "Private conversation",
-                            }),
-                        },
-                        11.0,
-                        MUTED,
-                    )
-                    .truncate(),
-                ),
-        );
+                .child(title(name, 16.0).truncate());
+            if let Some(subtitle) = subtitle {
+                names = names
+                    .child(label(subtitle, 11.0, if active { MINT } else { MUTED }).truncate());
+            }
+            names
+        });
     let header = if jid.ends_with("@g.us") {
         header
     } else {

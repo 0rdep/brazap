@@ -629,6 +629,9 @@ pub struct Snapshot {
     /// The voice transcription engine: model download and availability.
     #[serde(default)]
     pub transcription: crate::transcription::Engine,
+    /// The selected private chat's presence, once WhatsApp has reported it.
+    #[serde(default)]
+    pub presence: Option<ChatPresence>,
 }
 
 pub fn now() -> i64 {
@@ -639,4 +642,62 @@ pub fn now() -> i64 {
 pub struct MediaPage {
     pub items: Vec<Message>,
     pub next: Option<MessageCursor>,
+}
+
+/// What a private chat's contact is doing, as WhatsApp shows under their name: online, when
+/// they were last seen (when they share it) and whether they are typing or recording.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChatPresence {
+    pub chat: String,
+    pub online: bool,
+    /// Unix seconds; absent while online or when they hide it.
+    #[serde(default)]
+    pub last_seen: Option<i64>,
+    /// "typing", "recording" or empty.
+    #[serde(default)]
+    pub activity: String,
+}
+
+/// A WhatsApp Business account's public profile and the start of its catalog.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BusinessProfile {
+    pub description: String,
+    pub categories: Vec<String>,
+    pub address: String,
+    pub email: String,
+    pub websites: Vec<String>,
+    /// The IANA time zone its hours are in, such as `America/Sao_Paulo`.
+    pub timezone: String,
+    /// Opening hours, one entry per day and range; days without one are closed.
+    pub hours: Vec<BusinessHours>,
+    pub products: Vec<BusinessProduct>,
+    /// Its catalog has more products than `products`.
+    pub more_products: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BusinessHours {
+    /// 0 is Sunday.
+    pub day: u8,
+    /// "open_24h", "specific_hours", "appointment_only" or another WhatsApp value.
+    pub mode: String,
+    /// Minutes past midnight, for "specific_hours".
+    pub open: Option<u32>,
+    pub close: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BusinessProduct {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    /// Thousandths of the currency's unit.
+    pub price_1000: Option<i64>,
+    pub currency: String,
+    pub url: String,
+    /// The catalog's thumbnail address. The desktop asks the service for it by product id.
+    pub image: String,
 }

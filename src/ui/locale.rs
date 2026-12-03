@@ -38,6 +38,11 @@ pub(crate) fn in_language(value: &str, language: &str) -> String {
         .unwrap_or_else(|| value.into())
 }
 
+/// The interface language: "en", "pt-BR" or "es".
+pub(super) fn language() -> String {
+    APPEARANCE.with(|settings| settings.borrow().language.clone())
+}
+
 pub(super) fn has_key(key: &str) -> bool {
     catalog("en").contains_key(key)
 }

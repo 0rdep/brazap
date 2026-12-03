@@ -77,3 +77,21 @@ fn full_date(date: NaiveDate) -> String {
         ],
     )
 }
+
+/// "last seen today at 14:32", as WhatsApp words it under a contact's name.
+pub(super) fn last_seen(timestamp: i64) -> String {
+    let (Some(date), time) = (day(timestamp), super::view::clock(timestamp)) else {
+        return String::new();
+    };
+    let today = Local::now().date_naive();
+    if date == today {
+        locale::format("last seen today at {time}", &[("time", time)])
+    } else if Some(date) == today.pred_opt() {
+        locale::format("last seen yesterday at {time}", &[("time", time)])
+    } else {
+        locale::format(
+            "last seen {date} at {time}",
+            &[("date", chat_date(timestamp)), ("time", time)],
+        )
+    }
+}

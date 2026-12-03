@@ -1,6 +1,7 @@
 pub mod assets;
 #[cfg(feature = "desktop")]
 pub mod badge;
+pub(crate) mod business;
 pub mod calling;
 pub mod calls;
 pub mod chat;
@@ -30,6 +31,7 @@ pub(crate) mod outbox;
 pub mod phone_links;
 #[cfg(feature = "desktop")]
 pub(crate) mod playback;
+pub(crate) mod presence;
 pub(crate) mod read_state;
 #[cfg(feature = "desktop")]
 pub(crate) mod recording;

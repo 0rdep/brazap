@@ -104,6 +104,8 @@ pub(super) struct Upload {
     pub mention_everyone: bool,
     /// Sent as an item of the batch's album.
     pub album: bool,
+    /// The message this answers; only the batch's first item carries it.
+    pub reply: Option<crate::model::MessageCursor>,
 }
 
 fn classify(path: &std::path::Path, document: bool) -> &'static str {
@@ -493,6 +495,11 @@ impl State {
                 self.outgoing_text(&super::mentions::caption_key(id), &text),
             );
         }
+        let reply = self
+            .reply
+            .as_ref()
+            .filter(|r| self.attachments.as_ref().is_some_and(|p| p.chat == r.chat))
+            .map(Message::cursor);
         let Some(panel) = &mut self.attachments else {
             return;
         };
@@ -526,6 +533,11 @@ impl State {
                 mentions: mentions.into_iter().map(|m| m.jid).collect(),
                 mention_everyone,
                 album: album && matches!(prepared.kind, "image" | "video"),
+                reply: if uploads.is_empty() {
+                    reply.clone()
+                } else {
+                    None
+                },
             });
         }
         panel.total = uploads.len();
@@ -542,6 +554,9 @@ impl State {
             panel.sending = true;
             self.busy = true;
             self.picker.open = false;
+            if reply.is_some() {
+                self.reply = None;
+            }
         }
     }
 

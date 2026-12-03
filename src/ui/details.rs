@@ -19,6 +19,68 @@ const ARCHIVE: Icon = Icon {
     body: r#"<rect x="3" y="3" width="18" height="5" rx="1" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5 8v13h14V8m-10 4h6" fill="none" stroke="currentColor" stroke-width="1.6"/>"#,
 };
 
+const LINK: Icon = Icon {
+    name: "shared-link",
+    view: 24.0,
+    body: r#"<path d="M10 14a4.5 4.5 0 0 0 6.4 0l3.2-3.2a4.5 4.5 0 0 0-6.4-6.4L11.6 6M14 10a4.5 4.5 0 0 0-6.4 0l-3.2 3.2a4.5 4.5 0 0 0 6.4 6.4l1.6-1.6" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
+};
+
+/// A message's link in the Links tab: its preview's title, the address and when it was sent.
+fn link_row(message: &crate::model::Message) -> Option<El> {
+    let url = crate::links::detect(&message.text)
+        .into_iter()
+        .map(|(_, url)| url)
+        .next()
+        .or_else(|| {
+            message
+                .link_preview
+                .as_ref()
+                .map(|preview| preview.url.clone())
+                .filter(|url| !url.is_empty())
+        })?;
+    let heading = message
+        .link_preview
+        .as_ref()
+        .map(|preview| preview.title.trim())
+        .filter(|title| !title.is_empty())
+        .unwrap_or(&url)
+        .to_owned();
+    let open = url.clone();
+    Some(
+        row()
+            .key(format!("gallery-link-{}-{}", message.sender, message.id))
+            .w_full()
+            .gap(12.0)
+            .center_y()
+            .padding(12.0)
+            .radius(11.0)
+            .fill(Color::WHITE.alpha(0.035))
+            .hover(Color::WHITE.alpha(0.06))
+            .role("link")
+            .label(heading.clone())
+            .help(url.clone())
+            .on_press_tx(move |s: &mut State, tx| {
+                if let Err(error) = tx.open_url(&open) {
+                    s.error = Some(error.to_string());
+                }
+            })
+            .child(icon(&LINK, 20.0).color(MINT))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(label(heading, 12.0, INK).truncate())
+                    .child(label(url, 11.0, MINT).truncate())
+                    .child(label(
+                        super::times::chat_date(message.timestamp),
+                        10.0,
+                        MUTED,
+                    )),
+            ),
+    )
+}
+
 fn copy_row(value: &str, description: &str) -> El {
     let copy = value.to_owned();
     row()
@@ -144,8 +206,18 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
     if let Some(error) = &s.error {
         body = body.child(label(super::locale::tr(error), 12.0, INK).wrap());
     }
+    if let Some((jid, Some(profile))) = &s.business
+        && jid == &chat.jid
+    {
+        body = body.child(super::business::section(s, jid, profile));
+    }
     let mut tabs = row().gap(8.0);
-    for (kind, name) in [("media", "Media"), ("files", "Files"), ("audio", "Audio")] {
+    for (kind, name) in [
+        ("media", "Media"),
+        ("links", "Links"),
+        ("files", "Files"),
+        ("audio", "Audio"),
+    ] {
         tabs = tabs.child(
             el().grow(1.0)
                 .h(34.0)
@@ -247,6 +319,12 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
         );
     } else {
         for message in &s.gallery {
+            if s.gallery_kind == "links" {
+                if let Some(row) = link_row(message) {
+                    gallery = gallery.child(row);
+                }
+                continue;
+            }
             let download = message.clone();
             if message.kind == "audio" {
                 gallery = gallery.child(

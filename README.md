@@ -90,7 +90,7 @@ WhatsApp messages, so confirm with the user before sending anything.
 | | What you can do |
 | --- | --- |
 | **Native desktop** | Dark surfaces, smooth transitions, a resizable sidebar and a compact navigation rail. Built with [Rune](https://github.com/anomalyco/rune). |
-| **Conversations** | Separate screens for private chats, groups, communities (with each community's groups and announcements), channels and broadcast lists. WhatsApp text formatting (bold, italic, strikethrough, monospace, code and quotes), styled as you type, `@` mentions of group members or `@all`, photo and video albums, stickers with sound, quoted replies, tagged people with clickable profiles in groups, emoji reactions, editing your recent texts and captions, multi-message forwarding, delivery/read indicators and day separators. |
+| **Conversations** | Separate screens for private chats, groups, communities (with each community's groups and announcements), channels and broadcast lists. WhatsApp text formatting (bold, italic, strikethrough, monospace, code and quotes), styled as you type, `@` mentions of group members or `@all`, photo and video albums, stickers with sound, quoted replies, tagged people with clickable profiles in groups, emoji reactions, editing your recent texts and captions, multi-message forwarding, delivery/read indicators and day separators. The chat header shows when a contact is online, typing or was last seen, and a business contact's details show its description, category, address, opening hours, email, websites and catalog. |
 | **Links** | Click URLs to open your default browser. Preview cards show titles, descriptions and thumbnails supplied with WhatsApp messages. |
 | **Status** | A dedicated Status tab with a story viewer, private text and emoji replies, automatic progression, pause and previous/next controls. Unread statuses add a clickable ring to chat avatars. The Status pane lists every kept update as a conversation with authors and times; statuses stay past their 24-hour expiry, and their media follows the storage retention settings. Viewed state is stored locally. |
 | **Media** | Inline image previews, video playback, voice recording with pause, resume, local preview, waveform and timer, voice-note playback speed, clipboard image/file pasting with previews and emoji captions, files and animated WebP stickers. Right-click messages to copy text, images, or audio/video files. |
@@ -184,7 +184,7 @@ On macOS, use `/Applications/Brazap.app/Contents/MacOS/brazap` as `command`; wit
 | `search`, `read_messages`, `sticker_catalog` | `forward_messages`, `send_attachment`, `send_album` |
 | `get_current_call` | `start_call`, `answer_call`, `end_call`, `mute_call`, `camera_call` |
 | `list_statuses`, `next_audio`, `transcribe_audio` | `view_status`, `reply_status` |
-| | `send_sticker`, `save_attachment`, `edit_message` |
+| `business_profile` | `send_sticker`, `save_attachment`, `edit_message` |
 
 `send_album` sends 2 to 100 photos and videos as one album, like the desktop does when you attach several. WhatsApp has no caption for an album itself: each item may carry its own, and the album's caption usually goes on the first.
 

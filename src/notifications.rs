@@ -90,6 +90,7 @@ impl Service {
         #[cfg(all(target_os = "windows", feature = "desktop"))]
         let focused = focused && crate::windows_integration::is_foreground(pid);
         self.sync_presence(focused).await;
+        self.watch_presence(chat.clone()).await;
         if let Some(chat) = chat {
             // Both checks resolve the chat's aliases; load them once per poll.
             let unread_on_screen = self

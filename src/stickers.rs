@@ -169,20 +169,30 @@ impl Archive {
 }
 
 impl Service {
+    async fn sync_sticker_lists(&self) -> Result<()> {
+        let client = self.connected().await?;
+        let report = client
+            .resync_app_state(
+                [whatsapp_rust::wacore::appstate::patch_decode::WAPatchName::RegularLow],
+                whatsapp_rust::AppStateResyncMode::Snapshot,
+            )
+            .await?;
+        ensure!(
+            report.all_synced(),
+            "WhatsApp could not finish syncing stickers"
+        );
+        Ok(())
+    }
+
     pub async fn sticker_catalog(&self, sync: bool) -> Result<Vec<Sticker>> {
         self.archive.index_saved_stickers().await?;
-        if sync && !self.config.demo {
-            let client = self.connected().await?;
-            let report = client
-                .resync_app_state(
-                    [whatsapp_rust::wacore::appstate::patch_decode::WAPatchName::RegularLow],
-                    whatsapp_rust::AppStateResyncMode::Snapshot,
-                )
-                .await?;
-            ensure!(
-                report.all_synced(),
-                "WhatsApp could not finish syncing stickers. Try again shortly."
-            );
+        // Stickers already saved stay usable when WhatsApp cannot sync them right now (offline,
+        // or an app-state collection whose snapshot no longer verifies).
+        if sync
+            && !self.config.demo
+            && let Err(error) = self.sync_sticker_lists().await
+        {
+            log::warn!("Stickers not synced with WhatsApp: {error:#}");
         }
         let account = self.archive.account as i64;
         let identities = self.archive.identities().await?;
@@ -249,35 +259,34 @@ impl Service {
         Ok(bytes)
     }
 
-    /// Sends a sticker; `id`, when given, is the id the interface already shows it with.
+    /// Sends a sticker; `id`, when given, is the id the interface already shows it with, and
+    /// `reply` the message it answers.
     pub async fn send_sticker(
         &self,
         chat: String,
         hash: String,
         id: Option<String>,
+        reply: Option<crate::model::MessageCursor>,
     ) -> Result<Message> {
         self.archive.allow_chat(&chat).await?;
         let id = id.map(crate::outbox::checked_id).transpose()?;
         let bytes = self.sticker_bytes(hash.clone()).await?;
-        if self.config.demo {
-            let stored = self.archive.stored_sticker(hash).await?;
-            return self
-                .demo_send_as(
-                    chat,
-                    wa::Message::decode_from_slice(&stored.encoded)?,
-                    Some(bytes),
-                    id,
-                )
-                .await;
-        }
-        let client = self.connected().await?;
         let stored = self.archive.stored_sticker(hash.clone()).await?;
         let mut proto = wa::Message::decode_from_slice(&stored.encoded)?;
+        // The saved sticker's context belongs to the message it came in; a reply gets its own.
         proto
             .sticker_message
             .as_option_mut()
             .context("Sticker is unavailable")?
             .context_info = MessageField::default();
+        if let Some(target) = &reply {
+            let quote = self.quote_context(&chat, target).await?;
+            crate::content::quote_into(&mut proto, &quote);
+        }
+        if self.config.demo {
+            return self.demo_send_as(chat, proto, Some(bytes), id).await;
+        }
+        let client = self.connected().await?;
         // The sticker shows as sending in the chat at once; its upload follows.
         let staged = self
             .stage_outgoing(&client, &chat.parse()?, &proto, Some(bytes.clone()), id)

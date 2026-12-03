@@ -50,6 +50,7 @@ pub struct Service {
     pub(crate) history_prefetch: crate::history_prefetch::Queue,
     pub(crate) history_lock: Mutex<()>,
     pub(crate) desktop: Mutex<crate::notifications::Desktop>,
+    pub(crate) presence: std::sync::Mutex<crate::presence::Watch>,
     media_jobs: std::sync::Mutex<std::collections::HashSet<String>>,
     /// Groups whose name was looked up this session, so each is asked for once.
     group_names: std::sync::Mutex<std::collections::HashSet<String>>,
@@ -136,6 +137,7 @@ impl Service {
             history_prefetch: Default::default(),
             history_lock: Mutex::new(()),
             desktop: Mutex::new(crate::notifications::Desktop::default()),
+            presence: Default::default(),
             media_jobs: std::sync::Mutex::new(std::collections::HashSet::new()),
             group_names: std::sync::Mutex::new(std::collections::HashSet::new()),
             region: std::sync::Mutex::new(None),
@@ -562,6 +564,12 @@ impl Service {
     }
 
     async fn on_event(self: &Arc<Self>, event: Arc<Event>, client: Arc<Client>) -> Result<()> {
+        // Presence and typing arrive constantly in busy groups. Only the private chat on
+        // screen is followed; the desktop's next poll shows it without a reload.
+        if matches!(&*event, Event::Presence(_) | Event::ChatPresence(_)) {
+            self.note_presence(&event);
+            return Ok(());
+        }
         // Thousands of these replay from app state on each start, each resolving the chat's
         // aliases and lock several times; none of them changes contacts, LID mappings or locks,
         // so one identity view serves the whole event.
@@ -1267,11 +1275,7 @@ impl Service {
                 )
                 .await?;
         }
-        // Brazap shows neither presence nor typing, and they arrive constantly
-        // in busy groups; a revision bump would make the UI reload for nothing.
-        if !matches!(&*event, Event::Presence(_) | Event::ChatPresence(_)) {
-            self.changed();
-        }
+        self.changed();
         Ok(())
     }
 
@@ -1308,6 +1312,9 @@ impl Service {
             .as_ref()
             .and_then(|jid| all_chats.iter().find(|c| &c.jid == jid).cloned());
         let chats = all_chats;
+        let presence = current_chat
+            .as_ref()
+            .and_then(|chat| self.chat_presence(&chat.jid));
         Ok(Snapshot {
             statuses: self.archive.statuses().await?,
             updates: self.updates.read().await.clone(),
@@ -1323,6 +1330,7 @@ impl Service {
             region: self.account_region().await,
             favorite_stickers: self.favorite_sticker_hashes().await.unwrap_or_default(),
             transcription: self.transcription_engine().await,
+            presence,
         })
     }
 
@@ -1423,26 +1431,9 @@ impl Service {
             "Voice recording must be Ogg Opus audio"
         );
         let jid: whatsapp_rust::Jid = upload.chat.parse()?;
-        let context = if let Some(target) = &upload.reply_to {
-            let original = self
-                .archive
-                .raw_message(
-                    upload.chat.clone(),
-                    target.sender.clone(),
-                    target.id.clone(),
-                )
-                .await?;
-            Some(
-                whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info(
-                    target.id.clone(),
-                    &self.author(&target.sender).await?,
-                    &jid,
-                    &jid,
-                    &crate::content::quotable(&original),
-                ),
-            )
-        } else {
-            None
+        let context = match &upload.reply_to {
+            Some(target) => Some(self.quote_context(&upload.chat, target).await?),
+            None => None,
         };
         if self.config.demo {
             let mut audio = wa::message::AudioMessage::default();
@@ -1553,6 +1544,7 @@ impl Service {
             mention_everyone,
             None,
             None,
+            None,
         )
         .await
     }
@@ -1606,6 +1598,7 @@ impl Service {
                     false,
                     item.mentions,
                     item.mention_everyone,
+                    None,
                     Some(album.clone()),
                     None,
                 )
@@ -1626,10 +1619,15 @@ impl Service {
         view_once: bool,
         mentions: Vec<String>,
         mention_everyone: bool,
+        reply: Option<crate::model::MessageCursor>,
         album: Option<String>,
         early: Option<tokio::sync::oneshot::Sender<Message>>,
     ) -> Result<Message> {
         self.archive.allow_chat(&chat).await?;
+        let quote = match &reply {
+            Some(target) => Some(self.quote_context(&chat, target).await?),
+            None => None,
+        };
         ensure!(caption.len() <= 65_536, "Message is too long");
         ensure!(
             album.is_none() || (matches!(kind.as_str(), "image" | "video") && !view_once),
@@ -1657,7 +1655,7 @@ impl Service {
         );
         if self.config.demo {
             return self
-                .demo_attachment(chat, path, kind, caption, view_once, album)
+                .demo_attachment(chat, path, kind, caption, view_once, quote, album)
                 .await;
         }
         let client = self.connected().await?;
@@ -1732,6 +1730,9 @@ impl Service {
             };
             let mut message = message;
             crate::content::tag_caption(&mut message, mentions.clone(), mention_everyone);
+            if let Some(quote) = &quote {
+                crate::content::quote_into(&mut message, quote);
+            }
             if let Some(album) = &album {
                 crate::content::join_album(&mut message, &chat, album);
             }
@@ -1751,6 +1752,9 @@ impl Service {
         };
         let mut pending = not_uploaded(&kind, &mime, &caption, &name, length);
         crate::content::tag_caption(&mut pending, mentions.clone(), mention_everyone);
+        if let Some(quote) = &quote {
+            crate::content::quote_into(&mut pending, quote);
+        }
         if let Some(album) = &album {
             crate::content::join_album(&mut pending, &chat, album);
         }

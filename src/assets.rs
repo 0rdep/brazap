@@ -46,6 +46,11 @@ pub enum AssetRequest {
         sender: String,
         id: String,
     },
+    /// A business catalog product's picture, by the product's id.
+    Product {
+        chat: String,
+        id: String,
+    },
 }
 
 impl AssetRequest {
@@ -58,6 +63,7 @@ impl AssetRequest {
             Self::Image { chat, sender, id } => format!("image:{chat}:{sender}:{id}"),
             // v2: earlier versions cached "no image" for previews with an uploaded image.
             Self::LinkPreview { chat, sender, id } => format!("link-v2:{chat}:{sender}:{id}"),
+            Self::Product { chat, id } => format!("product:{chat}:{id}"),
         }
     }
 }
@@ -75,17 +81,17 @@ impl Asset {
 }
 
 #[derive(QueryableByName)]
-struct CachedAsset {
+pub(crate) struct CachedAsset {
     #[diesel(sql_type=Text)]
-    mime: String,
+    pub(crate) mime: String,
     #[diesel(sql_type=Nullable<Binary>)]
-    data: Option<Vec<u8>>,
+    pub(crate) data: Option<Vec<u8>>,
     #[diesel(sql_type=BigInt)]
-    expires_at: i64,
+    pub(crate) expires_at: i64,
 }
 
 impl Archive {
-    async fn cached_asset(&self, key: String) -> Result<Option<CachedAsset>> {
+    pub(crate) async fn cached_asset(&self, key: String) -> Result<Option<CachedAsset>> {
         let account = self.account as i64;
         Ok(self
             .sql()
@@ -102,7 +108,7 @@ impl Archive {
             .await?)
     }
 
-    async fn cache_asset(
+    pub(crate) async fn cache_asset(
         &self,
         key: String,
         mime: String,
@@ -148,7 +154,8 @@ impl Service {
             AssetRequest::Avatar { jid, .. } | AssetRequest::Profile { jid } => Some(jid.as_str()),
             AssetRequest::Thumbnail { chat, .. }
             | AssetRequest::Image { chat, .. }
-            | AssetRequest::LinkPreview { chat, .. } => Some(chat.as_str()),
+            | AssetRequest::LinkPreview { chat, .. }
+            | AssetRequest::Product { chat, .. } => Some(chat.as_str()),
             AssetRequest::Sticker { .. } => None,
         };
         if let Some(jid) = jid {
@@ -250,6 +257,33 @@ impl Service {
                         None if retry => return Ok(None),
                         None => None,
                     },
+                }
+            }
+            AssetRequest::Product { chat, id } => {
+                let Some(url) = self.product_image(chat, id).await? else {
+                    return Ok(None);
+                };
+                let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+                    let agent: ureq::Agent = ureq::Agent::config_builder()
+                        .timeout_global(Some(Duration::from_secs(10)))
+                        .build()
+                        .into();
+                    Ok(agent
+                        .get(&url)
+                        .call()?
+                        .body_mut()
+                        .with_config()
+                        .limit(4 * 1024 * 1024)
+                        .read_to_vec()?)
+                })
+                .await?;
+                match bytes {
+                    Ok(bytes) => Some(resize(bytes, 240).await?),
+                    Err(error) => {
+                        // Offline or a passing failure: ask again next time the profile opens.
+                        log::debug!("Catalog picture unavailable: {error:#}");
+                        return Ok(None);
+                    }
                 }
             }
             AssetRequest::Sticker { hash } => {
@@ -535,7 +569,9 @@ impl Service {
         };
         let ttl = if matches!(
             request,
-            AssetRequest::Avatar { .. } | AssetRequest::Profile { .. }
+            AssetRequest::Avatar { .. }
+                | AssetRequest::Profile { .. }
+                | AssetRequest::Product { .. }
         ) {
             24 * 3600
         } else {

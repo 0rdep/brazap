@@ -276,6 +276,30 @@ pub fn tag_caption(message: &mut wa::Message, mentions: Vec<String>, everyone: b
     *context = whatsapp_rust::waproto::buffa::MessageField::some(info);
 }
 
+/// Makes a media message answer another: `quote` (from a reply's quote context) goes into
+/// its context, beside any mentions its caption carries.
+pub(crate) fn quote_into(message: &mut wa::Message, quote: &wa::ContextInfo) {
+    let context = if let Some(m) = message.image_message.as_option_mut() {
+        &mut m.context_info
+    } else if let Some(m) = message.video_message.as_option_mut() {
+        &mut m.context_info
+    } else if let Some(m) = message.document_message.as_option_mut() {
+        &mut m.context_info
+    } else if let Some(m) = message.audio_message.as_option_mut() {
+        &mut m.context_info
+    } else if let Some(m) = message.sticker_message.as_option_mut() {
+        &mut m.context_info
+    } else {
+        return;
+    };
+    let mut info = context.as_option().cloned().unwrap_or_default();
+    info.stanza_id = quote.stanza_id.clone();
+    info.participant = quote.participant.clone();
+    info.remote_jid = quote.remote_jid.clone();
+    info.quoted_message = quote.quoted_message.clone();
+    *context = whatsapp_rust::waproto::buffa::MessageField::some(info);
+}
+
 /// A sticker with sound arrives wrapped (`audioStickerMessage`), carrying its audio
 /// inside the sticker. Read it as the sticker it contains; the archive keeps the
 /// original protobuf.

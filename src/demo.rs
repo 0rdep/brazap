@@ -610,6 +610,7 @@ impl Service {
         kind: String,
         caption: String,
         view_once: bool,
+        quote: Option<wa::ContextInfo>,
         album: Option<String>,
     ) -> Result<Message> {
         let path = std::path::Path::new(&path);
@@ -661,6 +662,9 @@ impl Service {
                 proto.document_message = MessageField::some(m);
             }
             _ => anyhow::bail!("Unsupported attachment kind"),
+        }
+        if let Some(quote) = &quote {
+            crate::content::quote_into(&mut proto, quote);
         }
         if let Some(album) = &album {
             crate::content::join_album(&mut proto, &chat, album);

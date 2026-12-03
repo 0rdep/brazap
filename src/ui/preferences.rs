@@ -796,7 +796,7 @@ pub(super) fn view(s: &State) -> El {
                 .child(toggle(
                     s,
                     "Announce online presence",
-                    "Report this device as online while the app window is in use.",
+                    "Report this device as online while the app window is in use. WhatsApp only tells a device that is online when contacts are online or were last seen.",
                     p.privacy.show_online,
                     |p| p.privacy.show_online = !p.privacy.show_online,
                 ));

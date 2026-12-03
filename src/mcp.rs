@@ -38,7 +38,7 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
             "recent_emojis": service.archive.preference("recent_emojis".into()).await?.and_then(|value|serde_json::from_str::<Vec<String>>(&value).ok()).unwrap_or_default()
         })),
         "send_sticker" => Ok(
-            json!({"message": service.send_sticker(text_arg(&args,"chat")?.into(),text_arg(&args,"hash")?.into(),args.get("message_id").and_then(Value::as_str).map(str::to_owned)).await?}),
+            json!({"message": service.send_sticker(text_arg(&args,"chat")?.into(),text_arg(&args,"hash")?.into(),args.get("message_id").and_then(Value::as_str).map(str::to_owned),args.get("reply_to").filter(|v|!v.is_null()).map(|v|serde_json::from_value(v.clone())).transpose()?).await?}),
         ),
         "remember_emoji" => {
             let emoji = text_arg(&args, "emoji")?;
@@ -276,6 +276,9 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
             args.get("mentions").filter(|v|!v.is_null()).map(|v|serde_json::from_value(v.clone())).transpose()?.unwrap_or_default(),
             args.get("mention_everyone").and_then(Value::as_bool).unwrap_or(false),
         ).await?})),
+        "business_profile" => Ok(json!({"business": service
+            .business_profile(text_arg(&args, "chat")?.into())
+            .await?})),
         "group_members" => Ok(serde_json::to_value(
             service
                 .group_members(text_arg(&args, "chat")?.into())
@@ -354,6 +357,11 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                 .get("mention_everyone")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let reply = args
+                .get("reply_to")
+                .filter(|v| !v.is_null())
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()?;
             // The album opened by `start_album` this photo or video belongs to.
             let album = args.get("album").and_then(Value::as_str).map(str::to_owned);
             let early = args.get("early").and_then(Value::as_bool).unwrap_or(false);
@@ -368,6 +376,7 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                             view_once,
                             mentions,
                             everyone,
+                            reply,
                             album,
                             early.then_some(staged),
                         )
@@ -600,6 +609,13 @@ pub(crate) fn tools() -> Value {
             true,
         ),
         (
+            "business_profile",
+            "Read a WhatsApp Business contact's public profile: description, categories, address, opening hours (minutes past midnight, day 0 is Sunday, in its time zone), email, websites and the first products of its catalog. `business` is null when the contact is not a business.",
+            json!({"chat":{"type":"string"}}),
+            vec!["chat"],
+            true,
+        ),
+        (
             "group_members",
             "List a group's members who can be tagged with @: their JID, name and phone number.",
             json!({"chat":{"type":"string"}}),
@@ -672,7 +688,7 @@ pub(crate) fn tools() -> Value {
         (
             "send_attachment",
             "Upload and send a local file as an image, video, audio file, WebP sticker, or document. Captions are supported for images, videos, and documents. Images and videos can be sent view once: the recipient can open them only once, and Brazap keeps no copy and shows only a placeholder.",
-            json!({"chat":{"type":"string"},"path":{"type":"string"},"kind":{"type":"string","enum":["image","video","audio","sticker","file"]},"caption":{"type":"string"},"view_once":{"type":"boolean","description":"Send an image or video as view once; rejected for other kinds"}}),
+            json!({"chat":{"type":"string"},"path":{"type":"string"},"kind":{"type":"string","enum":["image","video","audio","sticker","file"]},"caption":{"type":"string"},"view_once":{"type":"boolean","description":"Send an image or video as view once; rejected for other kinds"},"reply_to":{"type":"object","description":"The message this answers, as read_messages returns it","properties":{"timestamp":{"type":"integer"},"id":{"type":"string"},"sender":{"type":"string"}},"required":["timestamp","id","sender"]}}),
             vec!["chat", "path", "kind"],
             false,
         ),
@@ -693,7 +709,7 @@ pub(crate) fn tools() -> Value {
         (
             "send_sticker",
             "Send a sticker from your WhatsApp sticker catalog.",
-            json!({"chat":{"type":"string"},"hash":{"type":"string"}}),
+            json!({"chat":{"type":"string"},"hash":{"type":"string"},"reply_to":{"type":"object","description":"The message this answers, as read_messages returns it","properties":{"timestamp":{"type":"integer"},"id":{"type":"string"},"sender":{"type":"string"}},"required":["timestamp","id","sender"]}}),
             vec!["chat", "hash"],
             false,
         ),

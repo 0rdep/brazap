@@ -3,6 +3,7 @@ mod animation;
 mod attachments;
 mod audio;
 mod background;
+mod business;
 mod calling;
 mod context_menu;
 mod details;
@@ -76,7 +77,7 @@ enum Command {
     /// A reaction (empty removes yours), shown at once and confirmed by the service.
     React(String, MessageCursor, String),
     /// Chat, sticker hash and the id its local copy shows under.
-    SendSticker(String, String, String),
+    SendSticker(String, String, String, Option<MessageCursor>),
     CopyMedia(u64, Message),
     /// Sticker work that takes seconds: the tool, its arguments and what to say when done.
     Sticker(&'static str, Value, &'static str),
@@ -95,6 +96,7 @@ enum Command {
     RememberEmoji(String),
     Jump(Message, u64),
     Gallery(String, String, Option<MessageCursor>),
+    Business(String),
     Prefetch(String, Vec<(String, String)>),
     Asset(String, AssetRequest),
     Video(u64, Message),
@@ -155,6 +157,10 @@ enum Event {
     Stickers(bool, Result<Value, String>),
     Jump(Message, u64, Result<MessagePage, String>),
     Gallery(String, String, Result<MediaPage, String>),
+    Business(
+        String,
+        Result<Option<crate::model::BusinessProfile>, String>,
+    ),
     Asset(String, Result<Option<Vec<u8>>, String>),
     Video(u64, Result<tempfile::TempPath, String>),
     Audio(u64, Result<tempfile::TempPath, String>),
@@ -277,6 +283,8 @@ pub(super) struct State {
     gallery_kind: String,
     gallery_next: Option<MessageCursor>,
     gallery_loading: bool,
+    /// The open chat details' business profile, by chat; `None` inside when it is not a business.
+    business: Option<(String, Option<crate::model::BusinessProfile>)>,
     media_menu: Option<(String, Message)>,
     detached: bool,
     show_archived: bool,
@@ -451,6 +459,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         gallery_kind: "media".into(),
         gallery_next: None,
         gallery_loading: false,
+        business: None,
         media_menu: None,
         detached: false,
         show_archived: false,
@@ -709,10 +718,10 @@ async fn worker(
                             emit(&events,&wake,Event::Done(result));
                         });continue;
                     }
-                    Some(Command::SendSticker(chat,hash,id))=>{
+                    Some(Command::SendSticker(chat,hash,id,reply))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let result=remote.call("send_sticker",json!({"chat":chat,"hash":hash,"message_id":id})).await
+                            let result=remote.call("send_sticker",json!({"chat":chat,"hash":hash,"message_id":id,"reply_to":reply})).await
                                 .and_then(|v|Ok(serde_json::from_value(v["message"].clone())?)).map_err(|e|format!("{e:#}"));
                             emit(&events,&wake,Event::Sent(id,result));
                         });continue;
@@ -787,6 +796,13 @@ async fn worker(
                         assets.spawn(async move {
                             let result=remote.call(name,args).await.map_err(|e|format!("{e:#}"));
                             emit(&events,&wake,Event::Call(result));
+                        });continue;
+                    }
+                    Some(Command::Business(chat))=>{
+                        let remote=remote.clone();let events=events.clone();let wake=wake.clone();
+                        assets.spawn(async move {
+                            let result=remote.call("business_profile",json!({"chat":chat})).await.and_then(|v|Ok(serde_json::from_value(v["business"].clone())?)).map_err(|e|format!("{e:#}"));
+                            emit(&events,&wake,Event::Business(chat,result));
                         });continue;
                     }
                     Some(Command::Gallery(chat,kind,cursor))=>{
@@ -912,7 +928,7 @@ async fn worker(
                                         let opened=remote.call("start_album",json!({"chat":chat,"images":images,"videos":videos})).await?;
                                         album=Some(opened["album"].as_str().context("No album ID")?.to_owned());
                                     }
-                                    let value=remote.call("send_attachment",json!({"chat":chat,"path":upload.path,"kind":upload.kind,"caption":upload.caption,"view_once":upload.view_once,"mentions":upload.mentions,"mention_everyone":upload.mention_everyone,"album":album.as_ref().filter(|_|upload.album),"early":true})).await?;
+                                    let value=remote.call("send_attachment",json!({"chat":chat,"path":upload.path,"kind":upload.kind,"caption":upload.caption,"view_once":upload.view_once,"mentions":upload.mentions,"mention_everyone":upload.mention_everyone,"album":album.as_ref().filter(|_|upload.album),"reply_to":upload.reply,"early":true})).await?;
                                     anyhow::Ok(serde_json::from_value(value["message"].clone())?)
                                 }.await.map_err(|e|format!("{e:#}"));
                                 let failed=result.is_err();
@@ -1353,6 +1369,29 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                     }
                 }
                 changed = true;
+            }
+            Event::Business(chat, result) => {
+                if state.details && state.selected.as_deref() == Some(&chat) {
+                    match result {
+                        Ok(profile) => {
+                            for product in profile.iter().flat_map(|p| &p.products) {
+                                if !product.image.is_empty() {
+                                    state.request_asset(
+                                        business::product_key(&chat, &product.id),
+                                        AssetRequest::Product {
+                                            chat: chat.clone(),
+                                            id: product.id.clone(),
+                                        },
+                                    );
+                                }
+                            }
+                            state.business = Some((chat, profile));
+                        }
+                        // The profile is extra detail; the chat details stay useful without it.
+                        Err(error) => log::debug!("Business profile unavailable: {error}"),
+                    }
+                    changed = true;
+                }
             }
             Event::Gallery(chat, kind, result) => {
                 if state.details
@@ -2419,6 +2458,7 @@ impl State {
     /// It shows in the chat at once, drawn from the picker's copy, while it uploads.
     fn send_sticker(&mut self, chat: String, hash: String) {
         self.error = None;
+        let reply = self.reply.take().filter(|r| r.chat == chat);
         let message = Message {
             id: crate::outbox::new_id(),
             chat: chat.clone(),
@@ -2428,15 +2468,17 @@ impl State {
             kind: "sticker".into(),
             status: "sending".into(),
             sticker_hash: Some(hash.clone()),
+            quote: reply.as_ref().map(local_quote),
             ..Default::default()
         };
+        let target = reply.as_ref().map(Message::cursor);
         self.pending_sends
-            .insert(message.id.clone(), (message.clone(), None));
+            .insert(message.id.clone(), (message.clone(), target.clone()));
         self.merge_messages(vec![message.clone()]);
         self.detached = false;
         if self
             .tx
-            .send(Command::SendSticker(chat, hash, message.id.clone()))
+            .send(Command::SendSticker(chat, hash, message.id.clone(), target))
             .is_err()
         {
             self.drop_local_send(&message.id);
@@ -2539,21 +2581,7 @@ impl State {
                 mentions_everyone,
                 kind: "text".into(),
                 status: "sending".into(),
-                quote: reply.as_ref().map(|r| crate::model::Quote {
-                    chat: None,
-                    id: r.id.clone(),
-                    sender: r.sender.clone(),
-                    text: if r.text.trim().is_empty() {
-                        r.preview()
-                    } else {
-                        r.text.clone()
-                    },
-                    kind: match r.kind.as_str() {
-                        "image" | "video" | "sticker" | "audio" | "file" => r.kind.clone(),
-                        _ => String::new(),
-                    },
-                    ..Default::default()
-                }),
+                quote: reply.as_ref().map(local_quote),
                 ..Default::default()
             };
             let target = reply.as_ref().map(Message::cursor);
@@ -2593,6 +2621,25 @@ impl State {
         self.merge_messages(vec![message.clone()]);
         self.error = None;
         self.queue_text(message, reply);
+    }
+}
+
+/// The quote a reply shows while it is sending, before the archive has its own.
+fn local_quote(r: &Message) -> crate::model::Quote {
+    crate::model::Quote {
+        chat: None,
+        id: r.id.clone(),
+        sender: r.sender.clone(),
+        text: if r.text.trim().is_empty() {
+            r.preview()
+        } else {
+            r.text.clone()
+        },
+        kind: match r.kind.as_str() {
+            "image" | "video" | "sticker" | "audio" | "file" => r.kind.clone(),
+            _ => String::new(),
+        },
+        ..Default::default()
     }
 }
 
@@ -3096,6 +3143,12 @@ impl State {
         self.gallery_loading = false;
         self.gallery_kind = "media".into();
         self.load_gallery();
+        self.business = None;
+        if let Some(chat) = self.selected.clone()
+            && (chat.ends_with("@s.whatsapp.net") || chat.ends_with("@lid"))
+        {
+            let _ = self.tx.send(Command::Business(chat));
+        }
         if let Some(chat) = self.snapshot.current_chat.clone() {
             let key = format!("profile:{}:{}", chat.jid, chat.photo_version);
             self.request_asset(key, AssetRequest::Profile { jid: chat.jid });

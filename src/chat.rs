@@ -140,7 +140,7 @@ impl Archive {
         cursor: Option<MessageCursor>,
     ) -> Result<MediaPage> {
         ensure!(
-            ["media", "files", "audio"].contains(&kind.as_str()),
+            ["media", "files", "audio", "links"].contains(&kind.as_str()),
             "Unknown media category"
         );
         self.allow_chat(&chat).await?;
@@ -157,7 +157,7 @@ impl Archive {
         let rows:Vec<MessageRow>=self.sql().read(move |conn|{
             let mut rows=Vec::new();
             for source in sources {
-            rows.extend(diesel::sql_query(format!("{MESSAGE_SELECT} WHERE m.account=? AND {scope} AND CASE ? WHEN 'media' THEN json_extract(m.payload,'$.kind') IN ('image','video','sticker') WHEN 'files' THEN json_extract(m.payload,'$.kind')='file' ELSE json_extract(m.payload,'$.kind')='audio' END AND (m.timestamp,m.id,m.sender)<(?,?,?) ORDER BY m.timestamp DESC,m.id DESC,m.sender DESC LIMIT 37"))
+            rows.extend(diesel::sql_query(format!("{MESSAGE_SELECT} WHERE m.account=? AND {scope} AND CASE ? WHEN 'media' THEN json_extract(m.payload,'$.kind') IN ('image','video') WHEN 'links' THEN json_extract(m.payload,'$.kind') IN ('text','image','video','file') AND (json_extract(m.payload,'$.link_preview') IS NOT NULL OR json_extract(m.payload,'$.text') LIKE '%http://%' OR json_extract(m.payload,'$.text') LIKE '%https://%' OR json_extract(m.payload,'$.text') LIKE '%www.%') WHEN 'files' THEN json_extract(m.payload,'$.kind')='file' ELSE json_extract(m.payload,'$.kind')='audio' END AND (m.timestamp,m.id,m.sender)<(?,?,?) ORDER BY m.timestamp DESC,m.id DESC,m.sender DESC LIMIT 37"))
                 .bind::<BigInt,_>(account).bind::<Text,_>(source).bind::<Text,_>(&aliases).bind::<Text,_>(&kind).bind::<BigInt,_>(cursor.timestamp).bind::<Text,_>(&cursor.id).bind::<Text,_>(&cursor.sender).load::<MessageRow>(conn).map_err(db_error)?);
             } Ok(rows)
         }).await?;

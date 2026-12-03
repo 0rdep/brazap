@@ -62,6 +62,28 @@ impl Archive {
     }
 }
 impl Service {
+    /// What a reply in `chat` carries of the message it answers, shown above the reply.
+    pub(crate) async fn quote_context(
+        &self,
+        chat: &str,
+        target: &MessageCursor,
+    ) -> Result<wa::ContextInfo> {
+        let jid: whatsapp_rust::Jid = chat.parse()?;
+        let original = self
+            .archive
+            .raw_message(chat.to_owned(), target.sender.clone(), target.id.clone())
+            .await?;
+        Ok(
+            whatsapp_rust::wacore::proto_helpers::build_quote_context_with_info(
+                target.id.clone(),
+                &self.author(&target.sender).await?,
+                &jid,
+                &jid,
+                &crate::content::quotable(&original),
+            ),
+        )
+    }
+
     pub async fn send_text_with_id(
         &self,
         chat: String,
