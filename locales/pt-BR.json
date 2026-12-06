@@ -1,4 +1,10 @@
 {
+  "Update channel": "Canal de atualizações",
+  "main": "main",
+  "dev": "dev",
+  "Stable updates. This is the default.": "Atualizações estáveis. Este é o canal padrão.",
+  "Preview builds may be less stable.": "Versões de teste podem ser menos estáveis.",
+  "Switching channels only offers newer versions.": "Ao trocar de canal, só serão oferecidas versões mais novas.",
   "1  Open WhatsApp on your phone": "1  Abra o WhatsApp no celular",
   "1. Keep Brazap open and connected to WhatsApp.\n2. Add this configuration to your agent’s MCP settings.\n3. Restart or reconnect the agent’s MCP client.": "1. Mantenha o Brazap aberto e conectado ao WhatsApp.\n2. Adicione esta configuração aos ajustes MCP do seu agente.\n3. Reinicie ou reconecte o cliente MCP do agente.",
   "2  Go to Settings → Linked Devices": "2  Vá em Configurações → Aparelhos conectados",

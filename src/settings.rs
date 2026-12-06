@@ -14,6 +14,7 @@ pub struct Settings {
     pub storage: StorageSettings,
     pub mcp: McpSettings,
     pub transcription: TranscriptionSettings,
+    pub update_channel: crate::updates::UpdateChannel,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -24,6 +25,7 @@ impl Default for Settings {
             storage: Default::default(),
             mcp: Default::default(),
             transcription: Default::default(),
+            update_channel: Default::default(),
         }
     }
 }
@@ -201,8 +203,10 @@ impl Archive {
 
 impl Service {
     pub async fn settings_view(&self) -> Result<Value> {
+        let settings = self.settings.read().await.clone();
+        let updates = self.updates.read().await.clone();
         Ok(
-            json!({"settings": self.settings.read().await.clone(), "revision": self.revision(), "storage": self.archive.storage_usage(&self.config).await?, "updates": self.updates.read().await.clone(), "mcp": self.mcp_status().await}),
+            json!({"settings": settings, "revision": self.revision(), "storage": self.archive.storage_usage(&self.config).await?, "updates": updates, "mcp": self.mcp_status().await}),
         )
     }
     /// Whether MCP clients may use this service, checked on every request so
@@ -215,10 +219,16 @@ impl Service {
     }
     pub async fn save_settings(&self, value: Settings) -> Result<u64> {
         value.validate()?;
+        let mut settings = self.settings.write().await;
         self.archive
             .set_preference("app_settings".into(), serde_json::to_string(&value)?)
             .await?;
-        *self.settings.write().await = value.clone();
+        if settings.update_channel != value.update_channel {
+            *self.updates.write().await = self.initial_update_state(value.update_channel);
+            self.update_channel_changed.notify_one();
+        }
+        *settings = value.clone();
+        drop(settings);
         self.transcription_toggled(value.transcription.enabled);
         // Presence follows the window focus and this setting on the next desktop poll.
         self.changed();

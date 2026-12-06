@@ -10,7 +10,11 @@ const UPDATE: Icon = Icon {
 /// The update action in the sidebar header, beside Settings.
 pub(super) fn prompt(s: &State) -> Option<El> {
     let update = &s.snapshot.updates;
-    if !update.newer_than(env!("CARGO_PKG_VERSION")) {
+    let channel = s.snapshot.settings.update_channel;
+    if update.channel != channel
+        || (s.preferences.saving && s.preferences.value.update_channel != channel)
+        || !update.newer_than(env!("CARGO_PKG_VERSION"))
+    {
         return None;
     }
     let ready = update.ready_for(env!("CARGO_PKG_VERSION"));
@@ -63,15 +67,15 @@ pub(super) fn prompt(s: &State) -> Option<El> {
         })
         .child(glyph);
     if ready {
-        button = button.on_press_tx(
-            |s: &mut State, tx| match crate::updates::install(&s.config) {
+        button = button.on_press_tx(move |s: &mut State, tx| {
+            match crate::updates::install(&s.config, channel) {
                 Ok(()) => tx.quit(),
                 Err(error) => {
                     log::warn!("Could not install update: {error:#}");
                     s.error = Some("Could not install the update. Try again.".into());
                 }
-            },
-        );
+            }
+        });
     } else if manual {
         let url = update
             .release_url

@@ -32,6 +32,7 @@ pub struct Service {
     pub(crate) settings: RwLock<crate::settings::Settings>,
     pub(crate) updates: RwLock<crate::updates::UpdateState>,
     pub(crate) update_lock: Mutex<()>,
+    pub(crate) update_channel_changed: Arc<Notify>,
     pub(crate) avatar_warming: AtomicBool,
     pub(crate) notifications_ready: AtomicBool,
     pub(crate) chat_locks_ready: AtomicBool,
@@ -94,13 +95,15 @@ impl Service {
             || DeviceStore::load(archive.backend.as_ref())
                 .await?
                 .is_some_and(|device| device.pn.is_some() && device.account.is_some());
-        let updates =
-            if config.demo && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check") {
-                crate::demo::updates()
-            } else {
-                let config = config.clone();
-                tokio::task::spawn_blocking(move || crate::updates::restored(&config)).await?
-            };
+        let channel = settings.update_channel;
+        let updates = if config.demo
+            && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check")
+        {
+            crate::demo::updates(channel)
+        } else {
+            let config = config.clone();
+            tokio::task::spawn_blocking(move || crate::updates::restored(&config, channel)).await?
+        };
         Ok(Arc::new(Self {
             live_calls: Default::default(),
             read_slots: Semaphore::new(2),
@@ -111,6 +114,7 @@ impl Service {
             settings: RwLock::new(settings),
             updates: RwLock::new(updates),
             update_lock: Mutex::new(()),
+            update_channel_changed: Default::default(),
             avatar_warming: AtomicBool::new(false),
             notifications_ready: AtomicBool::new(false),
             chat_locks_ready: AtomicBool::new(false),
@@ -1315,9 +1319,14 @@ impl Service {
         let presence = current_chat
             .as_ref()
             .and_then(|chat| self.chat_presence(&chat.jid));
+        let (settings, updates) = {
+            let settings = self.settings.read().await;
+            let updates = self.updates.read().await.clone();
+            (settings.clone(), updates)
+        };
         Ok(Snapshot {
             statuses: self.archive.statuses().await?,
-            updates: self.updates.read().await.clone(),
+            updates,
             connection: self.connection.read().await.clone(),
             chats,
             messages,
@@ -1326,7 +1335,7 @@ impl Service {
             calls: self.archive.calls().await?,
             live_call: self.live_call().await,
             current_chat,
-            settings: self.settings.read().await.clone(),
+            settings,
             region: self.account_region().await,
             favorite_stickers: self.favorite_sticker_hashes().await.unwrap_or_default(),
             transcription: self.transcription_engine().await,

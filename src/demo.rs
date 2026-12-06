@@ -61,21 +61,31 @@ pub(crate) fn connection() -> crate::model::Connection {
 }
 
 /// Sidebar update states for isolated visual checks; no network or installer runs.
-pub(crate) fn updates() -> crate::updates::UpdateState {
+pub(crate) fn updates(channel: crate::updates::UpdateChannel) -> crate::updates::UpdateState {
     let status = std::env::var("BRAZAP_DEMO_UPDATE").unwrap_or_default();
     if !matches!(
         status.as_str(),
         "ready" | "downloading" | "error" | "manual"
     ) {
-        return Default::default();
+        return crate::updates::UpdateState {
+            channel,
+            ..Default::default()
+        };
     }
     // "manual" previews a package-managed install, which links to the release page.
     let manual = status == "manual";
     crate::updates::UpdateState {
+        channel,
         downloaded: status == "ready",
         manual,
         status: if manual { "available".into() } else { status },
-        latest: Some("99.0.0".into()),
+        latest: Some(
+            match channel {
+                crate::updates::UpdateChannel::Main => "99.0.0",
+                crate::updates::UpdateChannel::Dev => "99.0.0-dev.1",
+            }
+            .into(),
+        ),
         ..Default::default()
     }
 }

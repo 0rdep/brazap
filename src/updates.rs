@@ -10,8 +10,32 @@ use std::{
 use crate::{config::Config, service::Service};
 const REPO: &str = "0rdep/brazap";
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateChannel {
+    #[default]
+    Main,
+    Dev,
+}
+impl UpdateChannel {
+    fn accepts(self, version: &semver::Version) -> bool {
+        match self {
+            Self::Main => version.pre.is_empty(),
+            Self::Dev => version
+                .pre
+                .as_str()
+                .strip_prefix("dev.")
+                .is_some_and(|number| {
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateState {
+    #[serde(default)]
+    pub channel: UpdateChannel,
     pub status: String,
     pub current: String,
     pub latest: Option<String>,
@@ -25,12 +49,19 @@ pub struct UpdateState {
     pub manual: bool,
 }
 impl UpdateState {
+    fn idle(channel: UpdateChannel) -> Self {
+        Self {
+            channel,
+            ..Default::default()
+        }
+    }
+
     pub fn newer_than(&self, current: &str) -> bool {
         self.latest
             .as_deref()
             .and_then(|v| semver::Version::parse(v).ok())
             .zip(semver::Version::parse(current).ok())
-            .is_some_and(|(latest, current)| latest > current)
+            .is_some_and(|(latest, current)| self.channel.accepts(&latest) && latest > current)
     }
 
     pub fn ready_for(&self, current: &str) -> bool {
@@ -40,6 +71,7 @@ impl UpdateState {
 impl Default for UpdateState {
     fn default() -> Self {
         Self {
+            channel: UpdateChannel::Main,
             status: "idle".into(),
             current: env!("CARGO_PKG_VERSION").into(),
             latest: None,
@@ -224,9 +256,15 @@ fn hash_file(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn staged(config: &Config, install: &Install) -> Result<Staged> {
+fn staged(config: &Config, install: &Install, channel: UpdateChannel) -> Result<Staged> {
     let dir = config.cache_dir().join("updates");
     let mut staged: Staged = serde_json::from_slice(&std::fs::read(dir.join("staged.json"))?)?;
+    let version = semver::Version::parse(&staged.version)?;
+    ensure!(channel.accepts(&version), "Update is for another channel");
+    ensure!(
+        version > semver::Version::parse(env!("CARGO_PKG_VERSION"))?,
+        "Update is not newer than this version"
+    );
     staged.path = staged.path.canonicalize()?;
     ensure!(
         staged.path.starts_with(dir.canonicalize()?),
@@ -245,11 +283,6 @@ fn staged(config: &Config, install: &Install) -> Result<Staged> {
     ensure!(
         hash_file(&staged.path)? == staged.sha256,
         "Staged update failed its SHA-256 check"
-    );
-    ensure!(
-        semver::Version::parse(&staged.version)?
-            > semver::Version::parse(env!("CARGO_PKG_VERSION"))?,
-        "Update is not newer than this version"
     );
     Ok(staged)
 }
@@ -270,9 +303,9 @@ fn prune_downloads(folder: &Path, keep: Option<&std::ffi::OsStr>) {
     }
 }
 
-pub(crate) fn restored(config: &Config) -> UpdateState {
+pub(crate) fn restored(config: &Config, channel: UpdateChannel) -> UpdateState {
     let folder = config.cache_dir().join("updates");
-    let current = staged(config, &Install::detect());
+    let current = staged(config, &Install::detect(), channel);
     prune_downloads(
         &folder,
         current
@@ -289,45 +322,94 @@ pub(crate) fn restored(config: &Config) -> UpdateState {
             )),
             latest: Some(staged.version),
             downloaded: true,
-            ..Default::default()
+            ..UpdateState::idle(channel)
         },
-        Err(_) => UpdateState::default(),
+        Err(_) => UpdateState::idle(channel),
     }
 }
 
-fn check(config: &Config, download: bool, progress: impl Fn(UpdateState)) -> Result<UpdateState> {
-    // Once an update is ready, keep it available offline until the user restarts.
-    let cached = restored(config);
+fn latest_release(
+    a: &ureq::Agent,
+    channel: UpdateChannel,
+) -> Result<Option<(semver::Version, Release)>> {
+    let url = format!("https://api.github.com/repos/{REPO}/releases");
+    let eligible = |release: Release| {
+        let version = semver::Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
+        (!release.draft
+            && release.prerelease == (channel == UpdateChannel::Dev)
+            && channel.accepts(&version))
+        .then_some((version, release))
+    };
+    if channel == UpdateChannel::Main {
+        let response = a
+            .get(&format!("{url}/latest"))
+            .header("User-Agent", "Brazap-updater")
+            .call();
+        return match response {
+            Err(ureq::Error::StatusCode(404)) => Ok(None),
+            response => {
+                let release = serde_json::from_str(&response?.body_mut().read_to_string()?)?;
+                Ok(eligible(release))
+            }
+        };
+    }
+    // GitHub sorts the list by creation date, which can differ from SemVer order.
+    let mut latest = None;
+    for page in 1.. {
+        let response = a
+            .get(&url)
+            .query("per_page", "100")
+            .query("page", page.to_string())
+            .header("User-Agent", "Brazap-updater")
+            .call();
+        let mut response = match response {
+            Err(ureq::Error::StatusCode(404)) => break,
+            response => response?,
+        };
+        let releases: Vec<Release> = serde_json::from_str(&response.body_mut().read_to_string()?)?;
+        let last = releases.len() < 100;
+        for (version, release) in releases.into_iter().filter_map(eligible) {
+            if latest
+                .as_ref()
+                .is_none_or(|(current, _)| &version > current)
+            {
+                latest = Some((version, release));
+            }
+        }
+        if last {
+            break;
+        }
+    }
+    Ok(latest)
+}
+
+fn check(
+    config: &Config,
+    channel: UpdateChannel,
+    download: bool,
+    progress: impl Fn(UpdateState),
+) -> Result<UpdateState> {
+    // Once an update is ready, keep it available offline while on its channel.
+    let cached = restored(config, channel);
     if cached.ready_for(env!("CARGO_PKG_VERSION")) {
         return Ok(cached);
     }
     let a = agent();
-    let response = a
-        .get(&format!(
-            "https://api.github.com/repos/{REPO}/releases/latest"
-        ))
-        .header("User-Agent", "Brazap-updater")
-        .call();
-    let mut response = match response {
-        Err(ureq::Error::StatusCode(404)) => {
-            return Ok(UpdateState {
-                status: "unpublished".into(),
-                ..Default::default()
-            });
-        }
-        r => r?,
+    let Some((version, release)) = latest_release(&a, channel)? else {
+        return Ok(UpdateState {
+            status: "unpublished".into(),
+            ..UpdateState::idle(channel)
+        });
     };
-    let release: Release = serde_json::from_str(&response.body_mut().read_to_string()?)?;
-    let version = semver::Version::parse(release.tag_name.trim_start_matches('v'))?;
     let current = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
     let mut state = UpdateState {
         status: "up_to_date".into(),
         latest: Some(version.to_string()),
         release_url: Some(release.html_url),
         notes: release.body,
-        ..Default::default()
+        ..UpdateState::idle(channel)
     };
-    if release.draft || release.prerelease || version <= current {
+    if version <= current {
         return Ok(state);
     }
     state.status = "available".into();
@@ -428,10 +510,22 @@ fn check(config: &Config, download: bool, progress: impl Fn(UpdateState)) -> Res
 }
 
 impl Service {
+    pub(crate) fn initial_update_state(&self, channel: UpdateChannel) -> UpdateState {
+        if self.config.demo && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check") {
+            crate::demo::updates(channel)
+        } else {
+            UpdateState::idle(channel)
+        }
+    }
+
     pub(crate) fn spawn_update_checker(self: &std::sync::Arc<Self>) {
         let service = std::sync::Arc::downgrade(self);
+        let channel_changed = self.update_channel_changed.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(15)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(15)) => {},
+                _ = channel_changed.notified() => {},
+            }
             loop {
                 let Some(service) = service.upgrade() else {
                     break;
@@ -445,29 +539,39 @@ impl Service {
                     let state = service.updates.read().await;
                     state.status == "ready" && state.downloaded
                 };
-                if staged {
-                } else if let Err(error) = service.check_updates(true).await {
+                if !staged && let Err(error) = service.check_updates(true).await {
                     log::debug!("Background update check: {error:#}");
                 }
                 drop(service);
-                tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5 * 60)) => {},
+                    _ = channel_changed.notified() => {},
+                }
             }
         });
     }
 
     pub async fn check_updates(&self, download: bool) -> Result<UpdateState> {
-        let Ok(_guard) = self.update_lock.try_lock() else {
-            return Ok(self.updates.read().await.clone());
-        };
-        if self.updates.read().await.status == "checking" {
+        if self.config.demo && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check") {
             return Ok(self.updates.read().await.clone());
         }
-        self.updates.write().await.status = "checking".into();
+        let _guard = self.update_lock.lock().await;
+        let channel = {
+            let settings = self.settings.read().await;
+            let mut state = self.updates.write().await;
+            if state.channel == settings.update_channel
+                && state.ready_for(env!("CARGO_PKG_VERSION"))
+            {
+                return Ok(state.clone());
+            }
+            state.status = "checking".into();
+            settings.update_channel
+        };
         self.changed();
         let config = self.config.clone();
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         let mut job = tokio::task::spawn_blocking(move || {
-            check(&config, download, |state| {
+            check(&config, channel, download, |state| {
                 let _ = send.send(state);
             })
         });
@@ -475,11 +579,20 @@ impl Service {
             tokio::select! {
                 result = &mut job => break result.context("Update worker failed").and_then(|result| result),
                 Some(state) = receive.recv() => {
-                    *self.updates.write().await = state;
-                    self.changed();
+                    let settings = self.settings.read().await;
+                    if settings.update_channel == channel {
+                        *self.updates.write().await = state;
+                        self.changed();
+                    }
                 }
             }
         };
+        let settings = self.settings.read().await;
+        if settings.update_channel != channel {
+            // A check can finish after a channel change. Its result does not
+            // belong in the new channel's sidebar.
+            return Ok(self.updates.read().await.clone());
+        }
         match result {
             Ok(state) => {
                 *self.updates.write().await = state.clone();
@@ -499,16 +612,26 @@ impl Service {
 }
 
 /// Stage a separate process to replace the installation only after this UI exits.
-pub fn install(config: &Config) -> Result<()> {
+pub fn install(config: &Config, channel: UpdateChannel) -> Result<()> {
     let install = Install::detect();
-    install_staged(config, staged(config, &install)?, install)
+    install_staged(config, staged(config, &install, channel)?, install)
 }
 
 /// A fresh desktop launch applies an already verified update before mounting UI.
 /// CLI/MCP invocations and launches attached to a running service do not apply it.
 pub fn install_pending(config: &Config) -> Result<bool> {
+    if !config.cache_dir().join("updates/staged.json").is_file() || !config.database().is_file() {
+        return Ok(false);
+    }
+    let channel = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let archive = crate::storage::Archive::open(&config.database()).await?;
+            Ok::<_, anyhow::Error>(archive.app_settings().await?.update_channel)
+        })?;
     let install = Install::detect();
-    let Ok(staged) = staged(config, &install) else {
+    let Ok(staged) = staged(config, &install, channel) else {
         return Ok(false);
     };
     install_staged(config, staged, install)?;

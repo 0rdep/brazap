@@ -1018,6 +1018,8 @@ pub(super) fn view(s: &State) -> El {
                 .child(button(&super::locale::tr("Refresh storage"),|s,_|s.request_preference("get",json!({}))));
         }
         Page::About => {
+            use crate::updates::UpdateChannel;
+            let channel = s.preferences.value.update_channel;
             body = body
                 .child(logo(s, 88.0))
                 .child(title("Brazap", 30.0))
@@ -1039,6 +1041,51 @@ pub(super) fn view(s: &State) -> El {
                     )
                     .wrap(),
                 )
+                .child(section(
+                    "Update channel",
+                    "Switching channels only offers newer versions.",
+                ))
+                .child(card(
+                    col()
+                        .gap(10.0)
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .role("radiogroup")
+                                .label(super::locale::tr("Update channel"))
+                                .child(
+                                    choice("main", channel == UpdateChannel::Main, |s| {
+                                        s.edit_preferences(|settings| {
+                                            settings.update_channel = UpdateChannel::Main;
+                                        });
+                                    })
+                                    .role("radio")
+                                    .checked(channel == UpdateChannel::Main)
+                                    .focusable(true),
+                                )
+                                .child(
+                                    choice("dev", channel == UpdateChannel::Dev, |s| {
+                                        s.edit_preferences(|settings| {
+                                            settings.update_channel = UpdateChannel::Dev;
+                                        });
+                                    })
+                                    .role("radio")
+                                    .checked(channel == UpdateChannel::Dev)
+                                    .focusable(true),
+                                ),
+                        )
+                        .child(
+                            label(
+                                super::locale::tr(match channel {
+                                    UpdateChannel::Main => "Stable updates. This is the default.",
+                                    UpdateChannel::Dev => "Preview builds may be less stable.",
+                                }),
+                                11.0,
+                                MUTED,
+                            )
+                            .wrap(),
+                        ),
+                ))
                 .child(link("Source code", "https://github.com/0rdep/brazap"))
                 .child(link("Rune", "https://github.com/anomalyco/rune"))
                 .child(link(

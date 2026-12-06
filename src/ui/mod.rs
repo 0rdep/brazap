@@ -1360,7 +1360,10 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             }
             Event::Update(result) => {
                 match result {
-                    Ok(update) => state.snapshot.updates = update,
+                    Ok(update) if update.channel == state.snapshot.settings.update_channel => {
+                        state.snapshot.updates = update;
+                    }
+                    Ok(_) => {}
                     Err(error) => {
                         log::warn!("Could not download update: {error}");
                         state.snapshot.updates.status = "error".into();
