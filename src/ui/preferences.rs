@@ -5,6 +5,7 @@ use rune_kit::{Switch, glyphs};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod about;
 mod shortcuts;
 
 const MINUS: Icon = Icon {
@@ -72,6 +73,7 @@ pub(super) struct Panel {
     pub speech_delete: Option<&'static str>,
     /// `BRAZAP_MCP` override reported by the running service.
     pub mcp_override: Option<bool>,
+    about_width: f32,
 }
 impl State {
     pub(super) fn open_preferences(&mut self) {
@@ -1026,100 +1028,7 @@ pub(super) fn view(s: &State) -> El {
                 .child(label(super::locale::tr("Clears thumbnails and avatars. Saved messages and original media stay in SQLite."),11.0,MUTED).wrap())
                 .child(button(&super::locale::tr("Refresh storage"),|s,_|s.request_preference("get",json!({}))));
         }
-        Page::About => {
-            use crate::updates::UpdateChannel;
-            let channel = s.preferences.value.update_channel;
-            body = body
-                .child(logo(s, 88.0))
-                .child(title("Brazap", 30.0))
-                .child(label(
-                    super::locale::format(
-                        "Version {version}",
-                        &[("version", env!("CARGO_PKG_VERSION").into())],
-                    ),
-                    13.0,
-                    MUTED,
-                ))
-                .child(
-                    label(
-                        super::locale::tr(
-                            "A native WhatsApp client with a local MCP server for your agents.",
-                        ),
-                        14.0,
-                        INK,
-                    )
-                    .wrap(),
-                )
-                .child(section(
-                    "Update channel",
-                    "Switching channels only offers newer versions.",
-                ))
-                .child(card(
-                    col()
-                        .gap(10.0)
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .role("radiogroup")
-                                .label(super::locale::tr("Update channel"))
-                                .child(
-                                    choice("main", channel == UpdateChannel::Main, |s| {
-                                        s.edit_preferences(|settings| {
-                                            settings.update_channel = UpdateChannel::Main;
-                                        });
-                                    })
-                                    .role("radio")
-                                    .checked(channel == UpdateChannel::Main)
-                                    .focusable(true),
-                                )
-                                .child(
-                                    choice("dev", channel == UpdateChannel::Dev, |s| {
-                                        s.edit_preferences(|settings| {
-                                            settings.update_channel = UpdateChannel::Dev;
-                                        });
-                                    })
-                                    .role("radio")
-                                    .checked(channel == UpdateChannel::Dev)
-                                    .focusable(true),
-                                ),
-                        )
-                        .child(
-                            label(
-                                super::locale::tr(match channel {
-                                    UpdateChannel::Main => "Stable updates. This is the default.",
-                                    UpdateChannel::Dev => "Preview builds may be less stable.",
-                                }),
-                                11.0,
-                                MUTED,
-                            )
-                            .wrap(),
-                        ),
-                ))
-                .child(link("Source code", "https://github.com/0rdep/brazap"))
-                .child(link("Rune", "https://github.com/anomalyco/rune"))
-                .child(link(
-                    "Twemoji · CC BY 4.0",
-                    "https://github.com/jdecked/twemoji",
-                ))
-                .child(link(
-                    "Unicode · CLDR",
-                    "https://www.unicode.org/license.txt",
-                ))
-                .child(link(
-                    "whatsapp-rust",
-                    "https://github.com/oxidezap/whatsapp-rust",
-                ))
-                .child(
-                    label(
-                        super::locale::tr(
-                            "MIT · Independent project; not affiliated with WhatsApp or Meta.",
-                        ),
-                        11.0,
-                        MUTED,
-                    )
-                    .wrap(),
-                );
-        }
+        Page::About => body = body.child(about::view(s)),
     }
     if let Some(error) = &s.preferences.error {
         body = body.child(
@@ -1166,17 +1075,6 @@ pub(super) fn view(s: &State) -> El {
 }
 fn bytes(n: u64) -> String {
     format!("{:.1} MiB", n as f64 / 1048576.0)
-}
-fn link(name: &str, url: &'static str) -> El {
-    label(super::locale::tr(name), 13.0, MINT)
-        .py(8.0)
-        .role("link")
-        .label(super::locale::tr(name))
-        .on_press_tx(move |s: &mut State, tx| {
-            if let Err(e) = tx.open_url(url) {
-                s.preferences.error = Some(e.to_string());
-            }
-        })
 }
 fn open_folder(path: &str) -> anyhow::Result<()> {
     anyhow::ensure!(!path.is_empty(), "Folder is not available yet");
