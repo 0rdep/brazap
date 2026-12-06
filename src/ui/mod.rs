@@ -22,6 +22,7 @@ mod qr;
 mod recording;
 mod render;
 mod search;
+mod shortcuts;
 mod sidebar;
 mod startup;
 mod stories;
@@ -127,6 +128,12 @@ enum Command {
     /// Edit one of your messages: the message as shown before and its new text.
     Edit(Message, String),
     Forward(String, String, Vec<MessageCursor>),
+    /// Remove selected messages: chat, targets, and whether everyone is affected.
+    DeleteMessages(
+        String,
+        Vec<MessageCursor>,
+        crate::message_actions::DeleteScope,
+    ),
     Open(String),
     Older(String, MessageCursor, u64),
     Newer(String, MessageCursor, u64),
@@ -175,6 +182,10 @@ enum Event {
     Sent(String, Result<Message, String>),
     Edited(Message, Result<Message, String>),
     Forward(Result<crate::model::ForwardResult, String>),
+    Deleted(
+        crate::message_actions::DeleteScope,
+        Result<crate::message_actions::DeleteResult, String>,
+    ),
     Opened(Result<(String, Option<String>), String>),
     Older(String, u64, Result<MessagePage, String>),
     Newer(String, u64, Result<MessagePage, String>),
@@ -316,6 +327,15 @@ pub(super) struct State {
     busy: bool,
     authenticated: bool,
     focused: bool,
+    /// The modifiers held down now, refreshed by `App::on_modifiers` wherever focus is and
+    /// cleared on release, blur or focus loss. Shortcut hints and Shift-click affordances
+    /// read this one copy instead of each installing a modifier callback.
+    held_mods: rune::Mods,
+    /// The pointer is over the message list.
+    messages_hovered: bool,
+    /// The pointer moved or entered the message list since Shift went down, so holding
+    /// Shift to type never previews the selection by itself.
+    pointer_since_shift: bool,
     /// The window is on screen (not minimized, hidden in the tray or covered).
     window_visible: bool,
     viewing_sent: Option<String>,
@@ -483,6 +503,9 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         busy: false,
         authenticated: false,
         focused: true,
+        held_mods: rune::Mods::default(),
+        messages_hovered: false,
+        pointer_since_shift: false,
         window_visible: true,
         viewing_sent: None,
         second: crate::model::now(),
@@ -523,12 +546,28 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         })
         .on_focus(|s, focused, _| {
             s.focused = focused;
+            if !focused {
+                // A hover is over as soon as the window loses focus; don't leave the
+                // selection preview stuck on when it comes back.
+                s.messages_hovered = false;
+                s.pointer_since_shift = false;
+            }
             let _ = s.tx.send(Command::Focused(focused));
             s.update_viewing();
             s.sync_floating();
             // Windows drops the overlay when the taskbar button is recreated after a hide.
             s.badge = None;
             s.update_badge();
+        })
+        // Hear modifiers wherever focus is, including inside the composer, and with none held
+        // on blur. Hints read the one copy; `on_key` remains the only place a chord runs.
+        .on_modifiers(|s, mods, _| {
+            // A fresh Shift press alone must not preview anything until the pointer moves
+            // over the messages again; typing capitals keeps it still.
+            if !mods.shift || !s.held_mods.shift {
+                s.pointer_since_shift = false;
+            }
+            s.held_mods = mods;
         })
         .compositor(render::Renderer::default())
         .on_window(move |handle| {
@@ -1029,6 +1068,14 @@ async fn worker(
                         assets.spawn(async move {
                             let result=remote.call("forward_messages",json!({"source":source,"destination":destination,"targets":targets})).await.and_then(|v|Ok(serde_json::from_value(v)?)).map_err(|e|format!("{e:#}"));
                             emit(&events,&wake,Event::Forward(result));
+                        });continue;
+                    }
+                    Some(Command::DeleteMessages(chat,targets,scope))=>{
+                        let remote=remote.clone();let events=events.clone();let wake=wake.clone();
+                        let scope_name=match &scope {crate::message_actions::DeleteScope::ForMe=>"me",crate::message_actions::DeleteScope::ForEveryone=>"everyone"};
+                        assets.spawn(async move {
+                            let result=remote.call("delete_messages",json!({"chat":chat,"targets":targets,"scope":scope_name})).await.and_then(|v|Ok(serde_json::from_value(v)?)).map_err(|e|format!("{e:#}"));
+                            emit(&events,&wake,Event::Deleted(scope,result));
                         });continue;
                     }
                     // The opened chat comes back as a selection, which sets `selected`.
@@ -1679,6 +1726,73 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                 }
                 changed = true;
             }
+            Event::Deleted(scope, result) => {
+                let everyone = matches!(scope, crate::message_actions::DeleteScope::ForEveryone);
+                match result {
+                    Ok(result) => {
+                        let deleted = result.deleted;
+                        let failures = result.failed.len();
+                        if !everyone {
+                            state.forget_messages(&deleted);
+                        }
+                        if let Some(flow) = &mut state.forwarding {
+                            flow.deleting = false;
+                            flow.confirm = None;
+                            flow.delete_menu = false;
+                            flow.selected.retain(|message| {
+                                !deleted.iter().any(|gone| {
+                                    gone.id == message.id && gone.sender == message.sender
+                                })
+                            });
+                            flow.error = (failures > 0).then(|| {
+                                locale::format(
+                                    if failures == 1 {
+                                        "1 message could not be deleted. Try again."
+                                    } else {
+                                        "{count} messages could not be deleted. Try again."
+                                    },
+                                    &[("count", failures.to_string())],
+                                )
+                            });
+                        }
+                        if everyone {
+                            // Revocation becomes the conversation's tombstone after a refresh.
+                            let _ = state.tx.send(Command::Refresh);
+                        }
+                        if !deleted.is_empty() {
+                            state.notice = Some((
+                                locale::format(
+                                    if deleted.len() == 1 {
+                                        "{count} message deleted"
+                                    } else {
+                                        "{count} messages deleted"
+                                    },
+                                    &[("count", deleted.len().to_string())],
+                                ),
+                                None,
+                            ));
+                        }
+                        if state
+                            .forwarding
+                            .as_ref()
+                            .is_some_and(|flow| flow.selected.is_empty())
+                        {
+                            state.forwarding = None;
+                            if actions::unobstructed(state) {
+                                state.defer_composer_focus(tx);
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if let Some(flow) = &mut state.forwarding {
+                            flow.deleting = false;
+                            flow.confirm = None;
+                            flow.error = Some(error);
+                        }
+                    }
+                }
+                changed = true;
+            }
             Event::Opened(result) => {
                 state.busy = false;
                 match result {
@@ -1988,6 +2102,13 @@ fn receive_snapshot(state: &mut State, mut snapshot: Snapshot, tx: &mut Tx) -> b
             {
                 state.selected = None;
                 state.timeline.clear();
+                if state
+                    .forwarding
+                    .as_ref()
+                    .is_none_or(|flow| !flow.sending && !flow.deleting)
+                {
+                    state.forwarding = None;
+                }
                 state.history_focus = false;
                 state.history_generation = state.history_generation.wrapping_add(1);
                 state.stop_voice();
@@ -2153,6 +2274,37 @@ impl State {
         } else {
             false
         }
+    }
+    /// Drops messages deleted only on this device from every local view the archive
+    /// feeds, so the next snapshot merge cannot bring them back.
+    fn forget_messages(&mut self, deleted: &[MessageCursor]) {
+        let gone = |message: &crate::model::Message| {
+            deleted
+                .iter()
+                .any(|cursor| cursor.id == message.id && cursor.sender == message.sender)
+        };
+        self.timeline.retain(|message| !gone(message));
+        self.snapshot.messages.retain(|message| !gone(message));
+        self.gallery.retain(|message| !gone(message));
+        self.pending_sends.retain(|_, (message, _)| !gone(message));
+        if self.viewer.as_ref().is_some_and(gone) {
+            self.close_viewer();
+        }
+        if self.reply.as_ref().is_some_and(gone) {
+            self.reply = None;
+        }
+        if self
+            .editing
+            .as_ref()
+            .is_some_and(|(message, _)| gone(message))
+        {
+            self.cancel_edit();
+        }
+        self.visible_media.retain(|(sender, id)| {
+            !deleted
+                .iter()
+                .any(|cursor| cursor.sender == *sender && cursor.id == *id)
+        });
     }
     fn merge_messages(&mut self, incoming: Vec<crate::model::Message>) {
         let mut incoming = incoming;
@@ -2365,7 +2517,11 @@ impl State {
                 Some("Finish or discard the voice recording before switching chats.".into());
             return;
         }
-        if self.forwarding.as_ref().is_some_and(|f| f.sending) {
+        if self
+            .forwarding
+            .as_ref()
+            .is_some_and(|f| f.sending || f.deleting)
+        {
             return;
         }
         self.preferences.open = false;
@@ -2382,6 +2538,8 @@ impl State {
         self.chat_search.open = false;
         self.reaction_menu = None;
         self.forwarding = None;
+        self.messages_hovered = false;
+        self.pointer_since_shift = false;
         if let Some(old) = &self.selected {
             self.drafts.insert(old.clone(), self.draft.text.clone());
         }
@@ -2696,24 +2854,11 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if event.is_command('f')
-        && !event.mods.shift
-        && s.authenticated
-        && s.selected.is_some()
-        && s.section == Section::Messages
-        && !s.preferences.open
-        && !s.details
-        && s.viewer.is_none()
-        && s.attachments.is_none()
-        && s.recording.is_none()
-        && s.forwarding.is_none()
-        && s.reaction_menu.is_none()
-        && !state_call_open(s)
-    {
+    if event.is_command('f') && !event.mods.shift && shortcuts::chat_search_available(s) {
         s.open_chat_search(tx);
         return true;
     }
-    if event.is_command('k') && !event.mods.shift && s.authenticated && !state_call_open(s) {
+    if event.is_command('k') && !event.mods.shift && shortcuts::search_available(s) {
         s.open_search();
         tx.wake_after(Duration::from_millis(16));
         return true;
@@ -2723,7 +2868,38 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         s.diagnostics.next_sample = 0.0;
         return true;
     }
+    if matches!(event.key, rune::Key::Delete | rune::Key::Backspace)
+        && !event.mods.primary()
+        && !event.mods.alt
+        && !event.mods.shift
+        && s.context_menu.is_none()
+        && s.forwarding.as_ref().is_some_and(|flow| {
+            !flow.sending
+                && !flow.deleting
+                && !flow.picker
+                && flow.confirm.is_none()
+                && !flow.delete_menu
+                && !flow.selected.is_empty()
+        })
+    {
+        if let Some(flow) = &mut s.forwarding {
+            flow.delete_menu = true;
+            flow.error = None;
+        }
+        return true;
+    }
     if event.key == rune::Key::Escape {
+        if s.forwarding
+            .as_ref()
+            .is_some_and(|flow| flow.confirm.is_some())
+        {
+            s.cancel_delete();
+            return true;
+        }
+        if s.forwarding.as_ref().is_some_and(|flow| flow.delete_menu) {
+            s.close_delete_menu();
+            return true;
+        }
         if state_call_open(s) {
             s.minimize_call();
             return true;
@@ -2766,15 +2942,21 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         if s.reaction_menu.take().is_some() {
             return true;
         }
-        if let Some(flow) = &mut s.forwarding {
-            if !flow.sending {
-                if flow.picker {
+        if s.forwarding
+            .as_ref()
+            .is_some_and(|flow| !flow.sending && !flow.deleting)
+        {
+            if s.forwarding.as_ref().is_some_and(|flow| flow.picker) {
+                if let Some(flow) = &mut s.forwarding {
                     flow.picker = false;
-                } else {
-                    s.forwarding = None;
                 }
-                return true;
+            } else {
+                s.forwarding = None;
+                if actions::unobstructed(s) {
+                    s.defer_composer_focus(tx);
+                }
             }
+            return true;
         }
         if s.chat_search.open {
             s.close_chat_search();

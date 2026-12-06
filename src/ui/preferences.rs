@@ -5,6 +5,8 @@ use rune_kit::{Switch, glyphs};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+mod shortcuts;
+
 const MINUS: Icon = Icon {
     name: "minus",
     view: 24.0,
@@ -30,6 +32,7 @@ pub(super) enum Page {
     Privacy,
     Transcription,
     Storage,
+    Shortcuts,
     Mcp,
     Debug,
     About,
@@ -42,6 +45,7 @@ impl Page {
             Self::Privacy => "Privacy",
             Self::Transcription => "Transcription",
             Self::Storage => "Storage",
+            Self::Shortcuts => "Shortcuts",
             Self::Mcp => "MCP",
             Self::Debug => "Debug",
             Self::About => "About",
@@ -103,6 +107,7 @@ impl State {
         self.preferences.error = None;
         self.authenticated = false;
         self.selected = None;
+        self.forwarding = None;
         self.timeline.clear();
         self.loading_chat = false;
         self.history_generation = self.history_generation.wrapping_add(1);
@@ -299,7 +304,7 @@ fn section(name: &str, description: &str) -> El {
     col()
         .w_full()
         .gap(8.0)
-        .child(title(super::locale::tr(name), 22.0))
+        .child(title(super::locale::tr(name), 22.0).wrap_anywhere())
         .child(label(super::locale::tr(description), 12.0, MUTED).wrap())
 }
 fn card(body: El) -> El {
@@ -604,6 +609,7 @@ pub(super) fn view(s: &State) -> El {
         Page::Privacy,
         Page::Transcription,
         Page::Storage,
+        Page::Shortcuts,
         Page::Mcp,
         Page::Debug,
         Page::About,
@@ -952,6 +958,9 @@ pub(super) fn view(s: &State) -> El {
                 )
                 .wrap(),
             );
+        }
+        Page::Shortcuts => {
+            body = shortcuts::view(body);
         }
         Page::Mcp => {
             body = super::mcp::view(s, body);

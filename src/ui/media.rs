@@ -391,10 +391,8 @@ pub(super) fn tile(s: &State, message: &Message, w: f32, h: f32, scope: &str) ->
             }),
         ))
         .hover_group()
-        .on_press(move |s: &mut State| {
-            if s.forwarding.is_some() {
-                s.toggle_forward(&m);
-            } else {
+        .on_press_tx(move |s: &mut State, tx| {
+            if !super::actions::selects_on_press(s, tx, &m) {
                 s.open_image(m.clone());
             }
         });
@@ -447,10 +445,8 @@ pub(super) fn tile(s: &State, message: &Message, w: f32, h: f32, scope: &str) ->
                 .center()
                 .role("button")
                 .label(super::locale::tr("Play video"))
-                .on_press(move |s: &mut State| {
-                    if s.forwarding.is_some() {
-                        s.toggle_forward(&play);
-                    } else {
+                .on_press_tx(move |s: &mut State, tx| {
+                    if !super::actions::selects_on_press(s, tx, &play) {
                         s.open_image(play.clone());
                     }
                 })

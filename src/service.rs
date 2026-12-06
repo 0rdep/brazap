@@ -1079,6 +1079,21 @@ impl Service {
                 };
                 self.archive.delete_chat_through(&chat, through).await?;
             }
+            Event::DeleteMessageForMeUpdate(update) => {
+                let chat = update.chat_jid.to_string();
+                let sender = if update.from_me {
+                    "self".into()
+                } else {
+                    update
+                        .participant_jid
+                        .as_ref()
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| chat.clone())
+                };
+                self.archive
+                    .delete_messages_for_me(&chat, vec![(sender, update.message_id.clone())])
+                    .await?;
+            }
             Event::ContactUpdate(contact) => {
                 let name = contact
                     .action

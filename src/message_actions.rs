@@ -7,10 +7,87 @@ use diesel::{
     prelude::*,
     sql_types::{BigInt, Text},
 };
+use serde::{Deserialize, Serialize};
 use whatsapp_rust::{
     prelude::{MessageExt, MessageField, wa},
     wacore_binary::JidExt,
 };
+
+/// How a message deletion is scoped: only this account's archive, or every
+/// participant through a WhatsApp revoke.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeleteScope {
+    #[serde(rename = "me")]
+    ForMe,
+    #[serde(rename = "everyone")]
+    ForEveryone,
+}
+
+/// One target that could not be deleted, with the reason shown to the caller.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeleteFailure {
+    pub target: MessageCursor,
+    pub error: String,
+}
+
+/// The outcome of one batch deletion. A target appears in exactly one list.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DeleteResult {
+    pub deleted: Vec<MessageCursor>,
+    pub failed: Vec<DeleteFailure>,
+}
+
+#[derive(QueryableByName)]
+struct DeleteTarget {
+    #[diesel(sql_type = Text)]
+    sender: String,
+    #[diesel(sql_type = BigInt)]
+    from_me: i64,
+    #[diesel(sql_type = Text)]
+    status: String,
+    #[diesel(sql_type = BigInt)]
+    timestamp: i64,
+    #[diesel(sql_type = diesel::sql_types::Nullable<BigInt>)]
+    deleted_at: Option<i64>,
+}
+
+struct PreparedDelete {
+    target: MessageCursor,
+    message: whatsapp_rust::MessageId,
+    sender: Option<whatsapp_rust::Jid>,
+    stored_sender: String,
+    from_me: bool,
+    timestamp: i64,
+}
+
+impl crate::storage::Archive {
+    /// The stored row a cursor names, resolved through the chat's aliases so a
+    /// PN/LID spelling difference cannot make a valid target look missing.
+    async fn delete_target(
+        &self,
+        chat: &str,
+        target: &MessageCursor,
+    ) -> Result<Option<DeleteTarget>> {
+        let identities = self.identities().await?;
+        let chats = identities.aliases_json(chat);
+        let senders = identities.aliases_json(&target.sender);
+        let account = self.account as i64;
+        let id = target.id.clone();
+        Ok(self
+            .sql()
+            .read(move |conn| {
+                diesel::sql_query("SELECT m.sender,COALESCE(json_extract(m.payload,'$.from_me'),0) AS from_me,m.status,m.timestamp AS timestamp,(SELECT d.deleted_at FROM brazap_deletions d WHERE d.account=m.account AND d.chat=m.chat AND d.id=m.id) AS deleted_at FROM brazap_messages m WHERE m.account=? AND m.chat IN (SELECT value FROM json_each(?)) AND m.sender IN (SELECT value FROM json_each(?)) AND m.id=? ORDER BY CASE json_extract(m.payload,'$.kind') WHEN 'protocol' THEN -1 WHEN 'placeholder' THEN 0 WHEN 'unsupported' THEN 0 ELSE 1 END DESC,CASE m.status WHEN 'read' THEN 4 WHEN 'delivered' THEN 3 WHEN 'sent' THEN 2 ELSE 0 END DESC,m.rowid LIMIT 1")
+                    .bind::<BigInt, _>(account)
+                    .bind::<Text, _>(chats)
+                    .bind::<Text, _>(senders)
+                    .bind::<Text, _>(id)
+                    .get_result(conn)
+                    .optional()
+                    .map_err(crate::storage::db_error)
+            })
+            .await?)
+    }
+}
 
 pub(crate) fn store_reaction(
     conn: &mut SqliteConnection,
@@ -279,6 +356,198 @@ impl Service {
                     ));
                     break;
                 }
+            }
+        }
+        Ok(result)
+    }
+
+    /// Deletes selected messages for this account only, or for everyone through
+    /// a WhatsApp revoke. The whole batch is validated before any operation: an
+    /// ineligible target rejects the batch without remote or local changes.
+    /// Revoking is limited to sent messages this account owns that are not
+    /// already revoked. Each remote success is persisted before the next target.
+    pub async fn delete_messages(
+        &self,
+        chat: String,
+        targets: Vec<MessageCursor>,
+        scope: DeleteScope,
+    ) -> Result<DeleteResult> {
+        ensure!(!targets.is_empty(), "Select at least one message");
+        self.archive.allow_chat(&chat).await?;
+        let chat = self.archive.canonical_chat(&chat).await?;
+        let jid: whatsapp_rust::Jid = chat.parse()?;
+
+        let mut seen = std::collections::HashSet::new();
+        let mut prepared = Vec::new();
+        let mut failures = Vec::new();
+        for target in targets {
+            if !seen.insert((target.sender.clone(), target.id.clone())) {
+                continue;
+            }
+            let state = match self.archive.delete_target(&chat, &target).await {
+                Ok(Some(state)) => state,
+                Ok(None) => {
+                    failures.push(DeleteFailure {
+                        target,
+                        error: "The message is no longer saved".into(),
+                    });
+                    continue;
+                }
+                Err(error) => {
+                    failures.push(DeleteFailure {
+                        target,
+                        error: format!("{error:#}"),
+                    });
+                    continue;
+                }
+            };
+            let failure = match scope {
+                DeleteScope::ForMe => None,
+                DeleteScope::ForEveryone if state.from_me == 0 => {
+                    Some("Only messages you sent can be deleted for everyone")
+                }
+                DeleteScope::ForEveryone if !crate::outbox::confirmed(&state.status) => {
+                    Some("Wait until the message is sent before deleting it for everyone")
+                }
+                DeleteScope::ForEveryone if state.deleted_at.is_some() => {
+                    Some("This message was already deleted for everyone")
+                }
+                DeleteScope::ForEveryone => None,
+            };
+            if let Some(error) = failure {
+                failures.push(DeleteFailure {
+                    target,
+                    error: error.into(),
+                });
+                continue;
+            }
+            let message = match whatsapp_rust::MessageId::new(&target.id) {
+                Ok(message) => message,
+                Err(error) => {
+                    failures.push(DeleteFailure {
+                        target,
+                        error: format!("{error}"),
+                    });
+                    continue;
+                }
+            };
+            let sender = if state.from_me != 0 {
+                None
+            } else {
+                match state.sender.parse::<whatsapp_rust::Jid>() {
+                    Ok(sender) => Some(sender),
+                    Err(error) => {
+                        failures.push(DeleteFailure {
+                            target,
+                            error: format!("{error}"),
+                        });
+                        continue;
+                    }
+                }
+            };
+            prepared.push(PreparedDelete {
+                target,
+                message,
+                sender,
+                stored_sender: state.sender,
+                from_me: state.from_me != 0,
+                timestamp: state.timestamp,
+            });
+        }
+
+        if !failures.is_empty() {
+            let details = failures
+                .iter()
+                .map(|failure| {
+                    format!(
+                        "{} ({}): {}",
+                        failure.target.id, failure.target.sender, failure.error
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            anyhow::bail!(
+                "Cannot delete {} of the selected message(s): {details}",
+                failures.len()
+            );
+        }
+
+        // Build every reference before the first send, so no validation error can
+        // surface after WhatsApp has already accepted some of the batch.
+        let references = prepared
+            .iter()
+            .map(|item| {
+                whatsapp_rust::MessageRef::new(
+                    &jid,
+                    item.message.clone(),
+                    item.sender.as_ref(),
+                    item.from_me,
+                )
+                .map_err(|error| anyhow::anyhow!("{error}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let client = if self.config.demo {
+            None
+        } else {
+            Some(self.connected().await?)
+        };
+        let mut result = DeleteResult::default();
+        for (item, reference) in prepared.iter().zip(references.iter()) {
+            let outcome = match scope {
+                DeleteScope::ForMe => {
+                    if let Some(client) = &client {
+                        client
+                            .chat_actions()
+                            .delete_message_for_me(reference, true, Some(item.timestamp))
+                            .await
+                            .map_err(|error| anyhow::anyhow!("{error}"))
+                    } else {
+                        Ok(())
+                    }
+                }
+                DeleteScope::ForEveryone => {
+                    if let Some(client) = &client {
+                        client
+                            .revoke_message(reference)
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| anyhow::anyhow!("{error}"))
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            if let Err(error) = outcome {
+                result.failed.push(DeleteFailure {
+                    target: item.target.clone(),
+                    error: format!("{error:#}"),
+                });
+                continue;
+            }
+            let local = if scope == DeleteScope::ForMe {
+                self.archive
+                    .delete_messages_for_me(
+                        &chat,
+                        vec![(item.stored_sender.clone(), item.target.id.clone())],
+                    )
+                    .await
+            } else {
+                self.archive
+                    .mark_messages_revoked(&chat, vec![item.target.id.clone()])
+                    .await
+            };
+            match local {
+                Ok(()) => {
+                    result.deleted.push(item.target.clone());
+                    self.changed();
+                }
+                Err(error) => result.failed.push(DeleteFailure {
+                    target: item.target.clone(),
+                    error: format!(
+                        "Deleted on WhatsApp, but the local archive could not be updated: {error:#}"
+                    ),
+                }),
             }
         }
         Ok(result)

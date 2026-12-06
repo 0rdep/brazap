@@ -75,7 +75,7 @@ impl State {
     }
 }
 
-fn item(
+pub(super) fn item(
     name: &str,
     enabled: bool,
     danger: bool,
@@ -153,6 +153,9 @@ fn chat_items(s: &State, c: &Chat) -> El {
                 s.snapshot.selected_chat = None;
                 s.snapshot.current_chat = None;
                 s.timeline.clear();
+                if s.forwarding.as_ref().is_none_or(|flow| !flow.sending) {
+                    s.forwarding = None;
+                }
                 s.stop_voice();
                 s.close_viewer();
                 s.update_viewing();
@@ -392,6 +395,30 @@ fn message_items(s: &State, m: &Message) -> El {
             },
         ));
     }
+    let selected = s.forwarding.as_ref().is_some_and(|flow| {
+        flow.selected
+            .iter()
+            .any(|selected| selected.id == m.id && selected.sender == m.sender)
+    });
+    let select = m.clone();
+    body = body.child(item(
+        if selected {
+            "Deselect message"
+        } else {
+            "Select message"
+        },
+        m.forwardable() && s.forwarding.as_ref().is_none_or(|flow| !flow.sending),
+        false,
+        move |s, _| {
+            s.close_context_menu();
+            s.close_viewer();
+            if s.forwarding.is_some() {
+                s.toggle_selected(&select);
+            } else {
+                s.begin_selection(select.clone());
+            }
+        },
+    ));
     let forward = m.clone();
     body.child(item(
         "Forward message",
@@ -400,7 +427,7 @@ fn message_items(s: &State, m: &Message) -> El {
         move |s, _| {
             s.close_context_menu();
             s.close_viewer();
-            s.begin_forward(forward.clone());
+            s.begin_selection(forward.clone());
         },
     ))
 }

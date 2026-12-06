@@ -401,27 +401,36 @@ fn list_header(s: &State, searching: bool) -> El {
         .center_y()
         .child(kind_chips(s, searching).grow(1.0).min_w(0.0));
     if !searching && (s.section == Section::Messages || s.preferences.open) {
-        bar = bar.child(
-            el().key("open-search")
-                .size(32.0, 32.0)
-                .center()
-                .radius(16.0)
-                .fill(Color::WHITE.alpha(0.035))
-                .border(1.0, CONTROL_BORDER)
-                .hover(Color::WHITE.alpha(0.07))
-                .cursor(rune::Cursor::Pointer)
-                .role("button")
-                .label(super::locale::tr("Search chats and messages"))
-                .help(super::locale::tr("Search chats and messages (Ctrl+K)"))
-                .on_press(|s: &mut State| s.open_search())
-                .transition(
-                    rune::Transition::scale(0.6)
-                        .allow_small_scale()
-                        .hold_layout()
-                        .springs(rune::tok::motion::pair::SNAP),
-                )
-                .child(icon(&glyphs::SEARCH, 15.0).color(MUTED)),
-        );
+        let search = el()
+            .key("open-search")
+            .size(32.0, 32.0)
+            .center()
+            .radius(16.0)
+            .fill(Color::WHITE.alpha(0.035))
+            .border(1.0, CONTROL_BORDER)
+            .hover(Color::WHITE.alpha(0.07))
+            .cursor(rune::Cursor::Pointer)
+            .role("button")
+            .label(super::locale::tr("Search chats and messages"))
+            .help(super::shortcuts::help_with_shortcut(
+                super::locale::tr("Search chats and messages"),
+                super::shortcuts::SEARCH,
+            ))
+            .shortcut_hint(super::shortcuts::chord_label(super::shortcuts::SEARCH))
+            .on_press(|s: &mut State| s.open_search())
+            .transition(
+                rune::Transition::scale(0.6)
+                    .allow_small_scale()
+                    .hold_layout()
+                    .springs(rune::tok::motion::pair::SNAP),
+            )
+            .child(icon(&glyphs::SEARCH, 15.0).color(MUTED));
+        bar = bar.child(super::shortcuts::with_hint(
+            search,
+            s,
+            super::shortcuts::SEARCH,
+            super::shortcuts::search_available(s),
+        ));
     }
     header.child(bar)
 }

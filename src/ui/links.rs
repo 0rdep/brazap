@@ -108,7 +108,11 @@ pub(super) fn message_text(message: &Message, size: f32) -> El {
         })
         .collect();
     let mentions = message.mentions.clone();
+    let select = message.clone();
     rich_text(&formatted, size, spans, targets).on_link(move |s: &mut State, url, tx| {
+        if super::actions::selects_on_press(s, tx, &select) {
+            return;
+        }
         if let Some(jid) = url.strip_prefix(MENTION_SCHEME) {
             if let Some(mention) = mentions.iter().find(|m| m.jid == jid) {
                 s.open_mention(mention);
@@ -190,6 +194,7 @@ pub(super) fn preview(s: &State, message: &Message) -> Option<El> {
     }
     .key();
     let image = s.images.get(&key).filter(|image| image.error().is_none());
+    let select = message.clone();
     let heading = page_detail(&preview.title, &preview.url);
     let description = page_detail(&preview.description, &preview.url);
     // A card with only the site name tells the reader nothing; the link above already shows it.
@@ -225,6 +230,9 @@ pub(super) fn preview(s: &State, message: &Message) -> Option<El> {
         .label(&preview.url)
         .help(&preview.url)
         .on_press_tx(move |s: &mut State, tx| {
+            if super::actions::selects_on_press(s, tx, &select) {
+                return;
+            }
             if let Err(error) = tx.open_url(&url) {
                 s.error = Some(error.to_string());
             }

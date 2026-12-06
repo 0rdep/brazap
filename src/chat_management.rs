@@ -86,6 +86,88 @@ impl Archive {
         }).await?;
         Ok(())
     }
+
+    /// Removes messages only from this device and records their identities so
+    /// history replay or a linked-device event cannot bring them back. Chat
+    /// deletion uses the same derived tables and tombstone table.
+    pub(crate) async fn delete_messages_for_me(
+        &self,
+        chat: &str,
+        messages: Vec<(String, String)>,
+    ) -> Result<()> {
+        let account = self.account as i64;
+        let identities = self.identities().await?;
+        let chats = identities.aliases_json(chat);
+        let messages: Vec<(String, String)> = messages
+            .into_iter()
+            .map(|(sender, id)| (identities.aliases_json(&sender), id))
+            .collect();
+        self.sql().run(move |conn| {
+            conn.transaction::<_,diesel::result::Error,_>(|conn| {
+                for (senders, id) in &messages {
+                    // Tombstone the identity even when the row is not archived
+                    // yet; a linked-device deletion can arrive before history.
+                    diesel::sql_query("INSERT OR IGNORE INTO brazap_deleted_message_ids(account,chat,sender,id) SELECT ?,c.value,s.value,? FROM json_each(?) c JOIN json_each(?) s")
+                        .bind::<BigInt,_>(account).bind::<Text,_>(id)
+                        .bind::<Text,_>(&chats).bind::<Text,_>(senders).execute(conn)?;
+                    delete_message_rows(conn, account, &chats, senders, id)?;
+                }
+                Ok(())
+            }).map_err(db_error)
+        }).await?;
+        Ok(())
+    }
+
+    /// Marks messages as revoked on this device so every read shows the same
+    /// tombstone the existing REVOKE handling produces.
+    pub(crate) async fn mark_messages_revoked(&self, chat: &str, ids: Vec<String>) -> Result<()> {
+        let account = self.account as i64;
+        let chats = self.identities().await?.aliases_json(chat);
+        let deleted_at = now();
+        self.sql().run(move |conn| {
+            conn.transaction::<_,diesel::result::Error,_>(|conn| {
+                for id in &ids {
+                    diesel::sql_query("INSERT OR IGNORE INTO brazap_deletions(account,chat,id,deleted_at) SELECT ?,value,?,? FROM json_each(?)")
+                        .bind::<BigInt,_>(account).bind::<Text,_>(id)
+                        .bind::<BigInt,_>(deleted_at).bind::<Text,_>(&chats).execute(conn)?;
+                }
+                Ok(())
+            }).map_err(db_error)
+        }).await?;
+        Ok(())
+    }
+}
+
+fn delete_message_rows(
+    conn: &mut SqliteConnection,
+    account: i64,
+    chats: &str,
+    senders: &str,
+    id: &str,
+) -> diesel::QueryResult<()> {
+    for table in [
+        "brazap_media",
+        "brazap_media_usage",
+        "brazap_message_search",
+        "brazap_receipts",
+        "brazap_read_messages",
+        "brazap_edits",
+        "brazap_transcripts",
+    ] {
+        // Not every derived table carries the sender (receipts are keyed by
+        // chat and id), so match the exact archived row through its id.
+        diesel::sql_query(format!("DELETE FROM {table} WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND id IN (SELECT id FROM brazap_messages WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND sender IN (SELECT value FROM json_each(?)) AND id=?)"))
+            .bind::<BigInt,_>(account).bind::<Text,_>(chats)
+            .bind::<BigInt,_>(account).bind::<Text,_>(chats)
+            .bind::<Text,_>(senders).bind::<Text,_>(id).execute(conn)?;
+    }
+    diesel::sql_query("DELETE FROM brazap_reactions WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND target_sender IN (SELECT value FROM json_each(?)) AND target_id=?")
+        .bind::<BigInt,_>(account).bind::<Text,_>(chats)
+        .bind::<Text,_>(senders).bind::<Text,_>(id).execute(conn)?;
+    diesel::sql_query("DELETE FROM brazap_messages WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND sender IN (SELECT value FROM json_each(?)) AND id=?")
+        .bind::<BigInt,_>(account).bind::<Text,_>(chats)
+        .bind::<Text,_>(senders).bind::<Text,_>(id).execute(conn)?;
+    Ok(())
 }
 
 impl Service {

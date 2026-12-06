@@ -204,10 +204,11 @@ pub(super) fn view(s: &State, message: &Message, width: f32) -> El {
                                 "Play voice message"
                             }),
                         ))
-                        .on_press(move |s: &mut State| {
-                            if s.forwarding.is_some() {
-                                s.toggle_forward(&target);
-                            } else if s.story.is_some() {
+                        .on_press_tx(move |s: &mut State, tx| {
+                            if super::actions::selects_on_press(s, tx, &target) {
+                                return;
+                            }
+                            if s.story.is_some() {
                                 s.pause_story();
                             } else {
                                 s.play_voice(target.clone());

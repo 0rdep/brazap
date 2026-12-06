@@ -51,6 +51,21 @@ pub(super) fn chat_date(timestamp: i64) -> String {
     }
 }
 
+/// The full date as the locale orders it, for copied message lines.
+pub(super) fn copy_date(timestamp: i64) -> String {
+    let Some(date) = day(timestamp) else {
+        return String::new();
+    };
+    locale::format(
+        "{day}/{month}/{year}",
+        &[
+            ("day", format!("{:02}", date.day())),
+            ("month", format!("{:02}", date.month())),
+            ("year", date.year().to_string()),
+        ],
+    )
+}
+
 /// "Deleted on WhatsApp at 14:32", naming the day too when it differs from the
 /// day the message was sent.
 pub(super) fn deleted_label(sent: i64, deleted: i64) -> String {

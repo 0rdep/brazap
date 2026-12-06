@@ -25,6 +25,12 @@ fn is_mcp_method(method: &str) -> bool {
     method != "ping" && !method.starts_with("brazap/")
 }
 
+/// Actions the desktop window invokes through `brazap/call` but that must not
+/// become an unadvertised MCP surface through the stdio bridge.
+fn is_desktop_call(name: &str) -> bool {
+    matches!(name, "delete_messages")
+}
+
 fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
@@ -317,6 +323,22 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                 )
                 .await?,
         )?),
+        // Internal desktop bridge over `brazap/call`. It is not listed in
+        // `tools()`, and `handle` refuses it for MCP bridge sessions.
+        "delete_messages" => {
+            let scope: crate::message_actions::DeleteScope =
+                serde_json::from_value(args["scope"].clone())
+                    .context("scope must be 'me' or 'everyone'")?;
+            Ok(serde_json::to_value(
+                service
+                    .delete_messages(
+                        text_arg(&args, "chat")?.into(),
+                        serde_json::from_value(args["targets"].clone())?,
+                        scope,
+                    )
+                    .await?,
+            )?)
+        }
         "send_voice" => {
             // The desktop shows the message as soon as it is staged; MCP waits for the send.
             let early = args.get("early").and_then(Value::as_bool).unwrap_or(false);
@@ -860,6 +882,9 @@ pub async fn handle(
             Err(error) => Err(error.into()),
         },
         "brazap/call" => match text_arg(&params, "name") {
+            Ok(name) if session.bridge && is_desktop_call(name) => Err(anyhow::anyhow!(
+                "{name} is only available to the desktop window"
+            )),
             Ok(name) => {
                 call(
                     service,

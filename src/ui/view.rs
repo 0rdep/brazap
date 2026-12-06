@@ -487,6 +487,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         layer.push(contact);
     }
     layer.extend(actions::reaction_picker(s));
+    layer.extend(actions::delete_menu(s));
     if let Some(picker) = actions::forward_picker(s) {
         layer.push(picker);
     }
@@ -502,6 +503,9 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         layer.push(confirm);
     }
     if let Some(confirm) = super::context_menu::confirmation(s) {
+        layer.push(confirm);
+    }
+    if let Some(confirm) = actions::delete_confirmation(s) {
         layer.push(confirm);
     }
     if let Some((modal, above)) = super::attachments::modal(s) {
@@ -756,9 +760,20 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
                 s.start_call(true)
             }))
     };
-    let header = header.child(icon_button(&glyphs::SEARCH, "Search this chat", |s, tx| {
-        s.open_chat_search(tx);
-    }));
+    let search = super::shortcuts::with_hint(
+        icon_button(&glyphs::SEARCH, "Search this chat", |s, tx| {
+            s.open_chat_search(tx);
+        })
+        .help(super::shortcuts::help_with_shortcut(
+            super::locale::tr("Search this chat"),
+            super::shortcuts::CHAT_SEARCH,
+        ))
+        .shortcut_hint(super::shortcuts::chord_label(super::shortcuts::CHAT_SEARCH)),
+        s,
+        super::shortcuts::CHAT_SEARCH,
+        super::shortcuts::chat_search_available(s),
+    );
+    let header = header.child(search);
     let thumb = s.scroll_thumb.clone();
     let height = s.scroll_height.clone();
     let metrics = s.scroll_metrics.clone();
@@ -775,6 +790,27 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
         })
         .scroll_anchor()
         .on_at_bottom(|s: &mut State, at| s.detached = !at)
+        // The selection preview follows the pointer over the list, and only lights after
+        // it moved with Shift held, so typing capitals with the pointer elsewhere stays still.
+        .on_pointer_move(|s: &mut State, _| {
+            let shifted = super::actions::shift_only(s.held_mods);
+            if !s.messages_hovered || (shifted && !s.pointer_since_shift) {
+                s.messages_hovered = true;
+                if shifted {
+                    s.pointer_since_shift = true;
+                }
+            }
+        })
+        .on_hover_change(|s: &mut State, inside, _| {
+            s.messages_hovered = inside;
+            if inside {
+                if super::actions::shift_only(s.held_mods) {
+                    s.pointer_since_shift = true;
+                }
+            } else {
+                s.pointer_since_shift = false;
+            }
+        })
         .on_layout_tx(|s: &mut State, rect, tx| {
             s.scroll_height.set(rect[3]);
             tx.live_only();
@@ -1206,7 +1242,10 @@ pub(super) fn row_day(timestamp: i64) -> El {
 fn message_bubble(s: &State, message: &Message) -> El {
     let context = message.clone();
     let mine = message.from_me;
-    let actions = if s.forwarding.is_some() { 37.0 } else { 113.0 };
+    let selecting = s.forwarding.is_some();
+    let chrome = actions::selection_chrome(s);
+    let selected = selecting && actions::is_selected(s, message);
+    let actions = if selecting { 37.0 } else { 113.0 };
     let avatar = if !mine && message.chat.ends_with("@g.us") {
         39.0
     } else {
@@ -1219,14 +1258,22 @@ fn message_bubble(s: &State, message: &Message) -> El {
         .padding(13.0)
         .gap(8.0)
         .radius(15.0)
-        .fill(if mine {
+        .fill(if selected {
+            if mine {
+                MINT.alpha(0.2)
+            } else {
+                Color::WHITE.alpha(0.08)
+            }
+        } else if mine {
             MINT.alpha(0.135)
         } else {
             Color::WHITE.alpha(0.045)
         })
         .border(
             1.0,
-            if s.highlighted.as_deref() == Some(&message.id) {
+            if selected {
+                MINT.alpha(0.55)
+            } else if s.highlighted.as_deref() == Some(&message.id) {
                 MINT.alpha(0.6)
             } else if mine {
                 MINT.alpha(0.14)
@@ -1235,6 +1282,14 @@ fn message_bubble(s: &State, message: &Message) -> El {
             },
         )
         .instant_changes();
+    // `instant_changes` lands layout at once but leaves colours on their spring, so this
+    // animates the selection tint and border without moving the row.
+    if chrome {
+        bubble = bubble.motion(motion::SNAP);
+    }
+    if selected {
+        bubble = bubble.shadow(1.0, 12.0, MINT.alpha(0.1));
+    }
     if !message.id.starts_with(crate::calls::CALL_LOG_PREFIX) {
         bubble = bubble
             .on_secondary_press(move |s: &mut State, p, _| s.message_menu(context.clone(), p));
@@ -1244,6 +1299,10 @@ fn message_bubble(s: &State, message: &Message) -> El {
             .fill(Color::TRANSPARENT)
             .border(0.0, Color::TRANSPARENT)
             .padding(4.0);
+        if selected {
+            // A sticker has no bubble of its own; outline the mark instead.
+            bubble = bubble.fill(MINT.alpha(0.06)).border(1.0, MINT.alpha(0.45));
+        }
     }
     if !mine && message.chat.ends_with("@g.us") {
         let sender = crate::storage::display_identity(
@@ -1438,7 +1497,11 @@ fn message_bubble(s: &State, message: &Message) -> El {
                 .center_y()
                 .role("button")
                 .label(super::locale::tr("Save attachment"))
-                .on_press_tx(move |s: &mut State, tx| save_file(s, tx, m.clone()))
+                .on_press_tx(move |s: &mut State, tx| {
+                    if !actions::selects_on_press(s, tx, &m) {
+                        save_file(s, tx, m.clone());
+                    }
+                })
                 .child(
                     icon(
                         if message.kind == "sticker" {
@@ -1551,29 +1614,37 @@ fn message_bubble(s: &State, message: &Message) -> El {
     if mine {
         line = line.child(el().grow(1.0));
     }
-    if mine && s.forwarding.is_none() && message.actionable() {
-        line = line.child(actions::toolbar(s, message));
+    if mine {
+        if chrome && message.forwardable() {
+            line = line.child(actions::selection_check(s, message));
+        } else if !chrome && message.actionable() {
+            line = line.child(actions::toolbar(s, message));
+        }
     }
     if !mine && message.chat.ends_with("@g.us") {
         line = line.child(media::sender_avatar(s, message));
     }
     line = line.child(bubble);
-    if !mine && s.forwarding.is_none() && message.actionable() {
-        line = line.child(actions::toolbar(s, message));
-    }
     if !mine {
+        if chrome && message.forwardable() {
+            line = line.child(actions::selection_check(s, message));
+        } else if !chrome && message.actionable() {
+            line = line.child(actions::toolbar(s, message));
+        }
         line = line.child(el().grow(1.0));
     }
-    if s.forwarding.is_some() && message.actionable() {
-        actions::selection_row(s, message, line)
-    } else {
-        line
-    }
+    actions::selection_row(s, message, line)
 }
 
 fn composer(s: &State, layer: &mut Vec<El>) -> El {
+    let dock = col()
+        .key("composer-dock")
+        .w_full()
+        .px(14.0)
+        .pt(8.0)
+        .pb(14.0);
     if let Some(selection) = actions::selection_bar(s) {
-        return selection;
+        return dock.child(selection);
     }
     let recording = s.recording.is_some();
     let enabled = s.snapshot.connection.phase == Phase::Connected && !s.busy && !recording;
@@ -1714,13 +1785,7 @@ fn composer(s: &State, layer: &mut Vec<El>) -> El {
     if !editing {
         controls = controls.child(super::recording::button(s, layer));
     }
-    col()
-        .key("composer-dock")
-        .w_full()
-        .px(14.0)
-        .pt(8.0)
-        .pb(14.0)
-        .child(content.child(controls))
+    dock.child(content.child(controls))
 }
 
 pub(super) fn pick_file(s: &mut State, tx: &mut Tx, kind: &'static str) {
@@ -1773,6 +1838,7 @@ fn action_button(s: &State, message: &Message, index: usize, action: &MessageAct
         action.kind.as_str()
     };
     let target = action.target.clone();
+    let select = message.clone();
     let mut item = col()
         .key(format!(
             "message-button-{}-{}-{index}",
@@ -1792,6 +1858,9 @@ fn action_button(s: &State, message: &Message, index: usize, action: &MessageAct
                 .role("link")
                 .help(&url)
                 .on_press_tx(move |s: &mut State, tx| {
+                    if actions::selects_on_press(s, tx, &select) {
+                        return;
+                    }
                     if let Err(error) = tx.open_url(&url) {
                         s.error = Some(error.to_string());
                     }
