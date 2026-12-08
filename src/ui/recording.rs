@@ -9,10 +9,24 @@ use super::{
     view::*,
 };
 use crate::{
-    model::{Message, MessageCursor, Phase, VoiceUpload},
+    model::{Message, Phase},
     playback,
     recording::{CaptureEvent, Progress, Recorded, Recorder},
 };
+
+/// What `send_recording` hands the worker: a capture still to finalize, or a
+/// recording returned by a rejected upload that can be sent again.
+pub(super) enum VoiceSource {
+    Capture(Recorder),
+    Ready(Recorded),
+}
+
+/// A rejected voice message waiting for its chat and composer to be free.
+pub(super) struct Recovered {
+    message: Message,
+    note: Recorded,
+    reply: Option<Message>,
+}
 
 const MIC: Icon = Icon {
     name: "record-voice-message",
@@ -27,17 +41,14 @@ const DISCARD: Icon = Icon {
 
 pub(super) struct Panel {
     pub chat: String,
-    generation: u64,
-    reply: Option<MessageCursor>,
+    reply: Option<Message>,
     capture: Option<Recorder>,
+    /// A finished recording returned by a rejected upload, before it is sent again.
     note: Option<Recorded>,
     progress: Progress,
     next_tick: Option<f64>,
     paused: bool,
     transitioning: bool,
-    finishing: bool,
-    sending: bool,
-    send_when_ready: bool,
     preview: Option<tempfile::TempPath>,
     waveform: Vec<u8>,
     player: Option<playback::Player>,
@@ -70,23 +81,18 @@ impl State {
         self.stop_voice();
         match Recorder::start(self.config.demo) {
             Ok(capture) => {
-                self.recording_generation = self.recording_generation.wrapping_add(1);
                 self.error = None;
                 self.attachments_open = false;
                 self.picker.open = false;
                 self.recording = Some(Panel {
                     chat,
-                    generation: self.recording_generation,
-                    reply: self.reply.as_ref().map(Message::cursor),
+                    reply: self.reply.clone(),
                     capture: Some(capture),
                     note: None,
                     progress: Progress::default(),
                     next_tick: None,
                     paused: false,
                     transitioning: false,
-                    finishing: false,
-                    sending: false,
-                    send_when_ready: false,
                     preview: None,
                     waveform: Vec::new(),
                     player: None,
@@ -108,7 +114,7 @@ impl State {
         let Some(recording) = &mut self.recording else {
             return;
         };
-        if recording.sending || recording.finishing || recording.transitioning {
+        if recording.transitioning {
             return;
         }
         let Some(capture) = &recording.capture else {
@@ -136,8 +142,7 @@ impl State {
         let Some(recording) = &mut self.recording else {
             return;
         };
-        if !recording.paused || recording.transitioning || recording.finishing || recording.sending
-        {
+        if !recording.paused || recording.transitioning {
             return;
         }
         if let Some(player) = &recording.player {
@@ -151,68 +156,173 @@ impl State {
     }
 
     pub(super) fn cancel_recording(&mut self) {
-        if self.recording.as_ref().is_some_and(|r| r.sending) {
-            return;
-        }
         self.recording = None;
     }
 
-    fn send_recording(&mut self) {
-        let Some(recording) = &mut self.recording else {
+    fn send_recording(&mut self, tx: &mut Tx) {
+        let Some(recording) = &self.recording else {
             return;
         };
         if self.busy
-            || recording.sending
-            || recording.finishing
+            || self.snapshot.connection.phase != Phase::Connected
             || recording.transitioning
             || recording.progress.seconds < 0.5
         {
             return;
         }
-        recording.player = None;
-        recording.last_status = None;
-        if let Some(note) = &recording.note {
-            let upload = VoiceUpload {
-                chat: recording.chat.clone(),
-                path: note.path.to_string_lossy().into_owned(),
-                duration_seconds: note.duration_seconds,
-                waveform: note.waveform.clone(),
-                reply_to: recording.reply.clone(),
-                view_once: recording.view_once,
-            };
-            if self
-                .tx
-                .send(Command::SendVoice(recording.generation, upload))
-                .is_err()
-            {
-                recording.error = Some("The local service stopped".into());
-                return;
-            }
-            recording.sending = true;
-            recording.error = None;
-            self.busy = true;
-        } else if let Some(capture) = &recording.capture {
-            capture.finish();
-            recording.finishing = true;
-            recording.send_when_ready = true;
-            recording.next_tick = None;
+        let recording = self.recording.take().unwrap();
+        let Panel {
+            chat,
+            reply,
+            capture,
+            note,
+            progress,
+            paused,
+            waveform,
+            view_once,
+            ..
+        } = recording;
+        let target = reply.as_ref().map(Message::cursor);
+        if self.reply.as_ref().map(Message::cursor) == target {
+            self.reply = None;
         }
+        let (source, duration_seconds, waveform) = match (note, capture) {
+            // A recording returned by a rejected upload is already encoded.
+            (Some(note), _) => {
+                let (duration, waveform) = (note.duration_seconds, note.waveform.clone());
+                (VoiceSource::Ready(note), duration, waveform)
+            }
+            (None, Some(capture)) => {
+                let duration = progress.seconds.ceil() as u32;
+                let waveform = if paused {
+                    waveform
+                } else {
+                    progress.levels.into_iter().collect()
+                };
+                capture.finish();
+                (VoiceSource::Capture(capture), duration, waveform)
+            }
+            (None, None) => return,
+        };
+        let message = Message {
+            id: crate::outbox::new_id(),
+            chat,
+            sender: "self".into(),
+            from_me: true,
+            timestamp: crate::model::now(),
+            kind: if view_once { "view_once" } else { "audio" }.into(),
+            view_once: if view_once { "audio" } else { "" }.into(),
+            mime: Some("audio/ogg; codecs=opus".into()),
+            duration_seconds: Some(duration_seconds),
+            waveform,
+            status: "sending".into(),
+            quote: reply.as_ref().map(super::local_quote),
+            ..Default::default()
+        };
+        self.error = None;
+        self.focus_composer();
+        self.show_pending([(message.clone(), target.clone())], tx);
+        let id = message.id.clone();
+        if self
+            .tx
+            .send(Command::SendVoice(message, reply, source))
+            .is_err()
+        {
+            self.fail_local_send(&id, "The local service stopped".into());
+        }
+    }
+
+    /// Returns a voice recording the service rejected before staging, so its
+    /// draft can be sent again. Never called for a staged send.
+    pub(super) fn recover_voice(
+        &mut self,
+        message: Message,
+        error: String,
+        note: Recorded,
+        reply: Option<Message>,
+    ) {
+        if !self.authenticated {
+            self.fail_local_send(&message.id, error);
+            return;
+        }
+        log::warn!("Voice message send failed before staging: {error}");
+        self.drop_local_send(&message.id);
+        self.pending_voices.push(Recovered {
+            message,
+            note,
+            reply,
+        });
+        self.restore_pending_voice();
+    }
+
+    /// Reopens a rejected recording for the open chat once no other preview or
+    /// recording is using the composer. The recording survives chat switches.
+    pub(super) fn restore_pending_voice(&mut self) -> bool {
+        if !self.authenticated
+            || self.recording.is_some()
+            || self.attachments.is_some()
+            || !self.chat_content_active()
+            || self
+                .snapshot
+                .live_call
+                .as_ref()
+                .is_some_and(|call| !call.ended())
+        {
+            return false;
+        }
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        let Some(index) = self
+            .pending_voices
+            .iter()
+            .rposition(|recovered| recovered.message.chat == chat)
+        else {
+            return false;
+        };
+        let recovered = self.pending_voices.remove(index);
+        if self.reply.is_none()
+            && let Some(reply) = &recovered.reply
+        {
+            self.reply = Some(reply.clone());
+        }
+        let duration = recovered.note.duration_seconds;
+        let waveform = recovered.note.waveform.clone();
+        self.recording = Some(Panel {
+            chat: recovered.message.chat,
+            reply: recovered.reply,
+            capture: None,
+            note: Some(recovered.note),
+            progress: Progress {
+                started: true,
+                seconds: f64::from(duration),
+                levels: Default::default(),
+            },
+            next_tick: None,
+            paused: true,
+            transitioning: false,
+            preview: None,
+            waveform,
+            player: None,
+            last_status: None,
+            error: Some("Could not send the voice message. Try again.".into()),
+            view_once: recovered.message.kind == "view_once",
+        });
+        self.error = None;
+        true
     }
 
     pub(super) fn poll_recording(&mut self, elapsed: f64, tx: &mut Tx) -> bool {
         let Some(recording) = &mut self.recording else {
             return false;
         };
-        if !recording.sending
-            && (!self.authenticated || self.selected.as_deref() != Some(&recording.chat))
-        {
+        if !self.authenticated || self.selected.as_deref() != Some(&recording.chat) {
             self.cancel_recording();
             return true;
         }
         let mut changed = false;
-        let mut send = false;
         if let Some(capture) = &recording.capture {
-            if (!recording.paused || recording.transitioning || recording.finishing)
+            if (!recording.paused || recording.transitioning)
                 && recording.next_tick.is_none_or(|due| elapsed + 0.01 >= due)
             {
                 recording.next_tick = Some(elapsed + 0.08);
@@ -237,16 +347,8 @@ impl State {
                         recording.transitioning = false;
                         recording.next_tick = None;
                     }
-                    CaptureEvent::Finished(Ok(note)) => {
-                        recording.note = Some(note);
-                        recording.capture = None;
-                        recording.finishing = false;
-                        recording.transitioning = false;
-                        recording.next_tick = None;
-                        send = recording.send_when_ready;
-                    }
-                    CaptureEvent::Finished(Err(error)) => {
-                        self.error = Some(error);
+                    CaptureEvent::Finished(result) => {
+                        self.error = result.err();
                         self.recording = None;
                         return true;
                     }
@@ -269,43 +371,7 @@ impl State {
                 changed = true;
             }
         }
-        if send {
-            self.send_recording();
-        }
         changed
-    }
-
-    pub(super) fn receive_recording(
-        &mut self,
-        generation: u64,
-        result: Result<Message, String>,
-        tx: &mut Tx,
-    ) {
-        let Some(recording) = &mut self.recording else {
-            return;
-        };
-        if recording.generation != generation {
-            return;
-        }
-        self.busy = false;
-        match result {
-            Ok(message) => {
-                let reply = recording.reply.as_ref().map(|r| r.id.clone());
-                if self.reply.as_ref().map(|m| m.id.clone()) == reply {
-                    self.reply = None;
-                }
-                self.recording = None;
-                self.merge_messages(vec![message]);
-                if !self.detached {
-                    tx.scroll_to_bottom_instant("messages");
-                }
-            }
-            Err(error) => {
-                log::warn!("Voice message send failed: {error}");
-                recording.sending = false;
-                recording.error = Some("Could not send the voice message. Try again.".into());
-            }
-        }
     }
 }
 
@@ -343,19 +409,17 @@ fn round_control(
 
 fn panel(s: &State) -> El {
     let recording = s.recording.as_ref().unwrap();
-    let waiting = recording.sending || recording.finishing || recording.transitioning;
+    let waiting = recording.transitioning;
     let playing = recording.last_status.as_ref().is_some_and(|p| p.playing);
     let loading = recording.last_status.as_ref().is_some_and(|p| p.loading);
-    let status = if recording.sending {
-        "Sending voice message…"
-    } else if recording.finishing {
-        "Preparing voice message…"
-    } else if recording.transitioning {
+    let status = if recording.transitioning {
         "One moment…"
     } else if loading {
         "Loading…"
     } else if playing {
         "Audio preview"
+    } else if recording.note.is_some() {
+        "Voice message ready"
     } else if recording.paused {
         "Recording paused"
     } else if !recording.progress.started {
@@ -414,7 +478,8 @@ fn panel(s: &State) -> El {
         && !waiting
         && duration >= 0.5
         && (recording.preview.is_some() || recording.player.is_some());
-    let can_send = !waiting && duration >= 0.5 && !s.busy;
+    let can_send =
+        !waiting && duration >= 0.5 && !s.busy && s.snapshot.connection.phase == Phase::Connected;
     let mut body = col()
         .w(196.0)
         .padding(16.0)
@@ -452,7 +517,7 @@ fn panel(s: &State) -> El {
                     &DISCARD,
                     "Discard recording",
                     34.0,
-                    !recording.sending,
+                    true,
                     false,
                     State::cancel_recording,
                 ))
@@ -488,13 +553,11 @@ fn panel(s: &State) -> El {
                 .center_y()
                 .child(view_once_toggle(
                     recording.view_once,
-                    !recording.sending,
+                    true,
                     38.0,
                     "View once",
                     |s| {
-                        if let Some(recording) = &mut s.recording
-                            && !recording.sending
-                        {
+                        if let Some(recording) = &mut s.recording {
                             recording.view_once = !recording.view_once;
                         }
                     },
@@ -510,9 +573,9 @@ fn panel(s: &State) -> El {
                         .role("button")
                         .label(locale::tr("Send voice message"))
                         .help(locale::tr("Send voice message"))
-                        .on_press(move |s: &mut State| {
+                        .on_press_tx(move |s: &mut State, tx| {
                             if can_send {
-                                s.send_recording();
+                                s.send_recording(tx);
                             }
                         })
                         .child(icon(&SEND, 16.0).color(Color::BLACK))
@@ -554,12 +617,14 @@ fn panel(s: &State) -> El {
 
 pub(super) fn button(s: &State, layer: &mut Vec<El>) -> El {
     let active = s.recording.as_ref();
-    let waiting = active.is_some_and(|r| r.sending || r.finishing || r.transitioning);
+    let waiting = active.is_some_and(|r| r.transitioning);
     let enabled = s.snapshot.connection.phase == Phase::Connected
         && (!s.busy || active.is_some())
         && !waiting;
     let title = if let Some(recording) = active {
-        if recording.paused {
+        if recording.note.is_some() {
+            "Voice message ready"
+        } else if recording.paused {
             "Resume recording"
         } else {
             "Pause recording"

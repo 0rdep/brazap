@@ -7,6 +7,9 @@ use directories::ProjectDirs;
 pub struct Config {
     pub data_dir: PathBuf,
     pub demo: bool,
+    /// `BRAZAP_DEMO_DENSITY=compact` selects the compact layout as the initial
+    /// demo default. A density saved in Settings → Appearance overrides it.
+    pub demo_density: bool,
     /// `BRAZAP_MCP` override for the MCP server of the service started by this
     /// process. `None` follows the saved setting (Settings → MCP), which is off
     /// by default.
@@ -42,11 +45,21 @@ impl Config {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&data_dir, std::fs::Permissions::from_mode(0o700))?;
         }
+        let demo_density = std::env::var("BRAZAP_DEMO_DENSITY")
+            .map(|value| value.trim().eq_ignore_ascii_case("compact"))
+            .unwrap_or(false);
         Ok(Self {
             data_dir,
             demo: false,
+            demo_density,
             mcp: parse_mcp_override(std::env::var_os("BRAZAP_MCP").as_deref())?,
         })
+    }
+
+    /// The density an unsaved profile starts with: a demo can preview compact
+    /// through `BRAZAP_DEMO_DENSITY=compact`. Regular profiles start normal.
+    pub fn compact_demo(&self) -> bool {
+        self.demo && self.demo_density
     }
 
     pub fn database(&self) -> PathBuf {

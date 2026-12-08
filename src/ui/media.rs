@@ -311,6 +311,30 @@ pub(super) fn album_items<'a>(s: &'a State, message: &Message) -> Vec<&'a Messag
         .collect()
 }
 
+/// A grouped bubble should never hide a failure or say it was sent while one
+/// of its items is still queued.
+pub(super) fn grouped_status<'a>(s: &'a State, message: &'a Message) -> &'a str {
+    let mut status = message.status.as_str();
+    let mut include = |item: &'a Message| match (status, item.status.as_str()) {
+        ("failed", _) => {}
+        (_, "failed") => status = "failed",
+        (_, "sending") => status = "sending",
+        _ => {}
+    };
+    if message.album.is_some() {
+        album_items(s, message).into_iter().for_each(&mut include);
+    } else if message.kind == "sticker"
+        && let Some(index) = s
+            .timeline
+            .iter()
+            .position(|item| item.id == message.id && item.from_me)
+        && let Some(range) = sticker_row_range(s, index)
+    {
+        s.timeline[range].iter().for_each(include);
+    }
+    status
+}
+
 /// Photos and videos sent together, as phones show them: two side by side,
 /// three as a pair over a wide one, four or more as a grid whose last tile
 /// counts the rest. Each opens the viewer, which steps through the album.
@@ -363,6 +387,7 @@ pub(super) fn album(s: &State, message: &Message) -> El {
 }
 
 pub(super) fn tile(s: &State, message: &Message, w: f32, h: f32, scope: &str) -> El {
+    let pending = s.media_send_pending(message);
     let fallback = sticker_key(message);
     let image = s
         .images
@@ -423,6 +448,12 @@ pub(super) fn tile(s: &State, message: &Message, w: f32, h: f32, scope: &str) ->
                     super::locale::tr(
                         &(if s.image_failures.contains_key(&thumbnail_key(message)) {
                             "Preview unavailable"
+                        } else if pending {
+                            if message.status == "failed" {
+                                "Not sent"
+                            } else {
+                                "Sending"
+                            }
                         } else if message.has_media {
                             "Loading preview…"
                         } else if message.kind == "video" {
@@ -436,7 +467,7 @@ pub(super) fn tile(s: &State, message: &Message, w: f32, h: f32, scope: &str) ->
                 )),
         );
     }
-    if message.kind == "video" {
+    if message.kind == "video" && !pending {
         let play = message.clone();
         preview = preview.child(
             el().absolute(0.0, 0.0)

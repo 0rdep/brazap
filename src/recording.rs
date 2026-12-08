@@ -111,6 +111,16 @@ impl Recorder {
         let _ = self.commands.send(Control::Finish);
     }
 
+    /// Wait off the UI thread for a requested finish to produce the recording.
+    pub fn finished(self) -> Result<Recorded, String> {
+        for event in &self.events {
+            if let CaptureEvent::Finished(result) = event {
+                return result;
+            }
+        }
+        Err("Could not finish the voice recording.".into())
+    }
+
     pub fn try_event(&self) -> Option<CaptureEvent> {
         match self.events.try_recv() {
             Ok(event) => Some(event),

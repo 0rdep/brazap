@@ -20,6 +20,72 @@ use crate::{
     storage::{Archive, StoredMessage, outgoing, project_message},
 };
 
+/// Keep the serialized `syncing` flag true while any real WhatsApp sync is
+/// being applied. `initial_sync` is the first pairing's blocking bootstrap;
+/// the other flags describe a linked app catching up after being away.
+fn refresh_syncing(state: &mut Connection) {
+    state.syncing = state.initial_sync || state.sync_offline.is_some() || state.sync_history;
+}
+
+/// Record that WhatsApp announced real catch-up work. Only a connection that
+/// observed one of these signals may later produce a successful-catch-up token.
+fn observe_sync(state: &mut Connection) {
+    state.sync_seen = true;
+    refresh_syncing(state);
+}
+
+/// Settle the startup waiter for a linked session. `success` must only be true
+/// when `wait_for_startup_sync` returned `Ok`; its errors include teardown and
+/// timeout, neither of which proves the app caught up. An initial pairing still
+/// leaves its loading screen on either outcome, as before.
+fn settle_sync(state: &mut Connection, success: bool) {
+    let initial_pairing = state.initial_sync;
+    let caught_up = state.sync_seen;
+    state.initial_sync = false;
+    state.sync_seen = false;
+    state.sync_waiting = false;
+    state.sync_offline = None;
+    state.sync_history = false;
+    state.sync_progress = None;
+    if success && caught_up && !initial_pairing && !state.sync_failed {
+        state.sync_completed = state.sync_completed.saturating_add(1);
+    }
+    state.sync_failed = false;
+    refresh_syncing(state);
+}
+
+/// A sync source finished and no startup waiter needs to arbitrate it. This
+/// only signals success when at least one real catch-up signal was seen, no
+/// other source is still active, and this connection had no ingest failure.
+fn settle_idle_sync(state: &mut Connection) {
+    if state.phase != Phase::Connected
+        || state.sync_waiting
+        || state.initial_sync
+        || state.sync_offline.is_some()
+        || state.sync_history
+    {
+        return;
+    }
+    if state.sync_seen && !state.sync_failed {
+        state.sync_seen = false;
+        state.sync_completed = state.sync_completed.saturating_add(1);
+    } else {
+        state.sync_seen = false;
+    }
+    state.sync_failed = false;
+    refresh_syncing(state);
+}
+
+/// A history chunk failed to ingest. This is not a successful catch-up, so do
+/// not leave a pending waiter able to claim one from unrelated offline work.
+fn fail_history_sync(state: &mut Connection) {
+    state.sync_history = false;
+    state.sync_progress = None;
+    state.sync_seen = false;
+    state.sync_failed = true;
+    refresh_syncing(state);
+}
+
 pub struct Service {
     pub(crate) live_calls: crate::calling::Calls,
     pub(crate) read_slots: Semaphore,
@@ -37,6 +103,9 @@ pub struct Service {
     pub(crate) notifications_ready: AtomicBool,
     pub(crate) chat_locks_ready: AtomicBool,
     pub(crate) connected_at: AtomicU64,
+    /// App-side fence for per-connection work. Incremented on every Connected
+    /// and Disconnected, because the SDK may auto-reconnect the same Client Arc.
+    connection_epoch: AtomicU64,
     pub(crate) notification_bursts: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     pub(crate) logout_in_progress: AtomicBool,
     reset_session: AtomicBool,
@@ -70,6 +139,13 @@ impl Service {
             crate::demo::seed(&archive)
                 .await
                 .context("Populate offline demo profile")?;
+        } else {
+            // Older archives may still have chat locks in events or history only.
+            // Restore those settings before serving any cached conversations.
+            archive
+                .restore_chat_settings()
+                .await
+                .context("Restore cached chat settings")?;
         }
         // A confirmed unlink may have been interrupted before local cleanup.
         // No SDK client exists yet, so this is a safe storage reset boundary.
@@ -119,6 +195,7 @@ impl Service {
             notifications_ready: AtomicBool::new(false),
             chat_locks_ready: AtomicBool::new(false),
             connected_at: AtomicU64::new(0),
+            connection_epoch: AtomicU64::new(0),
             notification_bursts: Mutex::new(Default::default()),
             logout_in_progress: AtomicBool::new(false),
             reset_session: AtomicBool::new(false),
@@ -162,6 +239,15 @@ impl Service {
         self.revision.clone()
     }
 
+    /// A background history chunk failed before it could be archived. Clear
+    /// its activity without minting a successful-catch-up token.
+    async fn failed_history_sync(&self) {
+        let mut state = self.connection.write().await;
+        fail_history_sync(&mut state);
+        drop(state);
+        self.changed();
+    }
+
     pub(crate) fn media_job_running(&self, key: &str) -> bool {
         self.media_jobs
             .lock()
@@ -179,9 +265,6 @@ impl Service {
                 self.restart.notified().await;
             }
             return;
-        }
-        if let Err(error) = self.archive.restore_chat_settings().await {
-            log::warn!("Could not restore chat settings: {error}");
         }
         if let Err(error) = self.archive.restore_contact_names().await {
             log::warn!("Could not restore contact names: {error}");
@@ -333,11 +416,13 @@ impl Service {
                         }
                     } else if !self.stopping.load(Ordering::Relaxed) {
                         let mut state = self.connection.write().await;
+                        self.connection_epoch.fetch_add(1, Ordering::AcqRel);
                         *state = Connection {
                             // A failed unlink keeps the stored login and
                             // reconnects; the pending state hid it from the UI.
                             has_session: logout.is_some() || state.has_session,
                             initial_sync: logout.is_none() && state.initial_sync,
+                            sync_completed: state.sync_completed,
                             qr: state.qr.take(),
                             qr_expires_at: state.qr_expires_at,
                             notice: logout_result.as_ref().err().cloned(),
@@ -604,6 +689,7 @@ impl Service {
                     | Event::PairingCode(_)
                     | Event::OfflineSyncPreview(_)
                     | Event::OfflineSyncCompleted(_)
+                    | Event::OfflineSyncInterrupted(_)
             )
         {
             return Ok(());
@@ -612,93 +698,128 @@ impl Service {
             Event::Connected(_) => {
                 self.notifications_ready.store(false, Ordering::Release);
                 self.connected_at.store(now() as u64, Ordering::Release);
+                let epoch;
                 {
                     let mut state = self.connection.write().await;
+                    // The SDK may auto-reconnect the same Client Arc, so the
+                    // pointer alone cannot fence a previous connection's
+                    // waiter. Every authenticated generation gets an epoch.
+                    epoch = self.connection_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                     let initial_sync = state.initial_sync;
+                    // WhatsApp can announce the offline backlog and start
+                    // history before it publishes Connected. Keep those real
+                    // signals across the state reset instead of dropping the
+                    // catch-up banner for this connection.
+                    let sync_offline = state.sync_offline.take();
+                    let sync_history = state.sync_history;
+                    let sync_progress = state.sync_progress;
+                    let sync_seen = state.sync_seen;
+                    let sync_completed = state.sync_completed;
                     *state = Connection {
                         phase: Phase::Connected,
                         has_session: true,
                         initial_sync,
-                        syncing: initial_sync,
+                        sync_offline,
+                        sync_history,
+                        sync_progress,
+                        sync_seen,
+                        sync_waiting: true,
+                        sync_completed,
                         ..Default::default()
                     };
+                    refresh_syncing(&mut state);
                 }
                 let weak = Arc::downgrade(self);
                 let ready_client = client.clone();
                 tokio::spawn(async move {
-                    let ready = ready_client
+                    let outcome = ready_client
                         .wait_for_startup_sync(std::time::Duration::from_secs(120))
-                        .await
-                        .is_ok();
-                    if let Some(service) = weak.upgrade() {
+                        .await;
+                    let ready = outcome.is_ok();
+                    let Some(service) = weak.upgrade() else {
+                        return;
+                    };
+                    // The SDK's wait is scoped to its own connection generation,
+                    // but an auto-reconnect can keep the same Client Arc. Our
+                    // epoch is the fence for this task's state update.
+                    if service.connection_epoch.load(Ordering::Acquire) != epoch {
+                        return;
+                    }
+                    let current = service.client.read().await;
+                    if !current
+                        .as_ref()
+                        .is_some_and(|c| Arc::ptr_eq(c, &ready_client))
+                    {
+                        return;
+                    }
+                    drop(current);
+                    {
+                        let mut state = service.connection.write().await;
+                        if service.connection_epoch.load(Ordering::Acquire) != epoch {
+                            return;
+                        }
+                        // Only an Ok wait proves the startup drain and known
+                        // history tasks settled. A timeout or teardown clears
+                        // the banner without minting a success token.
+                        settle_sync(&mut state, ready);
+                        drop(state);
+                        service.changed();
+                    }
+                    if ready {
+                        if service.connection_epoch.load(Ordering::Acquire) != epoch {
+                            return;
+                        }
+                        if !service.chat_locks_ready.load(Ordering::Acquire) {
+                            // The app previously ignored lock mutations. Replay this
+                            // collection once per process so cached SDK versions cannot
+                            // leave the application unaware of the phone's locks.
+                            let synced=ready_client.resync_app_state(
+                                [whatsapp_rust::wacore::appstate::patch_decode::WAPatchName::RegularLow],
+                                whatsapp_rust::AppStateResyncMode::Snapshot,
+                            ).await.is_ok_and(|report|report.all_synced());
+                            if synced {
+                                service.chat_locks_ready.store(true, Ordering::Release);
+                            } else {
+                                log::warn!(
+                                    "Could not refresh all chat privacy state; automatic history remains paused. Notifications use archived chat visibility."
+                                );
+                            }
+                        }
                         let current = service.client.read().await;
                         if current
                             .as_ref()
                             .is_some_and(|c| Arc::ptr_eq(c, &ready_client))
                         {
-                            let mut state = service.connection.write().await;
-                            state.initial_sync = false;
-                            state.syncing = false;
-                            if ready {
-                                state.sync_progress = None;
-                            }
+                            service.notifications_ready.store(true, Ordering::Release);
+                            service.history_prefetch.wake();
                             service.changed();
                         }
-                    }
-                    if ready {
-                        if let Some(service) = weak.upgrade() {
-                            if !service.chat_locks_ready.load(Ordering::Acquire) {
-                                // The app previously ignored lock mutations. Replay this
-                                // collection once per process so cached SDK versions cannot
-                                // leave the application unaware of the phone's locks.
-                                let synced=ready_client.resync_app_state(
-                                    [whatsapp_rust::wacore::appstate::patch_decode::WAPatchName::RegularLow],
-                                    whatsapp_rust::AppStateResyncMode::Snapshot,
-                                ).await.is_ok_and(|report|report.all_synced());
-                                if synced {
-                                    service.chat_locks_ready.store(true, Ordering::Release);
-                                } else {
-                                    log::warn!(
-                                        "Could not refresh all chat privacy state; automatic history remains paused. Notifications use archived chat visibility."
-                                    );
+                        drop(current);
+                        if service
+                            .archive
+                            .preference("phone_contacts_synced_v1".into())
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_none()
+                        {
+                            match ready_client.resync_app_state(
+                                [whatsapp_rust::wacore::appstate::patch_decode::WAPatchName::CriticalUnblockLow],
+                                whatsapp_rust::AppStateResyncMode::Snapshot,
+                            ).await {
+                                Ok(report) if report.all_synced() => {
+                                    if let Err(error) = service.archive.set_preference("phone_contacts_synced_v1".into(),"1".into()).await { log::warn!("Could not save contact sync coverage: {error}"); }
+                                    service.changed();
                                 }
+                                result => log::debug!("Phone contact snapshot not ready: {result:?}"),
                             }
-                            let current = service.client.read().await;
-                            if current
-                                .as_ref()
-                                .is_some_and(|c| Arc::ptr_eq(c, &ready_client))
-                            {
-                                service.notifications_ready.store(true, Ordering::Release);
-                                service.history_prefetch.wake();
-                                service.changed();
-                            }
-                            drop(current);
-                            if service
-                                .archive
-                                .preference("phone_contacts_synced_v1".into())
-                                .await
-                                .ok()
-                                .flatten()
-                                .is_none()
-                            {
-                                match ready_client.resync_app_state(
-                                    [whatsapp_rust::wacore::appstate::patch_decode::WAPatchName::CriticalUnblockLow],
-                                    whatsapp_rust::AppStateResyncMode::Snapshot,
-                                ).await {
-                                    Ok(report) if report.all_synced() => {
-                                        if let Err(error) = service.archive.set_preference("phone_contacts_synced_v1".into(),"1".into()).await { log::warn!("Could not save contact sync coverage: {error}"); }
-                                        service.changed();
-                                    }
-                                    result => log::debug!("Phone contact snapshot not ready: {result:?}"),
-                                }
-                            }
-                            service.flush_read_sync().await;
-                            if let Err(error) = service.refresh_chat_names().await {
-                                log::debug!("Chat names refresh: {error}");
-                            }
-                            if let Err(error) = service.warm_avatars().await {
-                                log::debug!("Avatar cache warmup: {error}");
-                            }
+                        }
+                        service.flush_read_sync().await;
+                        if let Err(error) = service.refresh_chat_names().await {
+                            log::debug!("Chat names refresh: {error}");
+                        }
+                        if let Err(error) = service.warm_avatars().await {
+                            log::debug!("Avatar cache warmup: {error}");
                         }
                     }
                 });
@@ -731,15 +852,44 @@ impl Service {
             }
             Event::OfflineSyncCompleted(_) => {
                 self.notifications_ready.store(true, Ordering::Release);
+                let mut state = self.connection.write().await;
+                state.sync_offline = None;
+                settle_idle_sync(&mut state);
             }
-            Event::OfflineSyncPreview(_) => {
-                self.connection.write().await.syncing = true;
+            Event::OfflineSyncPreview(preview) => {
+                let total = preview.total.max(0) as u32;
+                let mut state = self.connection.write().await;
+                state.sync_offline = (total > 0).then_some(crate::model::OfflineBacklog {
+                    total,
+                    messages: preview.messages.max(0) as u32,
+                    app_data: preview.app_data_changes.max(0) as u32,
+                });
+                if total > 0 {
+                    observe_sync(&mut state);
+                } else {
+                    refresh_syncing(&mut state);
+                }
+            }
+            Event::OfflineSyncInterrupted(_) => {
+                // The drain ended without its completion marker; the rest is
+                // still queued server-side. Drop the claim, but never mint a
+                // success token for it.
+                let mut state = self.connection.write().await;
+                state.sync_offline = None;
+                state.sync_seen = false;
+                refresh_syncing(&mut state);
             }
             Event::PairSuccess(_) => {
                 let mut state = self.connection.write().await;
                 state.has_session = true;
                 state.initial_sync = true;
                 state.syncing = false;
+                state.sync_offline = None;
+                state.sync_history = false;
+                state.sync_progress = None;
+                state.sync_seen = false;
+                state.sync_waiting = false;
+                state.sync_failed = false;
                 state.phase = Phase::Reconnecting;
                 state.qr = None;
                 state.pairing_code = None;
@@ -755,9 +905,23 @@ impl Service {
                 }
                 self.notifications_ready.store(false, Ordering::Release);
                 let mut state = self.connection.write().await;
+                // A different authenticated generation may follow on the same
+                // Client Arc. Invalidate anything the old connection's waiter
+                // could still settle.
+                self.connection_epoch.fetch_add(1, Ordering::AcqRel);
+                // The drain and history tasks belong to the connection that
+                // ended. A fresh preview or history chunk will re-arm the
+                // banner if the replacement connection still has a backlog.
+                state.sync_offline = None;
+                state.sync_history = false;
+                state.sync_progress = None;
+                state.sync_seen = false;
+                state.sync_waiting = false;
+                state.sync_failed = false;
                 if state.phase != Phase::LoggedOut {
                     state.phase = Phase::Reconnecting;
                 }
+                refresh_syncing(&mut state);
             }
             Event::LoggedOut(event) => {
                 // Client::logout emits this event even when the unlink IQ failed.
@@ -798,6 +962,12 @@ impl Service {
                 state.has_session = false;
                 state.initial_sync = false;
                 state.syncing = false;
+                state.sync_offline = None;
+                state.sync_history = false;
+                state.sync_progress = None;
+                state.sync_seen = false;
+                state.sync_waiting = false;
+                state.sync_failed = false;
                 state.phase = Phase::Pairing;
                 state.notice = None;
                 state.qr = Some(qr.code.clone());
@@ -1249,23 +1419,61 @@ impl Service {
                         != wa::history_sync::HistorySyncType::RECENT_CONVERSATIONS_ON_DEMAND as i32;
                 if background {
                     let mut state = self.connection.write().await;
-                    state.syncing = true;
-                    state.sync_progress = progress.map(|value| value.clamp(0, 100) as u32);
+                    state.sync_history = true;
+                    if let Some(progress) = progress {
+                        // 100% is the final chunk; the progress bar is kept
+                        // off once WhatsApp says there is nothing left.
+                        let progress = progress.min(100);
+                        state.sync_progress = (progress < 100).then_some(progress);
+                    }
+                    observe_sync(&mut state);
+                    drop(state);
                     self.changed();
                 }
                 let history = history.clone();
-                let decoded = tokio::task::spawn_blocking(move || history.get().cloned()).await?;
-                if let Some(decoded) = decoded {
-                    ingest_history(&self.archive, &decoded).await?;
-                    self.archive
-                        .history_response(request_id.as_deref(), decoded.progress.or(progress))
-                        .await?;
+                let decoded =
+                    match tokio::task::spawn_blocking(move || history.get().cloned()).await {
+                        Ok(decoded) => decoded,
+                        Err(error) => {
+                            if background {
+                                self.failed_history_sync().await;
+                            }
+                            return Err(error.into());
+                        }
+                    };
+                let Some(decoded) = decoded else {
+                    // `LazyHistorySync::get` returns None only when the payload
+                    // cannot be inflated or decoded. That is an ingest failure,
+                    // not an empty chunk.
+                    if background {
+                        self.failed_history_sync().await;
+                    }
+                    bail!("Could not decode a history sync chunk");
+                };
+                if let Err(error) = ingest_history(&self.archive, &decoded).await {
+                    if background {
+                        self.failed_history_sync().await;
+                    }
+                    return Err(error);
+                }
+                if let Err(error) = self
+                    .archive
+                    .history_response(request_id.as_deref(), decoded.progress.or(progress))
+                    .await
+                {
+                    if background {
+                        self.failed_history_sync().await;
+                    }
+                    return Err(error);
                 }
                 if background {
                     let mut state = self.connection.write().await;
-                    if state.sync_progress == Some(100) {
-                        state.syncing = false;
+                    if progress.is_some_and(|progress| progress >= 100) {
+                        state.sync_history = false;
+                        state.sync_progress = None;
                     }
+                    settle_idle_sync(&mut state);
+                    drop(state);
                     self.history_prefetch.synced();
                 }
             }
@@ -1296,6 +1504,30 @@ impl Service {
         }
         self.changed();
         Ok(())
+    }
+
+    /// Open a linked profile's local chat list without waiting for WhatsApp,
+    /// call history, or other secondary data. Use the same visibility rules
+    /// as the normal snapshot, and check session state again after reading.
+    #[cfg(feature = "desktop")]
+    pub(crate) async fn desktop_bootstrap(&self) -> Result<Option<Snapshot>> {
+        let readable = |connection: &Connection| connection.has_session && !connection.initial_sync;
+        if !readable(&*self.connection.read().await) {
+            return Ok(None);
+        }
+        let chats = self.archive.chats().await?;
+        let connection = self.connection.read().await.clone();
+        if !readable(&connection) {
+            return Ok(None);
+        }
+        Ok(Some(Snapshot {
+            chats,
+            connection,
+            settings: self.settings.read().await.clone(),
+            updates: self.updates.read().await.clone(),
+            revision: self.revision(),
+            ..Default::default()
+        }))
     }
 
     pub async fn snapshot(&self, selected_chat: Option<String>) -> Result<Snapshot> {
@@ -1425,15 +1657,17 @@ impl Service {
     }
 
     pub async fn send_voice(&self, upload: crate::model::VoiceUpload) -> Result<Message> {
-        self.send_voice_with(upload, None).await
+        self.send_voice_with(upload, None, None).await
     }
 
     /// [`Self::send_voice`]; `early` gets the message as soon as it shows as sending.
     pub(crate) async fn send_voice_with(
         &self,
         upload: crate::model::VoiceUpload,
+        identity: Option<crate::outbox::SendIdentity>,
         early: Option<tokio::sync::oneshot::Sender<Message>>,
     ) -> Result<Message> {
+        let (id, timestamp) = crate::outbox::SendIdentity::checked(identity)?;
         self.archive.allow_chat(&upload.chat).await?;
         ensure!(
             (1..=600).contains(&upload.duration_seconds),
@@ -1474,7 +1708,9 @@ impl Service {
                 message = crate::content::into_view_once(message)?;
             }
             let media = (!upload.view_once).then_some(bytes);
-            return self.demo_send(upload.chat, message, media).await;
+            return self
+                .demo_send_as(upload.chat, message, media, id, timestamp)
+                .await;
         }
         let client = self.connected().await?;
         let turn = self.send_order.ticket();
@@ -1510,7 +1746,7 @@ impl Service {
             message = crate::content::into_view_once(message)?;
         }
         let staged = self
-            .stage_outgoing(&client, &jid, &message, media, None)
+            .stage_outgoing(&client, &jid, &message, media, id, timestamp)
             .await?;
         if let Some(early) = early {
             let _ = early.send(staged.clone());
@@ -1569,6 +1805,7 @@ impl Service {
             None,
             None,
             None,
+            None,
         )
         .await
     }
@@ -1576,6 +1813,17 @@ impl Service {
     /// Opens an album in `chat` for `images` photos and `videos` videos, which follow
     /// with [`Self::send_attachment_with`] under the returned album id.
     pub async fn start_album(&self, chat: String, images: u32, videos: u32) -> Result<String> {
+        self.start_album_with(chat, images, videos, None).await
+    }
+
+    pub(crate) async fn start_album_with(
+        &self,
+        chat: String,
+        images: u32,
+        videos: u32,
+        identity: Option<crate::outbox::SendIdentity>,
+    ) -> Result<String> {
+        let (id, timestamp) = crate::outbox::SendIdentity::checked(identity)?;
         self.archive.allow_chat(&chat).await?;
         ensure!(
             (2..=100).contains(&(images + videos)),
@@ -1583,15 +1831,18 @@ impl Service {
         );
         let message = crate::content::album(images, videos);
         if self.config.demo {
-            return Ok(self.demo_send(chat, message, None).await?.id);
+            return Ok(self
+                .demo_send_as(chat, message, None, id, timestamp)
+                .await?
+                .id);
         }
         let client = self.connected().await?;
         let turn = self.send_order.ticket();
         turn.wait().await;
-        Ok(self
-            .send_prepared(client, chat.parse()?, message, None)
-            .await?
-            .id)
+        let staged = self
+            .stage_outgoing(&client, &chat.parse()?, &message, None, id, timestamp)
+            .await?;
+        Ok(self.send_staged(client, staged, message).await?.id)
     }
 
     /// Sends photos and videos together as one album. Each item keeps its own caption,
@@ -1625,6 +1876,7 @@ impl Service {
                     None,
                     Some(album.clone()),
                     None,
+                    None,
                 )
                 .await?,
             );
@@ -1645,8 +1897,10 @@ impl Service {
         mention_everyone: bool,
         reply: Option<crate::model::MessageCursor>,
         album: Option<String>,
+        identity: Option<crate::outbox::SendIdentity>,
         early: Option<tokio::sync::oneshot::Sender<Message>>,
     ) -> Result<Message> {
+        let (id, timestamp) = crate::outbox::SendIdentity::checked(identity)?;
         self.archive.allow_chat(&chat).await?;
         let quote = match &reply {
             Some(target) => Some(self.quote_context(&chat, target).await?),
@@ -1679,7 +1933,9 @@ impl Service {
         );
         if self.config.demo {
             return self
-                .demo_attachment(chat, path, kind, caption, view_once, quote, album)
+                .demo_attachment(
+                    chat, path, kind, caption, view_once, quote, album, id, timestamp,
+                )
                 .await;
         }
         let client = self.connected().await?;
@@ -1785,13 +2041,18 @@ impl Service {
         if view_once {
             pending = crate::content::into_view_once(pending)?;
         }
+        // Hold the source open before acknowledging staging. The desktop can
+        // then release a pasted file's temporary path while the upload runs.
+        let source = tokio::fs::File::open(path)
+            .await
+            .context("Cannot open attachment")?;
         let staged = self
-            .stage_outgoing(&client, &chat.parse()?, &pending, media, None)
+            .stage_outgoing(&client, &chat.parse()?, &pending, media, id, timestamp)
             .await?;
         if let Some(early) = early {
             let _ = early.send(staged.clone());
         }
-        let uploaded = upload_file(&client, path.to_owned(), media_type)
+        let uploaded = upload_file(&client, source.into_std().await, media_type)
             .await
             .and_then(build);
         self.send_uploaded(client, staged, uploaded, turn).await
@@ -1805,7 +2066,7 @@ impl Service {
         media: Option<Vec<u8>>,
     ) -> Result<Message> {
         let staged = self
-            .stage_outgoing(&client, &jid, &message, media, None)
+            .stage_outgoing(&client, &jid, &message, media, None, None)
             .await?;
         self.send_staged(client, staged, message).await
     }
@@ -1818,6 +2079,7 @@ impl Service {
         message: &wa::Message,
         media: Option<Vec<u8>>,
         id: Option<String>,
+        timestamp: Option<i64>,
     ) -> Result<Message> {
         self.archive.allow_chat(&jid.to_string()).await?;
         let chat = self.archive.canonical_chat(&jid.to_string()).await?;
@@ -1833,11 +2095,17 @@ impl Service {
             None => client.generate_message_id().to_string(),
         };
         let mut row = outgoing(chat, id, message);
+        if let Some(timestamp) = timestamp {
+            row.view.timestamp = timestamp;
+        }
         row.view.status = "sending".into();
         let mut view = row.view.clone();
         self.archive.store_messages(vec![row], true).await?;
         if let Some(bytes) = media {
-            self.archive.put_media(&view, bytes).await?;
+            if let Err(error) = self.archive.put_media(&view, bytes).await {
+                self.fail_staged(&view).await?;
+                return Err(error);
+            }
             view.has_media = true;
         }
         self.changed();
@@ -2391,12 +2659,11 @@ pub(crate) async fn ingest_history(archive: &Archive, history: &wa::HistorySync)
 /// whatever the file's size.
 async fn upload_file(
     client: &Client,
-    path: std::path::PathBuf,
+    source: std::fs::File,
     media_type: whatsapp_rust::download::MediaType,
 ) -> Result<whatsapp_rust::upload::UploadResponse> {
     let (encrypted, info) = tokio::task::spawn_blocking(move || -> Result<_> {
-        let source =
-            std::io::BufReader::new(std::fs::File::open(&path).context("Cannot open attachment")?);
+        let source = std::io::BufReader::new(source);
         let mut writer = std::io::BufWriter::new(tempfile::tempfile()?);
         let info = whatsapp_rust::wacore::upload::encrypt_media_streaming(
             source,

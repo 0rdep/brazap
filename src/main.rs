@@ -7,13 +7,6 @@ use anyhow::{Context, Result};
 static ALLOCATOR: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
 
 fn main() {
-    // Rune can paint a window's first frame on the CPU before its GPU is ready. On
-    // Windows that frame briefly misses glyphs when the window reopens from the tray;
-    // the GPU path is ready a moment later with complete text. Explicit values win.
-    if std::env::var_os("RUNE_CPU_FIRST").is_none() {
-        // SAFETY: the first statement of main, before any other thread exists.
-        unsafe { std::env::set_var("RUNE_CPU_FIRST", "0") };
-    }
     // Rune reports UI commits slower than this on stderr, which Windows
     // builds forward to brazap.log (`logging::capture_stderr`): what a slow
     // machine spent its time on (view, layout, text) and what caused it.
@@ -150,40 +143,17 @@ fn run() -> Result<()> {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            let activated = runtime.block_on(brazap::ipc::activate_existing(
+            let _activated = runtime.block_on(brazap::ipc::activate_existing(
                 &config,
                 initial_chat.as_deref(),
             ))?;
             #[cfg(target_os = "windows")]
-            if let Some(pid) = activated["pid"].as_u64() {
+            if let Some(pid) = _activated["pid"].as_u64() {
                 brazap::windows_integration::allow_activation(pid as u32);
             }
             return Ok(());
         }
-        let mut service_running = false;
-        if let Ok(remote) = brazap::ipc::Remote::load(&config) {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            let activated = runtime.block_on(async {
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    remote.request("brazap/activate", serde_json::json!({"chat":initial_chat})),
-                )
-                .await
-            });
-            service_running = matches!(&activated, Ok(Ok(_)));
-            if matches!(activated, Ok(Ok(ref value)) if value["accepted"].as_bool()==Some(true)) {
-                #[cfg(target_os = "windows")]
-                if let Ok(Ok(value)) = &activated
-                    && let Some(pid) = value["pid"].as_u64()
-                {
-                    brazap::windows_integration::allow_activation(pid as u32);
-                }
-                return Ok(());
-            }
-        }
-        if !service_running {
+        if let Some(_service_lease) = brazap::ipc::idle_service_lease(&config)? {
             match brazap::updates::install_pending(&config) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}

@@ -24,12 +24,22 @@ fn lock_is_held(error: &std::io::Error) -> bool {
 
 /// Keep the lease alive for the whole UI lifetime, independently of a headless service.
 pub fn desktop_lease(config: &Config) -> Result<Option<File>> {
+    profile_lease(config, "desktop.lock")
+}
+
+/// Hold this while applying a staged update so an active headless service can
+/// keep running. A stale instance.json is not evidence of a live service.
+pub fn idle_service_lease(config: &Config) -> Result<Option<File>> {
+    profile_lease(config, "service.lock")
+}
+
+fn profile_lease(config: &Config, name: &str) -> Result<Option<File>> {
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(config.data_dir.join("desktop.lock"))?;
+        .open(config.data_dir.join(name))?;
     match fs2::FileExt::try_lock_exclusive(&file) {
         Ok(()) => Ok(Some(file)),
         Err(error) if lock_is_held(&error) => Ok(None),
@@ -80,6 +90,16 @@ impl Remote {
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_wait(method, params, Some(Duration::from_secs(120)))
+            .await
+    }
+
+    async fn request_wait(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
         let mut stream = BufReader::new(
             TcpStream::connect(self.address)
                 .await
@@ -91,9 +111,11 @@ impl Remote {
             &json!({"token":self.token,"message":message}),
         )
         .await?;
-        let response = tokio::time::timeout(Duration::from_secs(120), read_message(&mut stream))
-            .await??
-            .context("Brazap disconnected")?;
+        let response = match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, read_message(&mut stream)).await?,
+            None => read_message(&mut stream).await,
+        }?
+        .context("Brazap disconnected")?;
         if let Some(error) = response.get("error") {
             bail!(
                 "{}",
@@ -123,6 +145,14 @@ impl Remote {
 
     pub async fn call(&self, name: &str, args: Value) -> Result<Value> {
         self.request("brazap/call", json!({"name":name,"arguments":args}))
+            .await
+    }
+
+    /// Wait for the service to open the upload source (or return the final
+    /// result), even when preparation takes longer than the regular RPC timeout.
+    #[cfg(feature = "desktop")]
+    pub(crate) async fn call_upload(&self, name: &str, args: Value) -> Result<Value> {
+        self.request_wait("brazap/call", json!({"name":name,"arguments":args}), None)
             .await
     }
 
@@ -165,6 +195,15 @@ impl Remote {
 }
 
 pub async fn start_or_connect(config: Config) -> Result<Instance> {
+    open_or_connect(config, None).await
+}
+
+/// The desktop can read SQLite as its window opens; WhatsApp and maintenance
+/// start after the first frame. Existing services are already running.
+pub(crate) async fn open_or_connect(
+    config: Config,
+    ready: Option<Arc<tokio::sync::Notify>>,
+) -> Result<Instance> {
     let lock_path = config.data_dir.join("service.lock");
     let file = OpenOptions::new()
         .read(true)
@@ -192,7 +231,13 @@ pub async fn start_or_connect(config: Config) -> Result<Instance> {
             options
                 .open(path)?
                 .write_all(&serde_json::to_vec(&remote)?)?;
-            tokio::spawn(service.clone().run());
+            let background_service = service.clone();
+            tokio::spawn(async move {
+                if let Some(ready) = ready {
+                    ready.notified().await;
+                }
+                background_service.run().await;
+            });
             tokio::spawn(serve(listener, service.clone(), remote.token.clone(), file));
             Ok(Instance {
                 remote,

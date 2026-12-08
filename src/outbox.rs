@@ -23,6 +23,26 @@ pub(crate) fn checked_id(id: String) -> Result<String> {
 pub(crate) fn new_id() -> String {
     whatsapp_rust::wacore::request::RequestUtils::message_id_at(None, now() as u64)
 }
+
+/// The identity assigned at Send, before the desktop calls the service.
+#[derive(serde::Deserialize)]
+pub(crate) struct SendIdentity {
+    pub message_id: String,
+    pub timestamp: i64,
+}
+
+impl SendIdentity {
+    pub(crate) fn checked(identity: Option<Self>) -> Result<(Option<String>, Option<i64>)> {
+        match identity {
+            Some(identity) => Ok((
+                Some(checked_id(identity.message_id)?),
+                Some(identity.timestamp).filter(|t| t.abs_diff(now()) <= 86_400),
+            )),
+            None => Ok((None, None)),
+        }
+    }
+}
+
 pub(crate) fn confirmed(status: &str) -> bool {
     matches!(status, "sent" | "delivered" | "read" | "played")
 }

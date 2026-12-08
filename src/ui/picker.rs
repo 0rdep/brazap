@@ -220,7 +220,6 @@ impl State {
             self.send_reaction(target, text);
         } else if self.picker.for_attachment {
             if let Some(panel) = &mut self.attachments
-                && !panel.sending
                 && let Some(item) = panel.items.get_mut(panel.selected)
             {
                 item.caption.insert(&text);
@@ -258,7 +257,6 @@ fn trigger_for(s: &State, layer: &mut Vec<El>, attachment: bool) -> El {
                     .as_ref()
                     .is_some_and(|p| p.caption_available()))
             || (s.attachments.is_some() && !attachment)
-            || s.attachments.as_ref().is_some_and(|p| p.sending)
         {
             return;
         }
@@ -475,11 +473,11 @@ fn view(s: &State) -> El {
                                         .role("button")
                                         .label(description)
                                         .help(description)
-                                        .on_press(move |s: &mut State| {
+                                        .on_press_tx(move |s: &mut State, tx| {
                                             if let Some(chat) = s.selected.clone() {
                                                 s.picker.open = false;
                                                 s.picker.images.clear();
-                                                s.send_sticker(chat, hash.clone());
+                                                s.send_sticker(chat, hash.clone(), tx);
                                             }
                                         });
                                     cell = cell.child(

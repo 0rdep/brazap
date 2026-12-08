@@ -244,25 +244,32 @@ impl State {
         self.search.open && self.section == super::Section::Messages && !self.preferences.open
     }
 
-    /// Opens the sidebar search across every kind of chat; the chips then filter it.
-    pub(super) fn open_search(&mut self) {
-        self.close_story();
-        self.preferences.open = false;
-        self.section = super::Section::Messages;
-        self.search.clear();
-        self.search.open = true;
-        self.search_kind = crate::model::ChatKind::All;
+    /// Opens the sidebar search in the current section; Settings returns to Messages.
+    pub(super) fn open_search(&mut self, tx: &mut Tx) {
+        if !self.search.open {
+            self.close_story();
+            if self.preferences.open {
+                self.section = super::Section::Messages;
+            }
+            self.preferences.open = false;
+            self.search.clear();
+            self.search.open = true;
+            self.search_kind = self.chat_kind;
+        }
+        self.chat_filter_open = false;
+        self.composer_focus_at = None;
+        self.search_focus_at = None;
         self.draft.focused = false;
         self.chat_search.edit.focused = false;
-        // The field mounts this frame; focus it on the next.
-        self.search_focus_at = Some(std::time::Instant::now() + Duration::from_millis(16));
+        super::sidebar::focus_search(tx);
     }
 
-    /// Back to the screen the search was opened from.
     pub(super) fn close_search(&mut self) {
-        self.search.clear();
-        self.search.open = false;
-        self.search.edit.focused = false;
+        if self.search.open {
+            self.search.clear();
+            self.search.open = false;
+            self.search.edit.focused = false;
+        }
     }
 
     /// Opens the chat for the number or link in the sidebar search, after WhatsApp

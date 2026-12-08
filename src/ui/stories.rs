@@ -259,6 +259,8 @@ impl State {
 }
 
 pub(super) fn chat_avatar(s: &State, chat: &crate::model::Chat) -> El {
+    let compact = super::view::compact(s);
+    let size = if compact { 28.0 } else { 38.0 };
     let unread = s.snapshot.statuses.iter().any(|u| {
         !u.viewed
             && chat.matches_jid(&u.message.sender)
@@ -270,15 +272,16 @@ pub(super) fn chat_avatar(s: &State, chat: &crate::model::Chat) -> El {
             &chat.jid,
             &super::sidebar::chat_title(chat),
             chat.photo_version,
-            38.0,
+            size,
         );
     }
     let sender = chat.jid.clone();
-    el().size(42.0, 42.0)
+    let ring = if compact { 34.0 } else { 42.0 };
+    el().size(ring, ring)
         .key(format!("status-avatar-{}", chat.jid))
-        .radius(21.0)
+        .radius(ring / 2.0)
         .border(2.0, MINT)
-        .padding(3.0)
+        .padding(if compact { 2.0 } else { 3.0 })
         .center()
         .role("button")
         .label(super::locale::format(
@@ -292,13 +295,13 @@ pub(super) fn chat_avatar(s: &State, chat: &crate::model::Chat) -> El {
                 &chat.jid,
                 &super::sidebar::chat_title(chat),
                 chat.photo_version,
-                32.0,
+                if compact { 26.0 } else { 32.0 },
             )
-            .clip_rounded(16.0),
+            .clip_rounded(if compact { 13.0 } else { 16.0 }),
         )
 }
 
-pub(super) fn list(s: &State) -> El {
+pub(super) fn list(s: &State, query: &str) -> El {
     let mut list = col()
         .w_full()
         .grow(1.0)
@@ -307,15 +310,9 @@ pub(super) fn list(s: &State) -> El {
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         });
-    let rows = authors(s);
-    if rows.is_empty() {
-        return list.child(
-            label(super::locale::tr("No status updates yet"), 13.0, MUTED)
-                .wrap()
-                .padding(12.0),
-        );
-    }
-    for update in rows {
+    let query = query.to_lowercase();
+    let mut matches = 0;
+    for update in authors(s) {
         let m = &update.message;
         let sender = m.sender.clone();
         let name = if m.from_me {
@@ -323,6 +320,10 @@ pub(super) fn list(s: &State) -> El {
         } else {
             m.sender_name.clone()
         };
+        if !query.is_empty() && !name.to_lowercase().contains(&query) {
+            continue;
+        }
+        matches += 1;
         list = list.child(
             row()
                 .key(format!("status-author-{sender}"))
@@ -355,7 +356,20 @@ pub(super) fn list(s: &State) -> El {
                 ),
         );
     }
-    list
+    if matches > 0 {
+        list
+    } else {
+        let message = if query.is_empty() {
+            "No status updates yet"
+        } else {
+            "No results"
+        };
+        list.child(
+            label(super::locale::tr(message), 13.0, MUTED)
+                .wrap()
+                .padding(12.0),
+        )
+    }
 }
 
 /// The status pane: every kept status update as a group conversation, oldest
@@ -484,7 +498,7 @@ fn feed_row(s: &State, index: usize) -> El {
         || super::times::day(m.timestamp)
             != super::times::day(statuses[index - 1].message.timestamp)
     {
-        row = row.child(row_day(m.timestamp));
+        row = row.child(row_day(s, m.timestamp));
     }
     row.child(feed_bubble(s, update))
 }

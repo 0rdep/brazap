@@ -10,7 +10,7 @@ use rune::{
 use rune_kit::glyphs;
 
 use super::{Command, Section, State, locale, view::*};
-use crate::model::{Message, Phase};
+use crate::model::{Member, Message, Phase};
 
 const MAX_FILES: usize = 20;
 /// Videos up to this size are read to draw a poster before sending.
@@ -52,9 +52,6 @@ pub(super) struct Panel {
     generation: u64,
     pub items: Vec<Item>,
     pub selected: usize,
-    pub sending: bool,
-    sent: usize,
-    total: usize,
     /// Send the whole batch as view once. Off whenever the preview opens.
     view_once: bool,
     /// The item whose caption took the composer's text when the preview opened; the
@@ -85,16 +82,14 @@ impl Panel {
     }
 
     pub(super) fn caption_available(&self) -> bool {
-        !self.sending
-            && self
-                .items
-                .get(self.selected)
-                .is_some_and(|item| item.kind != "audio")
+        self.items
+            .get(self.selected)
+            .is_some_and(|item| item.kind != "audio")
     }
 }
 
 pub(super) struct Upload {
-    pub id: u64,
+    pub id: String,
     pub path: String,
     pub kind: String,
     pub caption: String,
@@ -106,6 +101,20 @@ pub(super) struct Upload {
     pub album: bool,
     /// The message this answers; only the batch's first item carries it.
     pub reply: Option<crate::model::MessageCursor>,
+}
+
+/// A batch whose preview closed while the service decides whether it can stage
+/// each item. Items leave with the first accepted item; the rest return to the
+/// draft if the service rejected them before taking ownership.
+pub(super) struct Sending {
+    panel: Panel,
+    remaining: usize,
+    /// The message id shown for each item.
+    ids: HashMap<String, u64>,
+    /// Mention picks consumed while preparing the captions.
+    mentions: HashMap<String, Vec<(String, Member)>>,
+    /// The reply target and the item that carried it.
+    reply: Option<(u64, Message)>,
 }
 
 fn classify(path: &std::path::Path, document: bool) -> &'static str {
@@ -198,7 +207,7 @@ pub(super) async fn prepare(source: Source) -> Result<Prepared> {
 }
 
 impl State {
-    fn chat_content_active(&self) -> bool {
+    pub(super) fn chat_content_active(&self) -> bool {
         self.selected.is_some()
             && self.section == Section::Messages
             && !self.preferences.open
@@ -210,11 +219,7 @@ impl State {
     }
 
     fn can_drop_attachments(&self) -> bool {
-        self.chat_content_active()
-            && self.authenticated
-            && self.recording.is_none()
-            && !self.busy
-            && !self.attachments.as_ref().is_some_and(|panel| panel.sending)
+        self.chat_content_active() && self.authenticated && self.recording.is_none() && !self.busy
     }
 
     fn drop_chat_files(&mut self, files: &[PathBuf]) {
@@ -253,8 +258,7 @@ impl State {
         }
         if !self.paste_attachments(content) && !content.text().is_empty() {
             if let Some(panel) = &mut self.attachments {
-                if !panel.sending
-                    && let Some(item) = panel.items.get_mut(panel.selected)
+                if let Some(item) = panel.items.get_mut(panel.selected)
                     && item.kind != "audio"
                 {
                     item.caption.insert(content.text());
@@ -269,11 +273,7 @@ impl State {
         if sources.is_empty() || !self.authenticated || self.selected.is_none() {
             return;
         }
-        if self.recording.is_some()
-            || self.forwarding.is_some()
-            || self.busy
-            || self.attachments.as_ref().is_some_and(|p| p.sending)
-        {
+        if self.recording.is_some() || self.forwarding.is_some() || self.busy {
             self.error = Some("Finish the current action before attaching files.".into());
             return;
         }
@@ -311,9 +311,6 @@ impl State {
                 generation: self.attachment_generation,
                 items: Vec::new(),
                 selected: 0,
-                sending: false,
-                sent: 0,
-                total: 0,
                 view_once: false,
                 from_draft: None,
             });
@@ -419,9 +416,6 @@ impl State {
     }
 
     pub(super) fn cancel_attachments(&mut self) {
-        if self.attachments.as_ref().is_some_and(|p| p.sending) {
-            return;
-        }
         // The caption that came from the composer goes back to its chat's draft, as last
         // edited, unless a new draft was started there.
         if let Some(panel) = self.attachments.take()
@@ -461,9 +455,6 @@ impl State {
         let Some(panel) = &mut self.attachments else {
             return;
         };
-        if panel.sending {
-            return;
-        }
         if panel.items.len() == 1 {
             self.cancel_attachments();
             return;
@@ -475,133 +466,243 @@ impl State {
         }
     }
 
-    pub(super) fn send_attachments(&mut self) {
-        // Captions as sent: picked `@Name` tags become WhatsApp's mentions.
-        let captions: Vec<(u64, String)> = self
-            .attachments
-            .as_ref()
-            .map(|panel| {
-                panel
-                    .items
-                    .iter()
-                    .map(|item| (item.id, item.caption.text.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut tagged = HashMap::new();
-        for (id, text) in captions {
-            tagged.insert(
-                id,
-                self.outgoing_text(&super::mentions::caption_key(id), &text),
-            );
-        }
-        let reply = self
-            .reply
-            .as_ref()
-            .filter(|r| self.attachments.as_ref().is_some_and(|p| p.chat == r.chat))
-            .map(Message::cursor);
+    pub(super) fn send_attachments(&mut self, tx: &mut Tx) {
         let Some(panel) = &mut self.attachments else {
             return;
         };
-        if panel.sending
-            || self.busy
+        if self.busy
             || self.snapshot.connection.phase != Phase::Connected
             || panel.items.is_empty()
             || panel.items.iter().any(|i| i.prepared.is_none())
         {
             return;
         }
+        if let Some(item) = panel
+            .items
+            .iter_mut()
+            .find(|item| item.caption.text.len() > 65_536)
+        {
+            item.error = Some("Message is too long".into());
+            return;
+        }
+        let panel = self.attachments.take().unwrap();
         let view_once = panel.view_once && panel.view_once_allowed();
-        let album = panel.album();
-        let mut uploads = Vec::new();
-        for item in &mut panel.items {
-            let prepared = item.prepared.as_ref().unwrap();
-            if item.caption.text.len() > 65536 {
-                item.error = Some("Message is too long".into());
-                return;
+        let album = panel.album().then(crate::outbox::new_id);
+        let batch = crate::outbox::new_id();
+        let timestamp = crate::model::now();
+        // Keep the draft until the service accepts each item. Nothing is written
+        // to SQLite from here: the source files stay in their prepared temp paths.
+        let mut mentions = HashMap::new();
+        for item in &panel.items {
+            let key = super::mentions::caption_key(item.id);
+            if let Some(tags) = self.draft_mentions.get(&key) {
+                mentions.insert(key, tags.clone());
             }
-            item.error = None;
-            let (caption, mentions, mention_everyone) = tagged
-                .remove(&item.id)
-                .unwrap_or_else(|| (item.caption.text.clone(), Vec::new(), false));
+        }
+        let mut reply = self.reply.take().filter(|r| r.chat == panel.chat);
+        let reply_message = reply.clone();
+        let mut reply_item = None;
+        let mut uploads = Vec::with_capacity(panel.items.len());
+        let mut messages = Vec::with_capacity(panel.items.len());
+        let mut ids = HashMap::with_capacity(panel.items.len());
+        for (index, item) in panel.items.iter().enumerate() {
+            let prepared = item.prepared.as_ref().unwrap();
+            let key = super::mentions::caption_key(item.id);
+            let (caption, tagged, mention_everyone) = self.outgoing_text(&key, &item.caption.text);
+            // The archive breaks same-second ties by ID. Keep items in the
+            // order the user picked them, even if upload work finishes later.
+            let id = format!("{}{index:02X}", &batch[..batch.len() - 2]);
+            ids.insert(id.clone(), item.id);
+            let item_album = album
+                .as_ref()
+                .filter(|_| matches!(prepared.kind, "image" | "video"));
+            let target = reply.as_ref().map(Message::cursor);
+            if reply.is_some() {
+                reply_item = Some(item.id);
+            }
+            let message = Message {
+                id: id.clone(),
+                chat: panel.chat.clone(),
+                sender: "self".into(),
+                from_me: true,
+                timestamp,
+                text: caption.clone(),
+                kind: if view_once {
+                    "view_once"
+                } else {
+                    prepared.kind
+                }
+                .into(),
+                view_once: if view_once { prepared.kind } else { "" }.into(),
+                file_name: (prepared.kind == "file").then(|| prepared.name.clone()),
+                mime: mime_guess::from_path(&prepared.path)
+                    .first()
+                    .map(|m| m.to_string()),
+                status: "sending".into(),
+                quote: reply.as_ref().map(super::local_quote),
+                album: item_album.cloned(),
+                mentions: tagged.clone(),
+                mentions_everyone: mention_everyone,
+                ..Default::default()
+            };
+            if !view_once && let Some(image) = item.image.clone() {
+                let key = super::media::thumbnail_key(&message);
+                self.images.insert(key.clone(), image);
+                self.image_order.push_back(key);
+            }
+            messages.push((message, target.clone()));
             uploads.push(Upload {
-                id: item.id,
+                id,
                 path: prepared.path.to_string_lossy().into_owned(),
                 kind: prepared.kind.into(),
                 caption,
                 view_once,
-                mentions: mentions.into_iter().map(|m| m.jid).collect(),
+                mentions: tagged.into_iter().map(|m| m.jid).collect(),
                 mention_everyone,
-                album: album && matches!(prepared.kind, "image" | "video"),
-                reply: if uploads.is_empty() {
-                    reply.clone()
-                } else {
-                    None
-                },
+                album: item_album.is_some(),
+                reply: target,
             });
+            reply = None;
         }
-        panel.total = uploads.len();
-        panel.sent = 0;
+        let sending = Sending {
+            panel,
+            remaining: uploads.len(),
+            ids,
+            mentions,
+            reply: reply_item.zip(reply_message),
+        };
+        self.error = None;
+        self.picker.open = false;
+        self.focus_composer();
+        self.trim_images();
+        self.show_pending(messages, tx);
         if self
             .tx
             .send(Command::SendAttachments(
-                panel.generation,
-                panel.chat.clone(),
+                sending.panel.chat.clone(),
+                album,
+                timestamp,
                 uploads,
             ))
-            .is_ok()
+            .is_err()
         {
-            panel.sending = true;
-            self.busy = true;
-            self.picker.open = false;
-            if reply.is_some() {
-                self.reply = None;
-            }
+            self.finish_sending_attachments(sending, Some("The local service stopped".into()));
+        } else {
+            self.sending_attachments.push(sending);
         }
     }
 
-    pub(super) fn receive_attachment_sent(
+    /// Handles the service's answer for one item of a preview that already closed.
+    /// Returns whether the answer was consumed, so a pre-staging rejection is not
+    /// also shown as a failed local bubble.
+    pub(super) fn attachment_send_result(
         &mut self,
-        generation: u64,
-        id: u64,
-        result: Result<Message, String>,
-        tx: &mut Tx,
-    ) {
-        let Some(panel) = &mut self.attachments else {
-            return;
+        id: &str,
+        result: &Result<Message, String>,
+    ) -> bool {
+        let Some(index) = self
+            .sending_attachments
+            .iter()
+            .position(|sending| sending.ids.contains_key(id))
+        else {
+            return false;
         };
-        if panel.generation != generation {
-            return;
-        }
-        match result {
-            Ok(message) => {
-                panel.items.retain(|i| i.id != id);
-                panel.sent += 1;
-                panel.selected = panel.selected.min(panel.items.len().saturating_sub(1));
-                self.merge_messages(vec![message]);
-                if !self.detached {
-                    tx.scroll_to_bottom_instant("messages");
-                }
+        let Some(draft) = self.sending_attachments[index].ids.get(id).copied() else {
+            return false;
+        };
+        let staged = result.is_ok();
+        {
+            let sending = &mut self.sending_attachments[index];
+            if staged {
+                // The service opened the source before staging it.
+                sending.panel.items.retain(|item| item.id != draft);
+            } else if let Err(error) = result
+                && let Some(item) = sending.panel.items.iter_mut().find(|item| item.id == draft)
+            {
+                item.error = Some(error.clone());
             }
-            Err(error) => {
-                if let Some(item) = panel.items.iter_mut().find(|i| i.id == id) {
-                    item.error = Some(error);
-                }
-            }
+            sending.remaining = sending.remaining.saturating_sub(1);
         }
+        if self.sending_attachments[index].remaining > 0 {
+            return !staged;
+        }
+        let sending = self.sending_attachments.remove(index);
+        self.finish_sending_attachments(sending, None);
+        !staged
     }
 
-    pub(super) fn finish_attachments(&mut self, generation: u64) {
-        if let Some(panel) = &mut self.attachments
-            && panel.generation == generation
-        {
-            self.busy = false;
-            panel.sending = false;
-            if panel.items.is_empty() {
-                self.attachments = None;
-                self.draft.focused = true;
+    fn finish_sending_attachments(&mut self, mut sending: Sending, failure: Option<String>) {
+        if sending.panel.items.is_empty() {
+            return;
+        }
+        for item in &mut sending.panel.items {
+            if let Some(error) = &failure {
+                item.error = Some(error.clone());
+            } else if item.error.is_none() {
+                item.error = Some("Could not send the attachment. Try again.".into());
             }
         }
+        let failed: Vec<String> = sending
+            .ids
+            .iter()
+            .filter(|(_, draft)| sending.panel.items.iter().any(|item| item.id == **draft))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &failed {
+            self.drop_local_send(id);
+        }
+        if !self.authenticated {
+            return;
+        }
+        self.pending_attachments.push(sending);
+        self.restore_pending_attachments();
+    }
+
+    /// Reopens the newest rejected draft for the open chat. A draft waits while
+    /// another preview or send is in flight, and survives switching chats.
+    pub(super) fn restore_pending_attachments(&mut self) -> bool {
+        if !self.authenticated
+            || self.attachments.is_some()
+            || self.recording.is_some()
+            || !self.sending_attachments.is_empty()
+            || !self.chat_content_active()
+        {
+            return false;
+        }
+        let Some(chat) = self.selected.clone() else {
+            return false;
+        };
+        let Some(index) = self
+            .pending_attachments
+            .iter()
+            .rposition(|sending| sending.panel.chat == chat)
+        else {
+            return false;
+        };
+        let mut sending = self.pending_attachments.remove(index);
+        // Pick up a new generation so late preparation from an older panel
+        // cannot land in the restored one.
+        self.attachment_generation = self.attachment_generation.wrapping_add(1);
+        sending.panel.generation = self.attachment_generation;
+        sending.panel.selected = sending
+            .panel
+            .selected
+            .min(sending.panel.items.len().saturating_sub(1));
+        for item in &sending.panel.items {
+            let key = super::mentions::caption_key(item.id);
+            if let Some(tags) = sending.mentions.get(&key) {
+                self.draft_mentions.insert(key, tags.clone());
+            }
+        }
+        if self.reply.is_none()
+            && let Some((draft, message)) = sending.reply.clone()
+            && sending.panel.items.iter().any(|item| item.id == draft)
+        {
+            self.reply = Some(message);
+        }
+        self.error = None;
+        self.attachments = Some(sending.panel);
+        true
     }
 }
 
@@ -787,9 +888,7 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
                                 .unwrap_or("…"),
                         )
                         .on_press(move |s: &mut State| {
-                            if let Some(panel) = &mut s.attachments
-                                && !panel.sending
-                            {
+                            if let Some(panel) = &mut s.attachments {
                                 for item in &mut panel.items {
                                     item.caption.focused = false;
                                 }
@@ -845,7 +944,7 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
                         .caption
                 })
                 .on_input_key(super::mentions::composer_key)
-                .on_submit(|s: &mut State, _| s.send_attachments())
+                .on_submit(State::send_attachments)
                 .on_input_paste(|s: &mut State, content, _| s.paste_attachments(content))
             };
             body = body.child(
@@ -873,28 +972,14 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
                     .child(super::picker::attachment_trigger(s, &mut picker_layer)),
             );
         }
-    } else {
-        body = body.child(el().grow(1.0).center().child(label(
-            locale::tr("Sending…"),
-            13.0,
-            MUTED,
-        )));
     }
-    let ready = !panel.sending
+    let ready = !s.busy
         && !panel.items.is_empty()
         && panel.items.iter().all(|i| i.prepared.is_some())
         && s.snapshot.connection.phase == Phase::Connected;
     let view_once_allowed = panel.view_once_allowed();
     let view_once = panel.view_once && view_once_allowed;
-    let status = if panel.sending {
-        locale::format(
-            "Sending {sent} of {total}…",
-            &[
-                ("sent", panel.sent.to_string()),
-                ("total", panel.total.to_string()),
-            ],
-        )
-    } else if view_once {
+    let status = if view_once {
         locale::format(
             "{count} attachment(s) · Can be opened only once",
             &[("count", panel.items.len().to_string())],
@@ -918,13 +1003,11 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
             )
             .child(view_once_toggle(
                 view_once,
-                view_once_allowed && !panel.sending,
+                view_once_allowed,
                 40.0,
                 "View once is only available for photos and videos",
                 |s| {
-                    if let Some(panel) = &mut s.attachments
-                        && !panel.sending
-                    {
+                    if let Some(panel) = &mut s.attachments {
                         panel.view_once = !panel.view_once;
                     }
                 },
@@ -940,9 +1023,9 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
                     .role("button")
                     .label(locale::tr("Send attachments"))
                     .help(locale::tr("Send attachments"))
-                    .on_press(move |s: &mut State| {
+                    .on_press_tx(move |s: &mut State, tx| {
                         if ready {
-                            s.send_attachments();
+                            s.send_attachments(tx);
                         }
                     })
                     .child(icon(&SEND, 17.0).color(Color::BLACK))

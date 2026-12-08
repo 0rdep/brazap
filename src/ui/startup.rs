@@ -3,6 +3,14 @@ use crate::model::Phase;
 use rune::{Align, Easing, El, LoopSpec, Side, col, el};
 use serde_json::json;
 
+/// build.rs prefixes each embedded RGBA image with its two little-endian dimensions.
+pub(super) fn embedded_pixels(bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+    let (dimensions, pixels) = bytes.split_at(8);
+    let width = u32::from_le_bytes(dimensions[..4].try_into().unwrap());
+    let height = u32::from_le_bytes(dimensions[4..].try_into().unwrap());
+    (width, height, pixels.to_vec())
+}
+
 // A complete out-and-back curve: identical end positions make the loop seamless.
 const FLOAT: Easing = Easing::Piecewise(&[
     [0.0, 0.0],
@@ -44,19 +52,15 @@ pub(super) fn sync_art(s: &mut State) -> bool {
         return false;
     };
     for bytes in [
-        include_bytes!(concat!(env!("OUT_DIR"), "/startup-paper-plane.png")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/startup-envelope.png")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/startup-chat-bubble.png")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/startup-phone.png")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/startup-voice-note.png")).as_slice(),
-        include_bytes!(concat!(env!("OUT_DIR"), "/startup-photo.png")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/startup-paper-plane.rgba")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/startup-envelope.rgba")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/startup-chat-bubble.rgba")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/startup-phone.rgba")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/startup-voice-note.rgba")).as_slice(),
+        include_bytes!(concat!(env!("OUT_DIR"), "/startup-photo.rgba")).as_slice(),
     ] {
-        if let Ok(image) = image::load_from_memory(bytes) {
-            // build.rs already reduced it to 192 pixels.
-            let pixels = image.into_rgba8();
-            s.startup_art
-                .push(cache.rgba(pixels.width(), pixels.height(), pixels.into_raw()));
-        }
+        let (width, height, pixels) = embedded_pixels(bytes);
+        s.startup_art.push(cache.rgba(width, height, pixels));
     }
     !s.startup_art.is_empty()
 }
@@ -67,7 +71,7 @@ pub(super) fn view(s: &State, reduced_motion: bool) -> El {
     // Native presentation tracks share Rune's clock and stop under reduced
     // motion. They only exist during startup; the chat view has no idle loop.
     // Small independent flight paths keep layer allocations bounded. The
-    // transparent artwork is decoded only during loading, at display scale.
+    // transparent artwork is loaded only during startup, at display scale.
     for (i, (art, x, y, size, period)) in [
         (0, 28.0, 30.0, 104.0, 5.6),
         (1, 276.0, -30.0, 72.0, 7.2),

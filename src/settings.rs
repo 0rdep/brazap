@@ -150,6 +150,10 @@ pub struct AppearanceSettings {
     pub font: String,
     pub font_size: u8,
     pub language: String,
+    /// `None` keeps the profile's initial density (compact only for a demo with
+    /// `BRAZAP_DEMO_DENSITY=compact`); Settings → Appearance saves a choice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compact: Option<bool>,
 }
 impl Default for AppearanceSettings {
     fn default() -> Self {
@@ -157,6 +161,7 @@ impl Default for AppearanceSettings {
             font: "system".into(),
             font_size: 13,
             language: "en".into(),
+            compact: None,
         }
     }
 }

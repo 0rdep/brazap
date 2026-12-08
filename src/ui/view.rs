@@ -351,40 +351,21 @@ pub(super) fn icon_button(
         .child(icon(glyph, 19.0).color(MUTED))
 }
 
-pub(super) fn brand(s: &State, show_name: bool) -> El {
-    // Clip only the name as the sidebar collapses. The shared logo must be
-    // free to fly across the window before landing in this header.
-    let mut name = row()
-        .key("brand-name-clip")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .center_y()
-        .clip_soft(0.0);
-    if show_name {
-        name = name.child(
-            title(super::locale::tr("brazap"), 17.0)
-                .key("brand-name")
-                .w_full()
-                .truncate()
-                .transition(rune::Transition::opacity().springs(rune::tok::motion::pair::SNAP)),
-        );
-    }
-    row()
-        .key("brand")
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .gap(if show_name { 8.0 } else { 0.0 })
-        .center_y()
-        .child(
-            logo(s, 30.0)
-                .key("brand-logo")
-                .min_w(30.0)
-                .matched(BRAND_HERO)
-                .motion(motion::REFLOW),
-        )
-        .child(name)
+/// The saved Appearance choice, or the profile's initial density while it is
+/// still unset. A demo can start compact through `BRAZAP_DEMO_DENSITY=compact`;
+/// regular profiles and the default demo start regular.
+pub(super) fn compact(s: &State) -> bool {
+    s.preferences
+        .value
+        .appearance
+        .compact
+        .unwrap_or_else(|| s.config.compact_demo())
+}
+
+/// Fixed rows and controls grow with enlarged text: use this for the virtual
+/// row height and the visible row so they always agree.
+pub(super) fn density(s: &State, regular: f32, dense: f32) -> f32 {
+    super::locale::scale(if compact(s) { dense } else { regular })
 }
 
 pub(super) fn logo(s: &State, size: f32) -> El {
@@ -692,6 +673,7 @@ fn pairing(s: &State, layer: &mut Vec<El>) -> El {
 }
 
 pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
+    let dense = compact(s);
     let chat = s.snapshot.current_chat.as_ref().filter(|c| c.jid == jid);
     let name = chat.map_or_else(|| super::locale::tr("Conversation"), sidebar::chat_title);
     let name = name.as_str();
@@ -705,13 +687,20 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
         _ => p.last_seen.map(super::times::last_seen),
     });
     let presence = presence.as_ref();
-    let header = row()
+    let mut header = row()
         .w_full()
-        .h(76.0)
-        .px(24.0)
-        .gap(12.0)
-        .center_y()
-        .border(1.0, BORDER)
+        .h(if dense { density(s, 76.0, 48.0) } else { 76.0 })
+        .px(if dense { 15.0 } else { 24.0 })
+        .gap(if dense { 10.0 } else { 12.0 })
+        .center_y();
+    header = if dense {
+        // The compact layout is edge-to-edge: panes meet at hairlines instead
+        // of drawing a ring around the whole header.
+        header.border_sides([0.0, 0.0, 1.0, 0.0], BORDER)
+    } else {
+        header.border(1.0, BORDER)
+    };
+    let header = header
         .role("button")
         .label(super::locale::tr("Open chat details"))
         .help(super::locale::tr("View chat details"))
@@ -721,7 +710,7 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
             jid,
             name,
             chat.map_or(0, |c| c.photo_version),
-            39.0,
+            if dense { 28.0 } else { 39.0 },
         ))
         .child({
             // A person's number is in their details; like WhatsApp, the header only says
@@ -741,7 +730,7 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
             let mut names = col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(4.0)
+                .gap(if dense { 2.0 } else { 4.0 })
                 .child(title(name, 16.0).truncate());
             if let Some(subtitle) = subtitle {
                 names = names
@@ -832,12 +821,16 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
                 .key(format!("message-rows-{jid}"))
                 .instant_changes()
                 .w_full()
-                .px(24.0)
-                .py(16.0)
+                .px(if dense { 15.0 } else { 24.0 })
+                .py(if dense { 8.0 } else { 16.0 })
                 .growth(rune::GrowthSpec::default())
                 .virtual_rows(
                     s.timeline.len() + 1 + usize::from(s.has_newer),
-                    124.0,
+                    if dense {
+                        super::locale::scale(96.0)
+                    } else {
+                        124.0
+                    },
                     |s: &State, i| {
                         if i == 0 {
                             "history-controls".into()
@@ -960,15 +953,20 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
 }
 
 fn timeline_row(s: &State, index: usize) -> El {
+    let dense = compact(s);
     if index == 0 {
-        let mut row = col().w_full().gap(12.0).pb(14.0).child(
-            label(
-                super::locale::tr("MESSAGES ARE END-TO-END ENCRYPTED"),
-                9.0,
-                MUTED.alpha(0.65),
-            )
-            .center(),
-        );
+        let mut row = col()
+            .w_full()
+            .gap(if dense { 5.0 } else { 12.0 })
+            .pb(if dense { 5.0 } else { 14.0 })
+            .child(
+                label(
+                    super::locale::tr("MESSAGES ARE END-TO-END ENCRYPTED"),
+                    9.0,
+                    MUTED.alpha(0.65),
+                )
+                .center(),
+            );
         if !s.timeline.is_empty() {
             row = row.child(
                 label(
@@ -1066,12 +1064,15 @@ fn timeline_row(s: &State, index: usize) -> El {
     {
         return el().w_full();
     }
-    let mut row = col().w_full().pb(14.0).gap(12.0);
+    let mut row = col()
+        .w_full()
+        .pb(if dense { 5.0 } else { 14.0 })
+        .gap(if dense { 5.0 } else { 12.0 });
     if index == 1
         || super::times::day(message.timestamp)
             != super::times::day(s.timeline[index - 2].timestamp)
     {
-        row = row.child(row_day(message.timestamp));
+        row = row.child(row_day(s, message.timestamp));
     }
     if message.kind == "pin" {
         return row.child(pin_note(s, message));
@@ -1228,7 +1229,15 @@ fn contact_cards(message: &Message) -> El {
     cards
 }
 
-pub(super) fn row_day(timestamp: i64) -> El {
+pub(super) fn row_day(s: &State, timestamp: i64) -> El {
+    if compact(s) {
+        // Compact days are plain centered labels, as in WhatsApp's dense list.
+        return row()
+            .w_full()
+            .center()
+            .py(2.0)
+            .child(label(super::times::day_label(timestamp), 10.0, MUTED).px(10.0));
+    }
     row().w_full().center().py(8.0).child(
         label(super::times::day_label(timestamp), 10.0, MUTED)
             .px(12.0)
@@ -1239,7 +1248,50 @@ pub(super) fn row_day(timestamp: i64) -> El {
     )
 }
 
+/// A message's time and delivery mark. Compact short text places this beside
+/// the last line; every other message keeps it in its own trailing row.
+fn message_meta(s: &State, message: &Message) -> El {
+    let mine = message.from_me;
+    let mut metadata = row().gap(if compact(s) { 4.0 } else { 6.0 }).center_y();
+    if message.edited {
+        let edited = label(super::locale::tr("Edited"), 9.0, MUTED);
+        metadata = metadata.child(match message.edited_at {
+            Some(at) => edited.help(super::locale::format(
+                "Edited at {time}",
+                &[("time", clock(at))],
+            )),
+            None => edited,
+        });
+    }
+    metadata = metadata.child(
+        label(clock(message.timestamp), 9.0, MUTED)
+            .help(super::times::day_label(message.timestamp)),
+    );
+    if mine && !message.is_call() {
+        metadata = metadata.child(status_icon(media::grouped_status(s, message), 14.0));
+    }
+    metadata
+}
+
+/// A single short text line that can keep its time inline without squeezing the
+/// action gutter. Richer messages keep the standard metadata row.
+fn compact_short_text(s: &State, message: &Message) -> bool {
+    compact(s)
+        && message.kind == "text"
+        && !message.text.is_empty()
+        && message.text.lines().count() == 1
+        && message.text.chars().count() <= 42
+        && message.contacts.is_empty()
+        && message.quote.is_none()
+        && message.actions.is_empty()
+        && message.footer.is_empty()
+        && message.link_preview.is_none()
+        && !(message.from_me && message.status == "failed")
+}
+
 fn message_bubble(s: &State, message: &Message) -> El {
+    let dense = compact(s);
+    let inline_meta = compact_short_text(s, message);
     let context = message.clone();
     let mine = message.from_me;
     let selecting = s.forwarding.is_some();
@@ -1251,13 +1303,17 @@ fn message_bubble(s: &State, message: &Message) -> El {
     } else {
         0.0
     };
-    let width = (s.chat_bounds[2] - 48.0 - actions - avatar).clamp(120.0, 480.0);
+    // Keep the hover toolbar's gutter intact at every text size; compact only
+    // trims the outer lane and the bubble's own padding.
+    let gutter = if dense { 30.0 } else { 48.0 };
+    let max_width = if dense { 430.0 } else { 480.0 };
+    let width = (s.chat_bounds[2] - gutter - actions - avatar).clamp(120.0, max_width);
     let mut bubble = col()
         .key(format!("message-{}-{}", message.sender, message.id))
         .max_w(width)
-        .padding(13.0)
-        .gap(8.0)
-        .radius(15.0)
+        .padding(if dense { 7.0 } else { 13.0 })
+        .gap(if dense { 4.0 } else { 8.0 })
+        .radius(if dense { 11.0 } else { 15.0 })
         .fill(if selected {
             if mine {
                 MINT.alpha(0.2)
@@ -1379,15 +1435,15 @@ fn message_bubble(s: &State, message: &Message) -> El {
             )
         };
         let text = col()
-            .gap(5.0)
+            .gap(if dense { 3.0 } else { 5.0 })
             .grow(1.0)
             .min_w(0.0)
             .child(label(name, 11.0, MINT))
             .child(body);
         let mut card = row()
-            .gap(10.0)
-            .padding(10.0)
-            .radius(9.0)
+            .gap(if dense { 7.0 } else { 10.0 })
+            .padding(if dense { 7.0 } else { 10.0 })
+            .radius(if dense { 7.0 } else { 9.0 })
             .fill(MINT.alpha(0.07))
             .border(1.0, MINT.alpha(0.18))
             .role("button")
@@ -1530,7 +1586,19 @@ fn message_bubble(s: &State, message: &Message) -> El {
                             12.0,
                             INK,
                         ))
-                        .child(label(super::locale::tr("Click to save"), 10.0, MUTED)),
+                        .child(label(
+                            super::locale::tr(if s.media_send_pending(message) {
+                                if message.status == "failed" {
+                                    "Not sent"
+                                } else {
+                                    "Sending"
+                                }
+                            } else {
+                                "Click to save"
+                            }),
+                            10.0,
+                            MUTED,
+                        )),
                 ),
         );
     }
@@ -1565,10 +1633,21 @@ fn message_bubble(s: &State, message: &Message) -> El {
     } else if !message.is_call() && !message.text.is_empty() && message.contacts.is_empty() {
         // Text follows the attachment, so captions sit under their media.
         let context = message.clone();
-        bubble = bubble.child(
-            super::links::message_text(message, 14.0)
-                .on_secondary_press(move |s: &mut State, p, _| s.message_menu(context.clone(), p)),
-        );
+        let content = super::links::message_text(message, 14.0)
+            .on_secondary_press(move |s: &mut State, p, _| s.message_menu(context.clone(), p));
+        if inline_meta {
+            // One short line: the time and receipt sit on the text's last line
+            // instead of taking a separate metadata row.
+            bubble = bubble.child(
+                row()
+                    .gap(7.0)
+                    .items_end()
+                    .child(content)
+                    .child(message_meta(s, message)),
+            );
+        } else {
+            bubble = bubble.child(content);
+        }
     }
     if !message.footer.is_empty() && !message.is_call() {
         bubble = bubble.child(label(&message.footer, 11.0, MUTED).wrap_anywhere());
@@ -1579,32 +1658,20 @@ fn message_bubble(s: &State, message: &Message) -> El {
     for (index, action) in message.actions.iter().enumerate() {
         bubble = bubble.child(action_button(s, message, index, action));
     }
-    let mut metadata = row().gap(6.0).center_y().child(el().grow(1.0));
-    if message.edited {
-        let edited = label(super::locale::tr("Edited"), 9.0, MUTED);
-        metadata = metadata.child(match message.edited_at {
-            Some(at) => edited.help(super::locale::format(
-                "Edited at {time}",
-                &[("time", clock(at))],
-            )),
-            None => edited,
-        });
-    }
-    metadata = metadata.child(
-        label(clock(message.timestamp), 9.0, MUTED)
-            .help(super::times::day_label(message.timestamp)),
-    );
-    if mine && !message.is_call() {
-        metadata = metadata.child(status_icon(&message.status, 14.0));
-    }
+    let mut metadata = row()
+        .gap(6.0)
+        .center_y()
+        .child(el().grow(1.0))
+        .child(message_meta(s, message));
     if mine && message.status == "failed" && message.kind == "text" {
         let retry = message.clone();
         metadata = metadata.child(icon_button(&SEND, "Retry send", move |s, _| {
             s.retry_text(retry.clone())
         }));
     }
-    // A call shows its time beside the summary instead.
-    if !message.is_call() {
+    // A call shows its time beside the summary instead; compact short text
+    // carries it inline with the last line.
+    if !message.is_call() && !inline_meta {
         bubble = bubble.child(metadata);
     }
     if let Some(reactions) = actions::reactions(message) {
@@ -1637,12 +1704,13 @@ fn message_bubble(s: &State, message: &Message) -> El {
 }
 
 fn composer(s: &State, layer: &mut Vec<El>) -> El {
+    let dense = compact(s);
     let dock = col()
         .key("composer-dock")
         .w_full()
-        .px(14.0)
-        .pt(8.0)
-        .pb(14.0);
+        .px(if dense { 0.0 } else { 14.0 })
+        .pt(if dense { 0.0 } else { 8.0 })
+        .pb(if dense { 0.0 } else { 14.0 });
     if let Some(selection) = actions::selection_bar(s) {
         return dock.child(selection);
     }
@@ -1663,15 +1731,15 @@ fn composer(s: &State, layer: &mut Vec<El>) -> El {
         edit.on_edit(|s: &mut State| &mut s.draft)
             .on_input_key(super::mentions::composer_key)
             .on_input_paste(|s: &mut State, content, _| s.paste_attachments(content))
-            .on_submit(|s: &mut State, _| s.send())
+            .on_submit(State::send)
     } else {
         edit
     };
     let field = rune::auto_grow(edit, 1, 5)
         .key("composer-input")
-        .px(13.0)
-        .py(11.0)
-        .radius(13.0)
+        .px(if dense { 9.0 } else { 13.0 })
+        .py(if dense { 7.0 } else { 11.0 })
+        .radius(if dense { 8.0 } else { 13.0 })
         .fill(Color::WHITE.alpha(0.035))
         .border(
             1.0,
@@ -1694,7 +1762,7 @@ fn composer(s: &State, layer: &mut Vec<El>) -> El {
         .role("button")
         .label(super::locale::tr(send_label))
         .help(super::locale::tr(send_label))
-        .on_press(|s: &mut State| s.send())
+        .on_press_tx(State::send)
         .child(if editing {
             icon(&rune_kit::glyphs::CHECK, 21.0).color(Color::BLACK)
         } else {
@@ -1756,12 +1824,19 @@ fn composer(s: &State, layer: &mut Vec<El>) -> El {
     let mut content = col()
         .key("composer")
         .w_full()
-        .padding(12.0)
-        .gap(9.0)
-        .radius(18.0)
-        .fill(Color::WHITE.alpha(0.018))
-        .border(1.0, CONTROL_BORDER)
-        .instant_changes();
+        .px(if dense { 8.0 } else { 12.0 })
+        .py(if dense { 2.0 } else { 12.0 })
+        .gap(if dense { 5.0 } else { 9.0 })
+        .radius(if dense { 0.0 } else { 18.0 })
+        .fill(Color::WHITE.alpha(0.018));
+    content = if dense {
+        // The compact composer meets the message lane edge to edge, with one
+        // hairline above it instead of a floating card.
+        content.border_sides([1.0, 0.0, 0.0, 0.0], CONTROL_BORDER)
+    } else {
+        content.border(1.0, CONTROL_BORDER)
+    };
+    content = content.instant_changes();
     if let Some(list) = s
         .selected
         .as_deref()
@@ -1774,7 +1849,10 @@ fn composer(s: &State, layer: &mut Vec<El>) -> El {
     } else if let Some(reply) = actions::reply_banner(s) {
         content = content.child(reply);
     }
-    let mut controls = row().key("composer-controls").gap(10.0).center_y();
+    let mut controls = row()
+        .key("composer-controls")
+        .gap(if dense { 6.0 } else { 10.0 })
+        .center_y();
     // An edit changes only the text, so attachments, stickers and voice wait.
     if !editing {
         controls = controls
@@ -1921,7 +1999,10 @@ fn action_button(s: &State, message: &Message, index: usize, action: &MessageAct
     item
 }
 
-pub(super) fn save_file(_s: &mut State, tx: &mut Tx, message: Message) {
+pub(super) fn save_file(s: &mut State, tx: &mut Tx, message: Message) {
+    if s.media_send_pending(&message) {
+        return;
+    }
     let options = FileDialogOptions {
         title: "Save attachment".into(),
         file_name: Some(message.file_name.clone().unwrap_or_else(|| {

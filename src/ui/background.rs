@@ -17,13 +17,10 @@ fn menu() -> Vec<TrayItem> {
 
 impl Background {
     pub fn attach(&mut self, app: AppHandle<State>, demo: bool) {
-        // The same square crop as the Windows application icon (build.rs).
-        let Ok(logo) =
-            image::load_from_memory(include_bytes!(concat!(env!("OUT_DIR"), "/logo-192.png")))
-        else {
-            return;
-        };
-        let pixels = logo.thumbnail(64, 64).into_rgba8();
+        let (width, height, pixels) = super::startup::embedded_pixels(include_bytes!(concat!(
+            env!("OUT_DIR"),
+            "/tray-logo.rgba"
+        )));
         let title = if demo { "Brazap — Demo" } else { "Brazap" };
         let spec = TraySpec::new(
             if demo {
@@ -32,7 +29,7 @@ impl Background {
                 "Brazap.Desktop"
             },
             title,
-            TrayIcon::rgba(pixels.width(), pixels.height(), pixels.into_raw()),
+            TrayIcon::rgba(width, height, pixels),
         )
         .tooltip(title)
         .menu(menu());

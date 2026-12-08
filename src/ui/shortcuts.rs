@@ -40,7 +40,7 @@ pub(super) fn chat_search_available(s: &State) -> bool {
         && !super::state_call_open(s)
 }
 
-/// `Ctrl+K` opens the sidebar search, which closes Settings and shows Messages itself.
+/// `Ctrl+K` opens the current section's sidebar search.
 pub(super) fn search_available(s: &State) -> bool {
     s.authenticated && !super::state_call_open(s)
 }

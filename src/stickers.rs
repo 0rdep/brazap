@@ -284,12 +284,19 @@ impl Service {
             crate::content::quote_into(&mut proto, &quote);
         }
         if self.config.demo {
-            return self.demo_send_as(chat, proto, Some(bytes), id).await;
+            return self.demo_send_as(chat, proto, Some(bytes), id, None).await;
         }
         let client = self.connected().await?;
         // The sticker shows as sending in the chat at once; its upload follows.
         let staged = self
-            .stage_outgoing(&client, &chat.parse()?, &proto, Some(bytes.clone()), id)
+            .stage_outgoing(
+                &client,
+                &chat.parse()?,
+                &proto,
+                Some(bytes.clone()),
+                id,
+                None,
+            )
             .await?;
         match self.upload_sticker(&client, hash, bytes, proto).await {
             Ok(proto) => self.send_staged(client, staged, proto).await,

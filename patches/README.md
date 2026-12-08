@@ -9,7 +9,10 @@ own API:
   bounded 4–8 MiB suballocation blocks (`src/ui/mod.rs`), as the patch used to
   hard-code. They keep the GPU memory a mostly idle chat window reserves small;
   buffers and textures still grow with their content.
-- The maximized main window: `App::maximized(true)`. Call windows keep their own size.
+- The maximized main window: `App::maximized(true)`. Rune remembers window
+  placement when a window is recreated, including after hiding to the tray.
+- Bundled emoji: `App::emoji_family("Brazap Emoji")` prefers the registered
+  Twemoji font while keeping system fallback for missing glyphs.
 - Windows committed text for printable keys (dead keys, AltGr), Ctrl vs Command
   word and line navigation, Unicode word boundaries around pills and secure
   fields, single-line placeholder clipping, the first-frame DWM cloak, and DXGI
@@ -17,12 +20,6 @@ own API:
 
 ## What the patch still changes
 
-- **App emoji font first** (`rune-text`: `TextSystem::new_local`,
-  `load_symbol_families`). An emoji family the app registers itself becomes the
-  colour emoji family, ahead of the system's. Brazap uses this to render its
-  bundled Twemoji artwork inside normal text, including names, previews,
-  messages and menus, with Rune's shaping, wrapping, selection and truncation.
-  Emoji the bundled font lacks still fall back to the system's fonts.
 - **Ctrl+Up/Down by paragraph** (`rune-edit`: `TextEdit::paragraph_edge`). On
   Windows and Linux, Ctrl+Up/Down moves (Shift: selects) to the previous/next
   paragraph start, as Windows text editors do. Upstream moves by visual line.
@@ -31,15 +28,11 @@ own API:
   Unicode word rules join letters and digits across U+202F (common in pasted
   times such as `10:30 AM`), so Ctrl+Arrow, Ctrl+Backspace and double-click
   would treat both sides as one word. It is whitespace, so it ends one.
-- **A recreated window reopens maximized as it hid** (`rune`: `Host::hide`,
-  `Host::try_create`). Brazap's tray mode closes with `release_gpu_when_closed`,
-  which destroys the window; upstream applies `App::maximized` only to the
-  first window, so reopening from the tray would show a small restored window.
-  Hiding records whether the window was maximized, and the next window made
-  opens that way (still cloaked on Windows until its first frame).
+- **Glyph masks when reopening on the CPU** (`rune`: `Host::open_on_cpu`).
+  On Windows, glyph masks filled by a released GPU are queued again before
+  the first CPU frame, so reopening from the tray has the text it needs.
 
-These apply to normal windows and native overlays. No reference checkout or
-unrecorded build-source edits are used.
+No reference checkout or unrecorded build-source edits are used.
 
 ## Rune's own crate patches
 
@@ -54,6 +47,9 @@ Rune's `accessibility` feature is enabled explicitly (Brazap disables Rune's
 default features): the labels Brazap already gives its controls reach Narrator,
 NVDA and other screen readers. Rune builds no accessibility tree until an
 assistive client asks for one.
+
+`x11` and `wayland-csd-frame` are also explicit: they preserve X11 support
+and Wayland window borders when Rune's default features are disabled.
 
 ## Building
 

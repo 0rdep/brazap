@@ -1,15 +1,22 @@
 use std::{env, fs, path::PathBuf, process::Command};
 
-/// Display-sized copies of the logo mark and the startup artwork, so the
-/// window decodes ~200-pixel PNGs at launch instead of 1-1.5 MB originals.
+/// Embed display-sized pixels so the first frame does not have to decode PNGs.
 fn display_art() {
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    image::open("assets/logo.png")
+    let logo = image::open("assets/logo.png")
         .expect("Read the Brazap logo")
-        .crop_imm(318, 64, 894, 894)
-        .thumbnail(192, 192)
-        .save(out.join("logo-192.png"))
-        .expect("Write the display logo");
+        .crop_imm(318, 64, 894, 894);
+    let write = |name: &str, image: image::DynamicImage| {
+        let pixels = image.into_rgba8();
+        let mut data = Vec::with_capacity(8 + pixels.len());
+        data.extend(pixels.width().to_le_bytes());
+        data.extend(pixels.height().to_le_bytes());
+        data.extend(pixels.into_raw());
+        fs::write(out.join(name), data).expect("Write display artwork");
+    };
+    let display_logo = logo.thumbnail(192, 192);
+    write("tray-logo.rgba", display_logo.thumbnail(64, 64));
+    write("logo-192.rgba", display_logo);
     for name in [
         "paper-plane",
         "envelope",
@@ -20,11 +27,12 @@ fn display_art() {
     ] {
         let source = format!("assets/startup/{name}.png");
         println!("cargo:rerun-if-changed={source}");
-        image::open(&source)
-            .expect("Read startup artwork")
-            .thumbnail(192, 192)
-            .save(out.join(format!("startup-{name}.png")))
-            .expect("Write startup artwork");
+        write(
+            &format!("startup-{name}.rgba"),
+            image::open(&source)
+                .expect("Read startup artwork")
+                .thumbnail(192, 192),
+        );
     }
 }
 

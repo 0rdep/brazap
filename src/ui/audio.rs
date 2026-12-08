@@ -77,6 +77,9 @@ impl State {
     }
 
     pub(super) fn play_voice(&mut self, message: Message) {
+        if self.media_send_pending(&message) {
+            return;
+        }
         if let Some(voice) = &self.voice
             && voice.message.id == message.id
             && voice.message.sender == message.sender
@@ -188,6 +191,11 @@ pub(super) fn view(s: &State, message: &Message, width: f32) -> El {
                     el().size(36.0, 36.0)
                         .radius(18.0)
                         .center()
+                        .opacity(if s.media_send_pending(message) {
+                            0.45
+                        } else {
+                            1.0
+                        })
                         .fill(MINT.alpha(0.17))
                         .role("button")
                         .label(super::locale::tr(

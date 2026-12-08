@@ -8,8 +8,32 @@ pub struct Connection {
     pub initial_sync: bool,
     #[serde(default)]
     pub syncing: bool,
+    /// The offline backlog WhatsApp announced for this connection, while it is
+    /// still being delivered.
+    #[serde(default)]
+    pub sync_offline: Option<OfflineBacklog>,
+    /// A background history sync is arriving.
+    #[serde(default)]
+    pub sync_history: bool,
+    /// Server-reported history progress (0–100), when WhatsApp provides it.
     #[serde(default)]
     pub sync_progress: Option<u32>,
+    /// A real catch-up signal was observed for this connection. Service-internal:
+    /// it decides whether a finished waiter may claim success.
+    #[serde(default, skip_serializing)]
+    pub sync_seen: bool,
+    /// The startup waiter for this connection is still deciding its outcome.
+    /// Service-internal, so the UI cannot mistake a timeout for a success.
+    #[serde(default, skip_serializing)]
+    pub sync_waiting: bool,
+    /// This connection saw a catch-up failure (for example a history chunk that
+    /// could not be archived). Service-internal and suppresses the success token.
+    #[serde(default, skip_serializing)]
+    pub sync_failed: bool,
+    /// Increments only when a real catch-up completed successfully. The UI
+    /// shows its confirmation when this changes.
+    #[serde(default)]
+    pub sync_completed: u64,
     pub phase: Phase,
     pub qr: Option<String>,
     pub qr_expires_at: Option<i64>,
@@ -17,6 +41,15 @@ pub struct Connection {
     pub code_expires_at: Option<i64>,
     pub pair_retry_at: Option<i64>,
     pub notice: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OfflineBacklog {
+    /// What WhatsApp announced for the whole backlog; it is authoritative.
+    pub total: u32,
+    pub messages: u32,
+    /// App-state changes such as chat and group metadata.
+    pub app_data: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

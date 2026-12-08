@@ -342,15 +342,18 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
         "send_voice" => {
             // The desktop shows the message as soon as it is staged; MCP waits for the send.
             let early = args.get("early").and_then(Value::as_bool).unwrap_or(false);
+            let identity = serde_json::from_value(args["identity"].clone())?;
             let upload: crate::model::VoiceUpload = serde_json::from_value(args)?;
             let message = if early {
                 service
                     .send_early(move |service, staged| async move {
-                        service.send_voice_with(upload, Some(staged)).await
+                        service
+                            .send_voice_with(upload, identity, Some(staged))
+                            .await
                     })
                     .await?
             } else {
-                service.send_voice(upload).await?
+                service.send_voice_with(upload, identity, None).await?
             };
             Ok(json!({"message":message}))
         }
@@ -387,6 +390,7 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
             // The album opened by `start_album` this photo or video belongs to.
             let album = args.get("album").and_then(Value::as_str).map(str::to_owned);
             let early = args.get("early").and_then(Value::as_bool).unwrap_or(false);
+            let identity = serde_json::from_value(args["identity"].clone())?;
             let message = service
                 .send_early(move |service, staged| async move {
                     service
@@ -400,6 +404,7 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                             everyone,
                             reply,
                             album,
+                            identity,
                             early.then_some(staged),
                         )
                         .await
@@ -414,10 +419,11 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                 )?)
             };
             let album = service
-                .start_album(
+                .start_album_with(
                     text_arg(&args, "chat")?.into(),
                     count("images")?,
                     count("videos")?,
+                    serde_json::from_value(args["identity"].clone())?,
                 )
                 .await?;
             Ok(json!({"album":album}))
@@ -948,6 +954,7 @@ mod tests {
         let config = Config {
             data_dir: dir.to_owned(),
             demo: true,
+            demo_density: false,
             mcp,
         };
         Service::open(&config).await.unwrap()

@@ -16,6 +16,7 @@ sctk-adwaita = { path = ".build-deps/rune/vendor/sctk-adwaita" }
 parley_engine = { path = ".build-deps/rune/vendor/parley_engine" }
 accesskit_windows = { path = ".build-deps/rune/vendor/accesskit_windows" }
 accesskit_atspi_common = { path = ".build-deps/rune/vendor/accesskit_atspi_common" }
+accesskit_unix = { path = ".build-deps/rune/vendor/accesskit_unix" }
 accesskit_macos = { path = ".build-deps/rune/vendor/accesskit_macos" }
 
 # transcribe.cpp's ggml (voice transcription) must not tune itself for the

@@ -82,6 +82,7 @@ impl State {
         if !self.preferences.saving {
             self.preferences.value = self.snapshot.settings.clone();
         }
+        self.sync_density_layout();
         self.preferences.loading = true;
         self.preferences.error = None;
         self.close_viewer();
@@ -150,6 +151,7 @@ impl State {
             return;
         }
         self.preferences.error = None;
+        self.sync_density_layout();
         self.sync_floating();
         if !self.preferences.saving {
             self.save_preferences();
@@ -207,6 +209,7 @@ impl State {
                     }
                 }
             }
+            self.sync_density_layout();
             if newer {
                 self.save_preferences();
             }
@@ -242,6 +245,7 @@ impl State {
                     {
                         if let Ok(settings) = serde_json::from_value(value["settings"].clone()) {
                             self.preferences.value = settings;
+                            self.sync_density_layout();
                         }
                     }
                 }
@@ -721,6 +725,33 @@ pub(super) fn view(s: &State) -> El {
                             p.appearance.font_size = (p.appearance.font_size + 1).min(19)
                         })
                     })),
+            ));
+            let compact = super::view::compact(s);
+            body = body.child(card(
+                col()
+                    .gap(10.0)
+                    .child(title(super::locale::tr("Chat density"), 13.0))
+                    .child(
+                        label(
+                            super::locale::tr(
+                                "Choose how much space conversations and message lists use.",
+                            ),
+                            11.0,
+                            MUTED,
+                        )
+                        .wrap(),
+                    )
+                    .child(
+                        row()
+                            .gap(8.0)
+                            .flex_wrap()
+                            .child(choice("Normal", !compact, |s| {
+                                s.edit_preferences(|p| p.appearance.compact = Some(false))
+                            }))
+                            .child(choice("Compact", compact, |s| {
+                                s.edit_preferences(|p| p.appearance.compact = Some(true))
+                            })),
+                    ),
             ));
             let mut langs = col()
                 .gap(8.0)

@@ -29,8 +29,8 @@ pub(crate) fn pairing() -> crate::model::Connection {
 /// Visual startup fixtures, honored only after the isolated demo profile has
 /// been selected. They never create a client or change WhatsApp credentials.
 pub(crate) fn connection() -> crate::model::Connection {
-    use crate::model::{Connection, Phase};
-    match std::env::var("BRAZAP_DEMO_STARTUP").as_deref() {
+    use crate::model::{Connection, OfflineBacklog, Phase};
+    let mut connection = match std::env::var("BRAZAP_DEMO_STARTUP").as_deref() {
         Ok("loading") => Connection::default(),
         Ok("qr") => pairing(),
         Ok("connecting") => Connection {
@@ -44,6 +44,7 @@ pub(crate) fn connection() -> crate::model::Connection {
             has_session: true,
             initial_sync: true,
             syncing: true,
+            sync_history: true,
             sync_progress: Some(45),
             ..Default::default()
         },
@@ -57,7 +58,38 @@ pub(crate) fn connection() -> crate::model::Connection {
             has_session: true,
             ..Default::default()
         },
+    };
+    // Preview the non-blocking catch-up notice in the chat list, with the same
+    // kind of real counts and progress the service receives from WhatsApp.
+    if connection.phase == Phase::Connected && connection.has_session && !connection.initial_sync {
+        match std::env::var("BRAZAP_DEMO_SYNC").as_deref() {
+            Ok("offline") => {
+                connection.syncing = true;
+                connection.sync_offline = Some(OfflineBacklog {
+                    total: 23,
+                    messages: 18,
+                    app_data: 3,
+                });
+            }
+            Ok("history") => {
+                connection.syncing = true;
+                connection.sync_history = true;
+                connection.sync_progress = Some(45);
+            }
+            Ok("all") => {
+                connection.syncing = true;
+                connection.sync_offline = Some(OfflineBacklog {
+                    total: 23,
+                    messages: 18,
+                    app_data: 3,
+                });
+                connection.sync_history = true;
+                connection.sync_progress = Some(45);
+            }
+            _ => {}
+        }
     }
+    connection
 }
 
 /// Sidebar update states for isolated visual checks; no network or installer runs.
@@ -587,7 +619,7 @@ impl Service {
         proto: wa::Message,
         media: Option<Vec<u8>>,
     ) -> Result<Message> {
-        self.demo_send_as(chat, proto, media, None).await
+        self.demo_send_as(chat, proto, media, None, None).await
     }
 
     /// [`Self::demo_send`] under the id the interface already shows the message with.
@@ -597,11 +629,15 @@ impl Service {
         proto: wa::Message,
         media: Option<Vec<u8>>,
         id: Option<String>,
+        timestamp: Option<i64>,
     ) -> Result<Message> {
         ensure!(self.config.demo, "Local simulation requires demo mode");
         self.archive.allow_chat(&chat).await?;
         let id = id.unwrap_or_else(|| format!("demo-{}", uuid::Uuid::new_v4()));
         let mut row = outgoing(chat, id, &proto);
+        if let Some(timestamp) = timestamp {
+            row.view.timestamp = timestamp;
+        }
         row.view.status = "read".into();
         let mut message = row.view.clone();
         self.archive.store_messages(vec![row], false).await?;
@@ -613,6 +649,7 @@ impl Service {
         Ok(message)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn demo_attachment(
         &self,
         chat: String,
@@ -622,6 +659,8 @@ impl Service {
         view_once: bool,
         quote: Option<wa::ContextInfo>,
         album: Option<String>,
+        id: Option<String>,
+        timestamp: Option<i64>,
     ) -> Result<Message> {
         let path = std::path::Path::new(&path);
         let meta = tokio::fs::metadata(path)
@@ -681,8 +720,9 @@ impl Service {
         }
         if view_once {
             let proto = crate::content::into_view_once(proto)?;
-            return self.demo_send(chat, proto, None).await;
+            return self.demo_send_as(chat, proto, None, id, timestamp).await;
         }
-        self.demo_send(chat, proto, Some(bytes)).await
+        self.demo_send_as(chat, proto, Some(bytes), id, timestamp)
+            .await
     }
 }

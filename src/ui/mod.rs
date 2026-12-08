@@ -38,7 +38,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rune::{App, AppSpec, Image, ImageCache, TextEdit, Tx, Waker};
 use serde_json::{Value, json};
 
@@ -47,7 +47,8 @@ use crate::{
     config::Config,
     ipc,
     model::{
-        Chat, MediaPage, Message, MessageCursor, MessagePage, SearchHit, SearchResults, Snapshot,
+        Chat, MediaPage, Message, MessageCursor, MessagePage, Phase, SearchHit, SearchResults,
+        Snapshot,
     },
 };
 
@@ -87,7 +88,6 @@ enum Command {
     ReplyStatus(String, String, String, String),
     ViewStatus(String, String),
     NextAudio(u64, Message),
-    Start,
     Refresh,
     Update,
     Call(&'static str, Value),
@@ -113,9 +113,9 @@ enum Command {
         Vec<(String, String)>,
         bool,
     ),
-    SendVoice(u64, crate::model::VoiceUpload),
+    SendVoice(Message, Option<Message>, recording::VoiceSource),
     PrepareAttachment(u64, u64, attachments::Source),
-    SendAttachments(u64, String, Vec<attachments::Upload>),
+    SendAttachments(String, Option<String>, i64, Vec<attachments::Upload>),
     Preferences(&'static str, Value),
     Diagnostics,
     Select(String, u64),
@@ -172,14 +172,14 @@ enum Event {
     Video(u64, Result<tempfile::TempPath, String>),
     Audio(u64, Result<tempfile::TempPath, String>),
     Transcripts(String, Vec<crate::transcription::Item>),
-    VoiceSent(u64, Result<Message, String>),
     AttachmentPrepared(u64, u64, Result<attachments::Prepared, String>),
-    AttachmentSent(u64, u64, Result<Message, String>),
-    AttachmentsFinished(u64),
     Preferences(&'static str, Result<Value, String>),
     Diagnostics(Result<Value, String>),
     Done(Result<Value, String>),
     Sent(String, Result<Message, String>),
+    /// A voice message the service rejected before staging; its recording is
+    /// still usable, and the reply target returns with it.
+    VoiceFailed(Message, String, crate::recording::Recorded, Option<Message>),
     Edited(Message, Result<Message, String>),
     Forward(Result<crate::model::ForwardResult, String>),
     Deleted(
@@ -231,14 +231,21 @@ pub(super) struct State {
     call: calling::Panel,
     floating: Option<calling::Floating>,
     recording: Option<recording::Panel>,
-    recording_generation: u64,
     attachments: Option<attachments::Panel>,
+    /// Batches whose preview closed but whose items the service has not staged yet.
+    sending_attachments: Vec<attachments::Sending>,
+    /// Rejected batches waiting for their chat to be open again.
+    pending_attachments: Vec<attachments::Sending>,
+    /// Rejected voice recordings waiting for their chat to be open again.
+    pending_voices: Vec<recording::Recovered>,
     attachment_drag_over: bool,
     attachment_generation: u64,
     attachment_sequence: u64,
     diagnostics: diagnostics::Panel,
     section: Section,
     sidebar: rune_kit::shell::PaneState,
+    /// The density the sidebar was sized for, so a settings change can resize it.
+    compact_layout: bool,
     search: search::Panel,
     chat_search: search::Panel,
     composer_focus_at: Option<std::time::Instant>,
@@ -300,17 +307,16 @@ pub(super) struct State {
     detached: bool,
     show_archived: bool,
     chat_kind: sidebar::ChatKind,
-    /// The kind the open sidebar search is filtered to; it starts at All.
+    /// The kind the open sidebar search is filtered to; it starts at the current chat filter.
     search_kind: sidebar::ChatKind,
-    /// The kind chips' sideways scroll: offset and furthest offset.
-    chip_scroll: rune::Live<[f32; 2]>,
-    /// How strongly each edge arrow of the chips shows (0 when nothing is hidden past it).
-    chip_edges: [rune::Live<f32>; 2],
+    chat_filter_open: bool,
     badge: Option<u32>,
     /// A WhatsApp link opened from outside, waiting for the connection.
     pending_link: Option<String>,
     /// A short confirmation shown at the bottom, and when it disappears.
     notice: Option<(String, Option<f64>)>,
+    /// The last successful-catch-up token the interface has acted on.
+    sync_completed: Option<u64>,
     sticker_jobs: usize,
     visible_media: Vec<(String, String)>,
     prefetched: HashSet<String>,
@@ -357,6 +363,13 @@ pub(super) struct State {
     wake: Arc<std::sync::Mutex<UiWake>>,
 }
 
+/// The sidebar width that matches the chosen density. Switching density at
+/// runtime resets any hand-dragged width to this profile's default.
+fn density_sidebar(compact: bool) -> rune_kit::shell::PaneState {
+    rune_kit::shell::PaneState::new(if compact { 270.0 } else { 360.0 })
+        .range(if compact { 240.0 } else { 270.0 }, 500.0)
+}
+
 pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
     let window_title = if config.demo {
         "Brazap — Demo"
@@ -371,6 +384,8 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
     let (events, incoming) = mpsc::channel();
     let wake = Arc::new(std::sync::Mutex::new(UiWake::default()));
     let thread_wake = wake.clone();
+    let ready = Arc::new(tokio::sync::Notify::new());
+    let worker_ready = ready.clone();
     let ui_config = config.clone();
     let worker = std::thread::Builder::new()
         .name("brazap-service".into())
@@ -381,22 +396,27 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
                 .enable_all()
                 .build();
             match runtime {
-                Ok(runtime) => {
-                    runtime.block_on(worker(config, rx, events, thread_wake, initial_chat))
-                }
+                Ok(runtime) => runtime.block_on(worker(
+                    config,
+                    rx,
+                    events,
+                    thread_wake,
+                    initial_chat,
+                    worker_ready,
+                )),
                 Err(error) => {
                     log::error!("Could not start application runtime: {error}");
                 }
             }
         })?;
-    let start = tx.clone();
     // Rune's headless snapshots have no native on_ready callback. Demo mode
-    // only opens the isolated archive, so it can populate those views now.
+    // never connects to WhatsApp, so its service can start immediately.
     if ui_config.demo {
-        let _ = start.send(Command::Start);
+        ready.notify_one();
     }
     let window = Arc::new(std::sync::Mutex::new(None));
     let window_created = window.clone();
+    let compact_demo = ui_config.compact_demo();
     let mut state = State {
         context_menu: None,
         delete_chat: None,
@@ -422,15 +442,18 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         call: Default::default(),
         floating: None,
         recording: None,
-        recording_generation: 0,
         attachments: None,
+        sending_attachments: Vec::new(),
+        pending_attachments: Vec::new(),
+        pending_voices: Vec::new(),
         attachment_drag_over: false,
         attachment_generation: 0,
         attachment_sequence: 0,
         diagnostics: diagnostics::Panel::default(),
         section: Section::Messages,
         story: None,
-        sidebar: rune_kit::shell::PaneState::new(360.0).range(320.0, 500.0),
+        sidebar: density_sidebar(compact_demo),
+        compact_layout: compact_demo,
         search: search::Panel::default(),
         chat_search: search::Panel::default(),
         composer_focus_at: None,
@@ -485,11 +508,11 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         show_archived: false,
         chat_kind: sidebar::ChatKind::All,
         search_kind: sidebar::ChatKind::All,
-        chip_scroll: rune::Live::new([0.0; 2]),
-        chip_edges: [rune::Live::new(0.0), rune::Live::new(0.0)],
+        chat_filter_open: false,
         badge: None,
         pending_link: None,
         notice: None,
+        sync_completed: None,
         sticker_jobs: 0,
         visible_media: Vec::new(),
         prefetched: HashSet::new(),
@@ -539,6 +562,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
     };
     let mut app = App::new(spec)
         .maximized(true)
+        .emoji_family("Brazap Emoji")
         // Bounded 4-8 MiB suballocation blocks keep the GPU memory a mostly idle chat window
         // reserves small. Buffers and textures still grow with their content.
         .gpu_memory_policy(rune::GpuMemoryPolicy::Manual {
@@ -581,7 +605,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
             }
         })
         .on_ready(move |_| {
-            let _ = start.send(Command::Start);
+            ready.notify_one();
         });
     state.background.attach(app.handle(), state.config.demo);
     if state.background.tray.is_some() {
@@ -613,14 +637,9 @@ fn unreachable_state() -> State {
 
 fn setup(state: &mut State, wake: Waker) {
     let cache = ImageCache::new(wake.clone());
-    // The logo is displayed at 40 points; retaining its 1536-pixel source costs ~8 MiB.
-    state.logo = image::load_from_memory(include_bytes!(concat!(env!("OUT_DIR"), "/logo-192.png")))
-        .ok()
-        .map(|image| {
-            // build.rs crops the square mark and reduces it to 192 pixels.
-            let pixels = image.into_rgba8();
-            cache.rgba(pixels.width(), pixels.height(), pixels.into_raw())
-        });
+    let (width, height, pixels) =
+        startup::embedded_pixels(include_bytes!(concat!(env!("OUT_DIR"), "/logo-192.rgba")));
+    state.logo = Some(cache.rgba(width, height, pixels));
     state.image_cache = Some(cache);
     startup::sync_art(state);
     state.load_phone_flags(false);
@@ -680,17 +699,10 @@ async fn worker(
     events: mpsc::Sender<Event>,
     wake: Arc<std::sync::Mutex<UiWake>>,
     initial_chat: Option<String>,
+    ready: Arc<tokio::sync::Notify>,
 ) {
-    // The window may report focus or other changes before it is ready; only Start begins.
-    loop {
-        match commands.recv().await {
-            Some(Command::Start) => break,
-            Some(_) => {}
-            None => return,
-        }
-    }
     let instance = loop {
-        match ipc::start_or_connect(config.clone()).await {
+        match ipc::open_or_connect(config.clone(), Some(ready.clone())).await {
             Ok(instance) => break instance,
             Err(error) => {
                 log::warn!("Could not start the local service: {error:#}");
@@ -701,7 +713,7 @@ async fn worker(
                 );
                 loop {
                     match commands.recv().await {
-                        Some(Command::Start | Command::Refresh) => break,
+                        Some(Command::Refresh) => break,
                         Some(_) => {}
                         None => return,
                     }
@@ -710,6 +722,13 @@ async fn worker(
         }
     };
     let remote = instance.remote.clone();
+    if let Some(service) = &instance.owned {
+        match service.desktop_bootstrap().await {
+            Ok(Some(snapshot)) => emit(&events, &wake, Event::Snapshot(snapshot)),
+            Ok(None) => {}
+            Err(error) => log::debug!("Could not read the initial chat list: {error:#}"),
+        }
+    }
     if let Some(chat) = initial_chat {
         emit(&events, &wake, Event::Activate(Some(chat)));
     }
@@ -816,7 +835,6 @@ async fn worker(
                         });continue;
                     }
                     None=>break,
-                    Some(Command::Start)=>continue,
                     Some(Command::Refresh)=>{
                         snapshot_retry_at=None;
                         interval.reset_immediately();
@@ -954,37 +972,68 @@ async fn worker(
                             emit(&events,&wake,Event::AttachmentPrepared(generation,id,result));
                         });continue;
                     }
-                    Some(Command::SendAttachments(generation,chat,uploads))=>{
+                    Some(Command::SendAttachments(chat,album,timestamp,uploads))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
                             // Photos and videos sent together go as one album, opened before its first item.
                             let videos=uploads.iter().filter(|u|u.album&&u.kind=="video").count();
                             let images=uploads.iter().filter(|u|u.album).count()-videos;
-                            let mut album:Option<String>=None;
+                            let mut album_result=None;
                             for upload in uploads {
                                 let result=async {
-                                    if upload.album&&album.is_none() {
-                                        let opened=remote.call("start_album",json!({"chat":chat,"images":images,"videos":videos})).await?;
-                                        album=Some(opened["album"].as_str().context("No album ID")?.to_owned());
+                                    let mut album_id=None;
+                                    if let Some(album)=album.as_ref().filter(|_|upload.album) {
+                                        if album_result.is_none() {
+                                            album_result=Some(remote.call("start_album",json!({"chat":chat,"images":images,"videos":videos,"identity":{"message_id":album,"timestamp":timestamp}})).await.map_err(|e|format!("{e:#}")));
+                                        }
+                                        album_result.as_ref().unwrap().as_ref().map_err(|e|anyhow::anyhow!("{e}"))?;
+                                        album_id=Some(album);
                                     }
-                                    let value=remote.call("send_attachment",json!({"chat":chat,"path":upload.path,"kind":upload.kind,"caption":upload.caption,"view_once":upload.view_once,"mentions":upload.mentions,"mention_everyone":upload.mention_everyone,"album":album.as_ref().filter(|_|upload.album),"reply_to":upload.reply,"early":true})).await?;
+                                    // Start the next upload once this one has its ordered
+                                    // send slot and owns an open handle to its source.
+                                    let value=remote.call_upload("send_attachment",json!({"chat":chat,"path":upload.path,"kind":upload.kind,"caption":upload.caption,"view_once":upload.view_once,"mentions":upload.mentions,"mention_everyone":upload.mention_everyone,"album":album_id,"reply_to":upload.reply,"identity":{"message_id":upload.id,"timestamp":timestamp},"early":true})).await?;
                                     anyhow::Ok(serde_json::from_value(value["message"].clone())?)
                                 }.await.map_err(|e|format!("{e:#}"));
-                                let failed=result.is_err();
-                                emit(&events,&wake,Event::AttachmentSent(generation,upload.id,result));
-                                if failed { break; }
+                                emit(&events,&wake,Event::Sent(upload.id,result));
                             }
-                            emit(&events,&wake,Event::AttachmentsFinished(generation));
                         });continue;
                     }
-                    Some(Command::SendVoice(generation,upload))=>{
+                    Some(Command::SendVoice(message,reply,source))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let mut args=json!(upload);args["early"]=json!(true);
-                            let result=remote.call("send_voice",args).await
-                                .and_then(|v|Ok(serde_json::from_value(v["message"].clone())?))
-                                .map_err(|e|format!("{e:#}"));
-                            emit(&events,&wake,Event::VoiceSent(generation,result));
+                            let reply_to=reply.as_ref().map(Message::cursor);
+                            let note=match source {
+                                recording::VoiceSource::Ready(note)=>Ok(note),
+                                recording::VoiceSource::Capture(capture)=>
+                                    tokio::task::spawn_blocking(move||capture.finished()).await
+                                        .map_err(|e|format!("{e}"))
+                                        .and_then(|result|result.map_err(|e|format!("{e}"))),
+                            };
+                            let note=match note {
+                                Ok(note)=>note,
+                                Err(error)=>{
+                                    emit(&events,&wake,Event::Sent(message.id,Err(error)));
+                                    return;
+                                }
+                            };
+                            let value=remote.call_upload("send_voice",json!({
+                                "chat": &message.chat, "path": note.path.to_string_lossy(),
+                                "duration_seconds": note.duration_seconds, "waveform": &note.waveform,
+                                "reply_to": reply_to, "view_once": message.kind == "view_once",
+                                "identity": {"message_id": &message.id, "timestamp": message.timestamp},
+                            })).await;
+                            match value {
+                                Ok(value)=>{
+                                    let result=serde_json::from_value(value["message"].clone())
+                                        .map_err(|e|format!("{e:#}"));
+                                    emit(&events,&wake,Event::Sent(message.id,result));
+                                }
+                                // `early` means a rejected upload never reached the
+                                // archive, so the recording is still the draft's.
+                                Err(error)=>emit(&events,&wake,Event::VoiceFailed(
+                                    message,format!("{error:#}"),note,reply,
+                                )),
+                            }
                         });continue;
                     }
                     Some(Command::Preferences(action,args))=>{
@@ -1325,18 +1374,6 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                 state.receive_attachment(generation, id, result);
                 changed = true;
             }
-            Event::AttachmentSent(generation, id, result) => {
-                state.receive_attachment_sent(generation, id, result, tx);
-                changed = true;
-            }
-            Event::AttachmentsFinished(generation) => {
-                state.finish_attachments(generation);
-                changed = true;
-            }
-            Event::VoiceSent(generation, result) => {
-                state.receive_recording(generation, result, tx);
-                changed = true;
-            }
             Event::Call(result) => {
                 state.receive_call_result(result);
                 changed = true;
@@ -1662,40 +1699,29 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Event::Sent(id, result) => {
+                let recovering = state.attachment_send_result(&id, &result);
                 match result {
                     Ok(message) => {
-                        state.pending_sends.remove(&id);
-                        if state
-                            .selected
-                            .as_ref()
-                            .is_some_and(|chat| *chat == message.chat)
+                        if state.selected.as_ref() == Some(&message.chat)
+                            || state.pending_sends.get(&id).is_some_and(|(pending, _)| {
+                                state.selected.as_ref() == Some(&pending.chat)
+                            })
                         {
                             state.merge_messages(vec![message]);
+                        } else if crate::outbox::confirmed(&message.status) {
+                            state.pending_sends.remove(&id);
                         }
-                    }
-                    Err(error)
-                        if state
-                            .pending_sends
-                            .get(&id)
-                            .is_some_and(|(m, _)| m.kind != "text") =>
-                    {
-                        state.drop_local_send(&id);
-                        state.error = Some(error);
-                        let _ = state.tx.send(Command::Refresh);
                     }
                     Err(error) => {
-                        if let Some((message, _)) = state.pending_sends.get_mut(&id) {
-                            message.status = "failed".into();
+                        if !recovering {
+                            state.fail_local_send(&id, error);
                         }
-                        if let Some(message) =
-                            state.timeline.iter_mut().find(|m| m.id == id && m.from_me)
-                            && !crate::outbox::confirmed(&message.status)
-                        {
-                            message.status = "failed".into();
-                        }
-                        state.error = Some(error);
                     }
                 }
+                changed = true;
+            }
+            Event::VoiceFailed(message, error, note, reply) => {
+                state.recover_voice(message, error, note, reply);
                 changed = true;
             }
             Event::Forward(result) => {
@@ -1974,9 +2000,6 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             if state.chat_search.open {
                 state.focus_chat_search();
                 changed = true;
-            } else if state.search.open {
-                state.search.edit.focused = true;
-                changed = true;
             }
         }
     }
@@ -2010,18 +2033,28 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     if state.attachments.as_ref().is_some_and(|p| {
-        !p.sending
-            && (!state.authenticated
-                || (state.selected.as_ref() != Some(&p.chat)
-                    && !state
-                        .snapshot
-                        .current_chat
-                        .as_ref()
-                        .is_some_and(|c| c.matches_jid(&p.chat))))
+        !state.authenticated
+            || (state.selected.as_ref() != Some(&p.chat)
+                && !state
+                    .snapshot
+                    .current_chat
+                    .as_ref()
+                    .is_some_and(|c| c.matches_jid(&p.chat)))
     }) {
         state.cancel_attachments();
         changed = true;
     }
+    if !state.authenticated
+        && (!state.pending_attachments.is_empty() || !state.pending_voices.is_empty())
+    {
+        state.pending_attachments.clear();
+        state.pending_voices.clear();
+        changed = true;
+    }
+    if state.restore_pending_attachments() {
+        changed = true;
+    }
+    changed |= state.restore_pending_voice();
     changed |= state.poll_recording(elapsed, tx);
     let connection = &state.snapshot.connection;
     let ticking = !state.authenticated
@@ -2126,6 +2159,13 @@ fn receive_snapshot(state: &mut State, mut snapshot: Snapshot, tx: &mut Tx) -> b
             for message in &mut state.timeline {
                 message.chat = chat.clone();
             }
+            if let Some(current) = snapshot.current_chat.as_ref() {
+                for (pending, _) in state.pending_sends.values_mut() {
+                    if current.matches_jid(&pending.chat) {
+                        pending.chat.clone_from(chat);
+                    }
+                }
+            }
         }
     }
     // Every handled WhatsApp event (presence, receipts, typing) bumps the
@@ -2160,6 +2200,40 @@ fn receive_snapshot(state: &mut State, mut snapshot: Snapshot, tx: &mut Tx) -> b
         state.authenticated = (snapshot.connection.has_session
             || snapshot.connection.phase == crate::model::Phase::Connected)
             && !snapshot.connection.initial_sync;
+        if !was_authenticated
+            && state.authenticated
+            && snapshot.connection.phase != crate::model::Phase::Connected
+        {
+            // A linked session being restored is ready to browse locally; do
+            // not animate a startup screen out over those conversations.
+            tx.instant();
+        }
+        const RELINK_REQUIRED: &str = "Link this device to WhatsApp again.";
+        if was_authenticated
+            && !state.authenticated
+            && !snapshot.connection.initial_sync
+            && matches!(
+                snapshot.connection.phase,
+                crate::model::Phase::LoggedOut | crate::model::Phase::Pairing
+            )
+        {
+            state.error = Some(RELINK_REQUIRED.into());
+        } else if state.authenticated && state.error.as_deref() == Some(RELINK_REQUIRED) {
+            state.error = None;
+        }
+        // The service mints this token only after a real linked-session
+        // catch-up settled successfully. A waiter that timed out, lost its
+        // connection, or failed to ingest history never increments it.
+        let completed = snapshot.connection.sync_completed;
+        let previous_completed = state.sync_completed.replace(completed);
+        if was_authenticated
+            && state.authenticated
+            && snapshot.connection.phase == crate::model::Phase::Connected
+            && previous_completed.is_some_and(|previous| completed > previous)
+            && state.notice.is_none()
+        {
+            state.notice = Some(("You're up to date.".into(), None));
+        }
         if state.authenticated || snapshot.connection.initial_sync {
             state.qr_payload = None;
             state.qr = None;
@@ -2180,6 +2254,7 @@ fn receive_snapshot(state: &mut State, mut snapshot: Snapshot, tx: &mut Tx) -> b
         } else if !state.preferences.saving {
             state.preferences.value = snapshot.settings.clone();
         }
+        state.sync_density_layout();
         state
             .search
             .results
@@ -2232,6 +2307,18 @@ fn make_qr(payload: &str, cache: &ImageCache) -> Option<PairingQr> {
 }
 
 impl State {
+    /// Keep the sidebar width in step when Settings → Appearance changes the
+    /// density. The virtual lists re-key or re-estimate from the new row heights
+    /// on the same frame.
+    fn sync_density_layout(&mut self) {
+        let compact = view::compact(self);
+        if self.compact_layout == compact {
+            return;
+        }
+        self.compact_layout = compact;
+        self.sidebar = density_sidebar(compact);
+    }
+
     fn receive_call_result(&mut self, result: Result<Value, String>) {
         self.call.pending = false;
         if let Err(error) = result {
@@ -2308,17 +2395,38 @@ impl State {
     }
     fn merge_messages(&mut self, incoming: Vec<crate::model::Message>) {
         let mut incoming = incoming;
-        for message in &incoming {
-            if crate::outbox::confirmed(&message.status) {
-                self.pending_sends.remove(&message.id);
-            } else if let Some((pending, _)) = self.pending_sends.get_mut(&message.id)
-                && message.from_me
-            {
-                // The archive's copy (its media, its chat) replaces the local one; the
-                // status stays the interface's until the send confirms or fails.
-                let status = std::mem::take(&mut pending.status);
-                *pending = message.clone();
-                pending.status = status;
+        for message in &mut incoming {
+            if !message.from_me {
+                continue;
+            }
+            if let Some((pending, _)) = self.pending_sends.get_mut(&message.id) {
+                // The send response can use the canonical chat while the open
+                // conversation is still keyed by one of its aliases.
+                if self.selected.as_ref() == Some(&pending.chat) {
+                    message.chat.clone_from(&pending.chat);
+                }
+                // Keep the local poster under the archive's key while it becomes
+                // available for playback/download.
+                let old_key = media::thumbnail_key(pending);
+                let new_key = media::thumbnail_key(message);
+                if old_key != new_key
+                    && let Some(image) = self.images.remove(&old_key)
+                {
+                    self.image_order
+                        .retain(|key| key != &old_key && key != &new_key);
+                    self.image_order.push_back(new_key.clone());
+                    self.images.entry(new_key).or_insert(image);
+                }
+                if crate::outbox::confirmed(&message.status)
+                    || (message.status == "failed" && pending.kind != "text")
+                {
+                    self.pending_sends.remove(&message.id);
+                } else {
+                    // Keep a retry or failure from being masked by a stale snapshot.
+                    let status = std::mem::take(&mut pending.status);
+                    *pending = message.clone();
+                    pending.status = status;
+                }
             }
         }
         incoming.extend(
@@ -2355,10 +2463,23 @@ impl State {
                 // A stale snapshot must not turn an acknowledged send back
                 // into a clock, or hide a retry while its RPC is in flight.
                 if existing.from_me
+                    && existing.status == "failed"
+                    && message.status == "sending"
+                    && !self
+                        .pending_sends
+                        .get(&message.id)
+                        .is_some_and(|(pending, _)| pending.status == "sending")
+                {
+                    continue;
+                }
+                if existing.from_me
                     && crate::outbox::confirmed(&existing.status)
                     && crate::storage::status_rank(&existing.status)
                         > crate::storage::status_rank(&message.status)
                 {
+                    if !crate::outbox::confirmed(&message.status) {
+                        continue;
+                    }
                     message.status = existing.status.clone();
                 }
                 *existing = message;
@@ -2581,6 +2702,9 @@ impl State {
         self.history_notice = None;
         self.attachments_open = false;
         self.close_viewer();
+        if self.section != Section::Messages {
+            self.close_search();
+        }
         self.section = Section::Messages;
         // A chat opened from search, a notification or a link shows on its own screen,
         // or stays on All, which lists it too.
@@ -2617,7 +2741,10 @@ impl State {
     }
     /// Sends a sticker without holding up anything else, so several can go out in a row.
     /// It shows in the chat at once, drawn from the picker's copy, while it uploads.
-    fn send_sticker(&mut self, chat: String, hash: String) {
+    fn send_sticker(&mut self, chat: String, hash: String, tx: &mut Tx) {
+        if self.snapshot.connection.phase != Phase::Connected {
+            return;
+        }
         self.error = None;
         let reply = self.reply.take().filter(|r| r.chat == chat);
         let message = Message {
@@ -2633,25 +2760,64 @@ impl State {
             ..Default::default()
         };
         let target = reply.as_ref().map(Message::cursor);
-        self.pending_sends
-            .insert(message.id.clone(), (message.clone(), target.clone()));
-        self.merge_messages(vec![message.clone()]);
-        self.detached = false;
+        let id = message.id.clone();
+        self.show_pending([(message, target.clone())], tx);
         if self
             .tx
-            .send(Command::SendSticker(chat, hash, message.id.clone(), target))
+            .send(Command::SendSticker(chat, hash, id.clone(), target))
             .is_err()
         {
-            self.drop_local_send(&message.id);
-            self.error = Some("The local service stopped".into());
+            self.fail_local_send(&id, "The local service stopped".into());
         }
     }
-    /// Forgets a local copy that never reached the archive; a staged row that failed
-    /// comes back with the next snapshot.
+
+    fn show_pending(
+        &mut self,
+        messages: impl IntoIterator<Item = (Message, Option<MessageCursor>)>,
+        tx: &mut Tx,
+    ) {
+        self.pending_sends.extend(
+            messages
+                .into_iter()
+                .map(|(m, reply)| (m.id.clone(), (m, reply))),
+        );
+        if self.history_focus
+            && let Some(chat) = self.selected.clone()
+        {
+            self.select_chat(chat, true);
+        } else {
+            self.merge_messages(Vec::new());
+        }
+        self.detached = false;
+        tx.scroll_to_bottom_instant("messages");
+    }
+
+    fn fail_local_send(&mut self, id: &str, error: String) {
+        if let Some((message, _)) = self.pending_sends.get_mut(id) {
+            message.status = "failed".into();
+            if self.selected.as_ref() == Some(&message.chat) {
+                self.error = Some(error);
+            }
+        }
+        if let Some(message) = self.timeline.iter_mut().find(|m| m.id == id && m.from_me)
+            && !crate::outbox::confirmed(&message.status)
+        {
+            message.status = "failed".into();
+        }
+    }
+
+    /// Removes a local copy the service never staged, before its draft returns.
     fn drop_local_send(&mut self, id: &str) {
         self.pending_sends.remove(id);
         self.timeline
             .retain(|m| !(m.id == id && m.from_me && !crate::outbox::confirmed(&m.status)));
+    }
+
+    fn media_send_pending(&self, message: &Message) -> bool {
+        message.from_me
+            && !message.has_media
+            && !crate::outbox::confirmed(&message.status)
+            && self.pending_sends.contains_key(&message.id)
     }
     fn tool(&mut self, name: &'static str, args: Value) {
         self.busy = true;
@@ -2715,12 +2881,13 @@ impl State {
             self.error = Some("The local service stopped".into());
         }
     }
-    fn send(&mut self) {
+    fn send(&mut self, tx: &mut Tx) {
         if self.editing.is_some() {
             self.save_edit();
             return;
         }
         if self.busy
+            || self.snapshot.connection.phase != Phase::Connected
             || self.recording.is_some()
             || self.attachments.is_some()
             || self.draft.text.trim().is_empty()
@@ -2746,26 +2913,17 @@ impl State {
                 ..Default::default()
             };
             let target = reply.as_ref().map(Message::cursor);
-            self.pending_sends
-                .insert(message.id.clone(), (message.clone(), target.clone()));
-            self.merge_messages(vec![message.clone()]);
             self.draft.clear();
             self.focus_composer();
             self.drafts.remove(&chat);
-            self.detached = false;
             self.error = None;
+            self.show_pending([(message.clone(), target.clone())], tx);
             self.queue_text(message, target);
         }
     }
     fn queue_text(&mut self, message: Message, reply: Option<MessageCursor>) {
         if self.tx.send(Command::Send(message.clone(), reply)).is_err() {
-            if let Some((m, _)) = self.pending_sends.get_mut(&message.id) {
-                m.status = "failed".into();
-            }
-            if let Some(m) = self.timeline.iter_mut().find(|m| m.id == message.id) {
-                m.status = "failed".into();
-            }
-            self.error = Some("The local service stopped".into());
+            self.fail_local_send(&message.id, "The local service stopped".into());
         }
     }
     fn retry_text(&mut self, mut message: Message) {
@@ -2822,9 +2980,9 @@ fn message_enter(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     }
     if !tx.key_repeat() {
         if s.attachments.is_some() {
-            s.send_attachments();
+            s.send_attachments(tx);
         } else {
-            s.send();
+            s.send(tx);
         }
     }
     true
@@ -2859,8 +3017,7 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if event.is_command('k') && !event.mods.shift && shortcuts::search_available(s) {
-        s.open_search();
-        tx.wake_after(Duration::from_millis(16));
+        s.open_search(tx);
         return true;
     }
     if event.is_command('m') && event.mods.shift {
@@ -2956,6 +3113,10 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
                     s.defer_composer_focus(tx);
                 }
             }
+            return true;
+        }
+        if s.search.open {
+            sidebar::dismiss_search(s, tx);
             return true;
         }
         if s.chat_search.open {
@@ -3227,6 +3388,7 @@ impl State {
             // Videos download when played; photos and stickers when a chat opens.
             if matches!(m.kind.as_str(), "image" | "sticker")
                 && !m.has_media
+                && !(m.from_me && self.pending_sends.contains_key(&m.id))
                 && self
                     .prefetched
                     .insert(format!("{}:{}:{}", m.chat, m.sender, m.id))
@@ -3286,7 +3448,7 @@ impl State {
     fn request_thumbnail(&mut self, m: &Message) {
         // A local copy not yet in the archive has nothing to load; asking would cache a
         // failure under the key its archived copy may keep.
-        if !m.has_media && m.from_me && self.pending_sends.contains_key(&m.id) {
+        if self.media_send_pending(m) {
             return;
         }
         if matches!(m.kind.as_str(), "image" | "video" | "sticker") {
@@ -3417,6 +3579,9 @@ impl State {
     }
 
     fn open_image(&mut self, message: Message) {
+        if self.media_send_pending(&message) {
+            return;
+        }
         self.stop_voice();
         self.close_viewer();
         self.attachments_open = false;

@@ -67,7 +67,10 @@ impl Floating {
             }),
             ..AppSpec::new("Brazap · Call", (380.0, 250.0), empty, view)
         };
-        let float = App::new(spec).windowless().on_close(|s, _| s.restore());
+        let float = App::new(spec)
+            .emoji_family("Brazap Emoji")
+            .windowless()
+            .on_close(|s, _| s.restore());
         let (handle, window) = app.window(
             WindowSpec::from_app("floating-call", float)
                 .state(WindowState {

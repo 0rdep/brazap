@@ -1,24 +1,29 @@
-use super::{Section, State, media, view::*};
+use super::{Section, State, locale, media, view::*};
 use crate::model::Chat;
-use rune::{Color, Cx, El, GrowthSpec, Icon, ScrollSpec, col, el, icon, row};
-use rune_kit::{TextInput, glyphs};
+use rune::{
+    Anim, Color, Curve, Cx, Easing, El, GrowthSpec, HasPopup, Icon, LiveRegion, ScrollSpec,
+    Transition, Tx, col, el, icon, row,
+};
+use rune_kit::{Menu, MenuItem, TextInput, glyphs};
+
+const SYNC: Icon = Icon {
+    name: "sync",
+    view: 24.0,
+    body: r#"<path d="M19 8a8 8 0 1 0 1 7m1-12v6h-6" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 
 const ARCHIVE: Icon = Icon {
     name: "archive",
     view: 24.0,
     body: r#"<rect x="3" y="4" width="18" height="5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5 9v9a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9m-9 4h4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
-/// The kind chips' scroll viewport, the same whether they switch tabs or filter a search.
-const CHIPS: &str = "kind-chips";
-const CHEVRON_LEFT: Icon = Icon {
-    name: "chips-chevron-left",
+const FILTER: &str = "sidebar-chat-filter";
+const SEARCH_BUTTON: &str = "open-search";
+const SEARCH_INPUT: &str = "sidebar-search-input";
+const CHEVRON_DOWN: Icon = Icon {
+    name: "filter-chevron",
     view: 24.0,
-    body: r#"<path d="m14.5 6-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-const CHEVRON_RIGHT: Icon = Icon {
-    name: "chips-chevron-right",
-    view: 24.0,
-    body: r#"<path d="m9.5 6 6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    body: r#"<path d="m6 9 6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 const BACK: Icon = Icon {
     name: "back",
@@ -64,15 +69,13 @@ enum Screen {
     Status,
 }
 impl Screen {
-    const EVERY: [Self; 8] = [
+    const FILTERS: [Self; 6] = [
         Self::Chats(ChatKind::All),
         Self::Chats(ChatKind::Chats),
         Self::Chats(ChatKind::Groups),
         Self::Chats(ChatKind::Communities),
         Self::Chats(ChatKind::Channels),
         Self::Chats(ChatKind::Lists),
-        Self::Calls,
-        Self::Status,
     ];
     fn current(s: &State) -> Self {
         match s.section {
@@ -93,48 +96,37 @@ impl Screen {
             Self::Status => (&super::stories::STATUS, "Status"),
         }
     }
-    /// The rail's label: one short word, so no language wraps it.
-    fn short(self) -> &'static str {
+    fn toolbar_label(self) -> &'static str {
         match self {
             Self::Chats(ChatKind::Lists) => "Lists",
             screen => screen.label().1,
         }
     }
-    /// Unread, unmuted, unarchived conversations wait on another chat screen.
-    fn waiting(self, s: &State) -> bool {
+    /// Unread, unmuted, unarchived conversations in this filter.
+    fn unread_chats(self, s: &State) -> usize {
         let Self::Chats(kind) = self else {
-            return false;
+            return 0;
         };
         s.snapshot
             .chats
             .iter()
-            .any(|c| c.unread > 0 && !c.archived && !c.muted && kind.includes(c))
+            .filter(|c| c.unread > 0 && !c.archived && !c.muted && kind.includes(c))
+            .count()
     }
 }
 
-pub(super) fn layout(s: &State, _cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
-    let contents = col()
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .child(list_pane(s).w_full());
-    let branding = row()
-        .key("sidebar-brand")
-        .w_full()
-        .h(36.0)
-        .pl(10.0)
-        .pr(4.0)
-        .gap(8.0)
-        .center_y()
-        .child(brand(s, true).grow(1.0).min_w(0.0))
-        .child(header_actions(s));
-    let sidebar = col()
-        .key("sidebar-shell")
-        .w(s.sidebar.width())
-        .h_full()
-        .gap(8.0)
-        .child(branding)
-        .child(panel(contents).clip_rounded(22.0).grow(1.0).min_h(0.0));
+pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
+    let compact = compact(s);
+    let contents = list_pane(s, cx.is_reduced_motion(), layer);
+    let sidebar = col().key("sidebar-shell").w(s.sidebar.width()).h_full();
+    let sidebar = if compact {
+        sidebar
+            .fill(PANEL)
+            .border_sides([0.0, 1.0, 0.0, 0.0], BORDER)
+            .child(contents)
+    } else {
+        sidebar.child(panel(contents).clip_rounded(22.0))
+    };
     let main = if s.preferences.open {
         super::preferences::view(s)
     } else if s.section == Section::Calls {
@@ -150,37 +142,50 @@ pub(super) fn layout(s: &State, _cx: &mut Cx<State>, layer: &mut Vec<El>) -> El 
     let mut body = row()
         .w_full()
         .h_full()
-        .padding(16.0)
+        .padding(if compact { 0.0 } else { 16.0 })
         .gap(0.0)
-        .motion(rune::tok::motion::GLIDE)
         .child(sidebar);
-    body = body.child(
-        el().w(12.0)
+    if !compact {
+        body = body.child(
+            el().w(12.0)
+                .h_full()
+                .center()
+                .cursor(rune::Cursor::ResizeColumn)
+                .help(super::locale::tr(
+                    "Drag to resize the sidebar · Double-click to reset",
+                ))
+                .on_drag(|s: &mut State, d, tx| {
+                    if d.phase == rune::Phase::Down {
+                        d.data = s.sidebar.width();
+                    }
+                    if d.cancelled() {
+                        s.sidebar.set_width(d.data);
+                    } else {
+                        s.sidebar.set_width(d.data + d.dx);
+                    }
+                    tx.instant();
+                })
+                .on_double_press(|s: &mut State| s.sidebar.reset_width())
+                .child(el().w(2.0).h(46.0).radius(1.0).fill(BORDER)),
+        );
+    }
+    body.child(if compact {
+        main.fill(PANEL)
+            .key("main-panel")
+            .grow(1.0)
+            .min_w(0.0)
             .h_full()
-            .center()
-            .cursor(rune::Cursor::ResizeColumn)
-            .help(super::locale::tr(
-                "Drag to resize the sidebar · Double-click to reset",
-            ))
-            .on_drag(|s: &mut State, d, tx| {
-                if d.phase == rune::Phase::Down {
-                    d.data = s.sidebar.width();
-                }
-                if d.cancelled() {
-                    s.sidebar.set_width(d.data);
-                } else {
-                    s.sidebar.set_width(d.data + d.dx);
-                }
-                tx.instant();
-            })
-            .on_double_press(|s: &mut State| s.sidebar.reset_width())
-            .child(el().w(2.0).h(46.0).radius(1.0).fill(BORDER)),
-    );
-    body.child(panel(main).key("main-panel").grow(1.0).min_w(0.0).h_full())
+    } else {
+        panel(main).key("main-panel").grow(1.0).min_w(0.0).h_full()
+    })
 }
 
-/// What choosing `screen` does, from the tabs or the header.
+/// Switch sections while retaining the selected conversation and its filter.
 fn show(s: &mut State, screen: Screen) {
+    if !s.preferences.open && Screen::current(s) == screen {
+        return;
+    }
+    s.chat_filter_open = false;
     if s.search.open {
         s.close_search();
     }
@@ -203,278 +208,9 @@ fn show(s: &mut State, screen: Screen) {
     }
 }
 
-/// One chip per kind of chat above the list, scrolling sideways. They choose the screen,
-/// and while searching they filter the results instead (from "Everything").
-fn kind_chips(s: &State, searching: bool) -> El {
-    let current = if searching {
-        Some(s.search_kind)
-    } else if !s.preferences.open && s.section == Section::Messages {
-        Some(s.chat_kind)
-    } else {
-        None
-    };
-    let mut chips = row()
-        .key("kind-chip-row")
-        .gap(6.0)
-        .pr(10.0)
-        .on_drag(drag_chips());
-    for screen in Screen::EVERY {
-        let Screen::Chats(kind) = screen else {
-            continue;
-        };
-        let (glyph, _) = screen.label();
-        let selected = current == Some(kind);
-        let name = if searching && kind == ChatKind::All {
-            super::locale::tr("Everything")
-        } else {
-            super::locale::tr(screen.short())
-        };
-        let key = format!("chip-{}", screen.short());
-        let mut chip = row()
-            .key(key.clone())
-            .h(30.0)
-            .px(12.0)
-            .gap(6.0)
-            .center_y()
-            .radius(15.0)
-            .fill(if selected {
-                MINT.alpha(0.15)
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                1.0,
-                if selected {
-                    MINT.alpha(0.4)
-                } else {
-                    Color::WHITE.alpha(0.08)
-                },
-            )
-            .hover(if selected {
-                MINT.alpha(0.19)
-            } else {
-                Color::WHITE.alpha(0.05)
-            })
-            .motion(rune::tok::motion::GLIDE)
-            .cursor(rune::Cursor::Pointer)
-            .role("tab")
-            .label(name.clone())
-            .on_press_tx(move |s: &mut State, tx| {
-                if searching {
-                    s.search_kind = kind;
-                } else {
-                    show(s, screen);
-                }
-                // A chip chosen half hidden under an edge slides fully into view.
-                tx.scroll_into_view_in(CHIPS, key.clone());
-            })
-            // Held and dragged, a chip scrolls the row instead of choosing itself.
-            .on_drag(drag_chips());
-        chip = chip
-            .child(icon(glyph, 15.0).color(if selected { MINT } else { MUTED }))
-            .child(label(name, 12.0, if selected { INK } else { MUTED }));
-        if !searching && screen.waiting(s) {
-            chip = chip.child(el().size(6.0, 6.0).radius(3.0).fill(MINT));
-        }
-        chips = chips.child(chip);
-    }
-    let offset = s.chip_scroll.clone();
-    let [left, right] = s.chip_edges.clone();
-    let strip = col()
-        .key(CHIPS)
-        .w_full()
-        .min_w(0.0)
-        .scroll_x()
-        .scroll_edge_fade(18.0)
-        // Clear of the arrow button over each edge.
-        .scroll_margin(34.0)
-        .on_scroll_offset(move |position| {
-            let [x, max] = [position.offset[0], position.max[0]];
-            offset.set([x, max]);
-            // The arrows show while chips are hidden past their edge.
-            left.set((x / 12.0).clamp(0.0, 1.0));
-            right.set(((max - x) / 12.0).clamp(0.0, 1.0));
-        })
-        .child(chips);
-    el().key("kind-chips-frame")
-        .w_full()
-        .min_w(0.0)
-        // A mouse wheel turns the chips sideways; there is nothing to scroll vertically.
-        .on_wheel(move |s: &mut State, wheel, tx| {
-            if wheel.dx != 0.0 || wheel.dy == 0.0 {
-                return false;
-            }
-            let [x, max] = s.chip_scroll.get();
-            tx.scroll_to_instant(CHIPS, (x - wheel.dy).clamp(0.0, max), 0.0);
-            true
-        })
-        .child(strip)
-        .child(chip_arrow(s, false))
-        .child(chip_arrow(s, true))
-}
-
-/// Scrolls the chips with the pointer while a press on them is held and dragged.
-fn drag_chips() -> impl Fn(&mut State, &mut rune::Drag, &mut rune::Tx) {
-    move |s, d, tx| {
-        let [x, max] = s.chip_scroll.get();
-        if d.phase == rune::Phase::Down {
-            d.data = x;
-            return;
-        }
-        let to = if d.cancelled() { d.data } else { d.data - d.dx };
-        tx.scroll_to_instant(CHIPS, to.clamp(0.0, max), 0.0);
-    }
-}
-
-/// The round arrow over an edge of the chips, shown while more chips are hidden past it.
-/// Faded out it takes no presses, so the chip under it stays reachable.
-fn chip_arrow(s: &State, forward: bool) -> El {
-    let name = super::locale::tr(if forward {
-        "Scroll right"
-    } else {
-        "Scroll left"
-    });
-    let (left, right) = if forward {
-        (None, Some(0.0))
-    } else {
-        (Some(0.0), None)
-    };
-    el().key(if forward {
-        "chips-forward"
-    } else {
-        "chips-back"
-    })
-    .pin(left, Some(2.0), right, None)
-    .size(26.0, 26.0)
-    .center()
-    .radius(13.0)
-    .fill(Color {
-        r: 0.03,
-        g: 0.045,
-        b: 0.06,
-        a: 0.96,
-    })
-    .border(1.0, CONTROL_BORDER)
-    .shadow(4.0, 12.0, Color::BLACK.alpha(0.35))
-    .hover(Color {
-        r: 0.06,
-        g: 0.085,
-        b: 0.1,
-        a: 1.0,
-    })
-    .live_opacity(&s.chip_edges[usize::from(forward)])
-    .cursor(rune::Cursor::Pointer)
-    .role("button")
-    .label(name.clone())
-    .on_press_tx(move |s: &mut State, tx| {
-        let [x, max] = s.chip_scroll.get();
-        let step = if forward { 140.0 } else { -140.0 };
-        tx.scroll_to(CHIPS, (x + step).clamp(0.0, max), 0.0);
-    })
-    .child(
-        icon(
-            if forward {
-                &CHEVRON_RIGHT
-            } else {
-                &CHEVRON_LEFT
-            },
-            14.0,
-        )
-        .color(INK),
-    )
-}
-
-/// The chips with the search button beside them. The search opens its field above them,
-/// and the same chips then filter the results; they keep their place and scroll throughout.
-fn list_header(s: &State, searching: bool) -> El {
-    // The field's slot grows from nothing to its height as the field fades in, pushing the
-    // chips and the list down with it, and shrinks back as the field fades out.
-    let mut slot = col().key("search-slot").w_full().clip_rounded(0.0);
-    if searching {
-        slot = slot.child(search_field(s).pb(10.0));
-    }
-    let header = col().key("list-header").w_full().child(slot);
-    let mut bar = row()
-        .key("chips-bar")
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .child(kind_chips(s, searching).grow(1.0).min_w(0.0));
-    if !searching && (s.section == Section::Messages || s.preferences.open) {
-        let search = el()
-            .key("open-search")
-            .size(32.0, 32.0)
-            .center()
-            .radius(16.0)
-            .fill(Color::WHITE.alpha(0.035))
-            .border(1.0, CONTROL_BORDER)
-            .hover(Color::WHITE.alpha(0.07))
-            .cursor(rune::Cursor::Pointer)
-            .role("button")
-            .label(super::locale::tr("Search chats and messages"))
-            .help(super::shortcuts::help_with_shortcut(
-                super::locale::tr("Search chats and messages"),
-                super::shortcuts::SEARCH,
-            ))
-            .shortcut_hint(super::shortcuts::chord_label(super::shortcuts::SEARCH))
-            .on_press(|s: &mut State| s.open_search())
-            .transition(
-                rune::Transition::scale(0.6)
-                    .allow_small_scale()
-                    .hold_layout()
-                    .springs(rune::tok::motion::pair::SNAP),
-            )
-            .child(icon(&glyphs::SEARCH, 15.0).color(MUTED));
-        bar = bar.child(super::shortcuts::with_hint(
-            search,
-            s,
-            super::shortcuts::SEARCH,
-            super::shortcuts::search_available(s),
-        ));
-    }
-    header.child(bar)
-}
-
-/// The search field with its back button. It fades in growing from the search button's corner
-/// as its slot opens, and fades out as the slot closes.
-fn search_field(s: &State) -> El {
-    let back = el()
-        .key("close-search")
-        .size(34.0, 34.0)
-        .center()
-        .radius(10.0)
-        .role("button")
-        .label(super::locale::tr("Close search"))
-        .help(super::locale::tr("Close search"))
-        .hover(Color::WHITE.alpha(0.06))
-        .cursor(rune::Cursor::Pointer)
-        .on_press(|s: &mut State| s.close_search())
-        .child(icon(&BACK, 18.0).color(MUTED));
-    row()
-        .key("search-field")
-        .w_full()
-        .gap(4.0)
-        .center_y()
-        .transition(rune::Transition::scale_anchor(
-            0.94,
-            rune::Vec2::new(1.0, 1.0),
-        ))
-        .child(back)
-        .child(search_input(s).grow(1.0).min_w(0.0))
-}
-
-/// A header button beside the logo; a selected screen is tinted.
-fn header_button(
-    key: &str,
-    glyph: &'static Icon,
-    name: &str,
-    selected: bool,
-    action: impl Fn(&mut State) + 'static,
-) -> El {
-    el().key(format!("header-{key}"))
-        .size(34.0, 34.0)
-        .center()
-        .radius(11.0)
+fn toolbar_button(button: El, selected: bool) -> El {
+    button
+        .radius(8.0)
         .fill(if selected {
             MINT.alpha(0.15)
         } else {
@@ -493,55 +229,266 @@ fn header_button(
         } else {
             Color::WHITE.alpha(0.06)
         })
-        .motion(rune::tok::motion::SNAPPY)
         .cursor(rune::Cursor::Pointer)
         .role("button")
-        .label(super::locale::tr(name))
-        .help(super::locale::tr(name))
-        .on_press(action)
-        .child(icon(glyph, 18.0).color(if selected { MINT } else { MUTED }))
+        .press_on_return()
+        .focus_ring(1.5, 1.0, MINT)
 }
 
-/// Calls, Status, the update action and Settings, beside the logo.
-fn header_actions(s: &State) -> El {
-    let mut actions = row().gap(6.0).center_y();
+fn toolbar_icon(key: &str, glyph: &'static Icon, name: &str, selected: bool, size: f32) -> El {
+    toolbar_button(
+        el().key(key).w(size).h(locale::scale(size)).center(),
+        selected,
+    )
+    .label(locale::tr(name))
+    .help(locale::tr(name))
+    .child(
+        icon(glyph, 16.0)
+            .color(if selected { MINT } else { MUTED })
+            .a11y_hidden(),
+    )
+}
+
+fn toolbar_label(s: &State, name: String) -> El {
+    // Keep single-line labels readable alongside four fixed shortcuts at 270 pt.
+    let size = if s.sidebar.width() < 340.0 {
+        12.0 / locale::scale(1.0)
+    } else {
+        12.0
+    };
+    title(name, size)
+        .grow(1.0)
+        .min_w(0.0)
+        .truncate()
+        .a11y_hidden()
+}
+
+fn chat_filter(s: &State, size: f32, layer: &mut Vec<El>) -> El {
+    let selected = Screen::Chats(if s.searching_chats() {
+        s.search_kind
+    } else {
+        s.chat_kind
+    });
+    let name = locale::tr(selected.toolbar_label());
+    let purpose = locale::tr("Filter chats");
+    let open = s.chat_filter_open;
+    let mut trigger = toolbar_button(
+        row()
+            .key(FILTER)
+            .w_full()
+            .min_w(0.0)
+            .h(locale::scale(size))
+            .px(6.0)
+            .gap(4.0)
+            .center_y(),
+        open,
+    )
+    .label(locale::format(
+        "Filter chats: {filter}",
+        &[("filter", name.clone())],
+    ))
+    .has_popup(HasPopup::Menu)
+    .help(name.clone())
+    .on_press(|s: &mut State| s.chat_filter_open = !s.chat_filter_open)
+    .on_key(|s: &mut State, event, _| {
+        if matches!(event.key, rune::Key::Up | rune::Key::Down) {
+            s.chat_filter_open = true;
+            return true;
+        }
+        false
+    });
+    if s.sidebar.width() >= 340.0 {
+        trigger = trigger.child(icon(selected.label().0, 15.0).color(MINT).a11y_hidden());
+    }
+    trigger = trigger.child(toolbar_label(s, name));
+    let unread = Screen::Chats(ChatKind::All).unread_chats(s);
+    if unread > 0 {
+        trigger = trigger
+            .description(unread_chats_label(unread))
+            .child(unread_badge(unread, false));
+    }
+    trigger = trigger.child(
+        icon(&CHEVRON_DOWN, 10.0)
+            .color(if open { MINT } else { MUTED })
+            .a11y_hidden(),
+    );
+    let mut menu = Menu::new("chat-filter")
+        .standard()
+        .label(purpose)
+        .min_width(locale::scale(164.0))
+        .gutter(5.0)
+        .open(open)
+        .trigger(trigger)
+        .on_close(|s: &mut State| s.chat_filter_open = false);
+    if open {
+        for screen in Screen::FILTERS {
+            let Screen::Chats(kind) = screen else {
+                continue;
+            };
+            let (glyph, name) = screen.label();
+            let name = locale::tr(name);
+            let lead = el()
+                .size(17.0, 17.0)
+                .center()
+                .child(icon(glyph, 14.0).color(MINT));
+            let mut item = MenuItem::new(name.clone())
+                .checked(selected == screen)
+                .on_select_tx(move |s: &mut State, tx| {
+                    s.chat_filter_open = false;
+                    if s.searching_chats() {
+                        s.search_kind = kind;
+                        tx.focus(SEARCH_INPUT, true);
+                    } else {
+                        show(s, screen);
+                    }
+                });
+            let unread = screen.unread_chats(s);
+            if unread > 0 {
+                item = item.badge(badge_count(unread)).a11y_label(locale::format(
+                    "{filter} · {unread}",
+                    &[("filter", name), ("unread", unread_chats_label(unread))],
+                ));
+            }
+            menu = menu.item(item.lead(lead));
+        }
+    }
+    menu.build(kit(), layer).grow(1.0).min_w(0.0)
+}
+
+fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
+    use super::shortcuts;
+    let compact = compact(s);
+    let size = if compact { 30.0 } else { 32.0 };
+    let primary = if s.section == Section::Messages {
+        chat_filter(s, size, layer)
+    } else {
+        let name = locale::tr("Messages");
+        toolbar_button(
+            row()
+                .key("back-to-messages")
+                .grow(1.0)
+                .min_w(0.0)
+                .h(locale::scale(size))
+                .px(6.0)
+                .gap(4.0)
+                .center_y(),
+            false,
+        )
+        .label(name.clone())
+        .help(name.clone())
+        .on_press_tx(|s: &mut State, tx| {
+            let screen = Screen::Chats(s.chat_kind);
+            show(s, screen);
+            tx.focus(FILTER, true);
+        })
+        .child(icon(&BACK, 14.0).color(MUTED).a11y_hidden())
+        .child(toolbar_label(s, name))
+    };
+    let mut bar = row()
+        .key("sidebar-toolbar")
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(primary);
     for screen in [Screen::Calls, Screen::Status] {
         let (glyph, name) = screen.label();
         let selected = !s.preferences.open && Screen::current(s) == screen;
-        actions = actions.child(header_button(
-            screen.short(),
-            glyph,
-            name,
-            selected,
-            move |s| show(s, screen),
-        ));
+        bar = bar.child(
+            toolbar_icon(name, glyph, name, selected, size)
+                .checked(selected)
+                .on_press(move |s: &mut State| show(s, screen)),
+        );
     }
-    if let Some(update) = super::updates::prompt(s) {
-        actions = actions.child(update);
-    }
-    actions.child(header_button(
-        "settings",
-        &super::preferences::SETTINGS,
-        "Settings",
-        s.preferences.open,
-        |s| s.open_preferences(),
+    let search_name = search_label(s);
+    let search = toolbar_icon(
+        SEARCH_BUTTON,
+        &glyphs::SEARCH,
+        search_name,
+        s.search.open,
+        size,
+    )
+    .expanded(s.search.open)
+    .controls("sidebar-search-field")
+    .help(shortcuts::help_with_shortcut(
+        locale::tr(search_name),
+        shortcuts::SEARCH,
     ))
+    .shortcut_hint(shortcuts::chord_label(shortcuts::SEARCH))
+    .on_press_tx(|s: &mut State, tx| {
+        if s.search.open {
+            dismiss_search(s, tx);
+        } else {
+            s.open_search(tx);
+        }
+    });
+    bar.child(shortcuts::with_hint(
+        search,
+        s,
+        shortcuts::SEARCH,
+        shortcuts::search_available(s),
+    ))
+    .child(
+        toolbar_icon(
+            "settings",
+            &super::preferences::SETTINGS,
+            "Settings",
+            s.preferences.open,
+            size,
+        )
+        .on_press(|s: &mut State| {
+            s.close_search();
+            s.open_preferences();
+        }),
+    )
+}
+
+fn search_label(s: &State) -> &'static str {
+    match s.section {
+        Section::Calls if !s.preferences.open => "Search calls",
+        Section::Status if !s.preferences.open => "Search status",
+        _ => "Search chats and messages",
+    }
+}
+
+pub(super) fn focus_search(tx: &mut Tx) {
+    tx.focus(SEARCH_INPUT, false);
+}
+
+pub(super) fn dismiss_search(s: &mut State, tx: &mut Tx) {
+    s.close_search();
+    tx.focus(SEARCH_BUTTON, true);
+}
+
+fn search_field(s: &State, reduced_motion: bool) -> El {
+    let field = row()
+        .key("sidebar-search-field")
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(search_input(s).grow(1.0).min_w(0.0))
+        .child(
+            toolbar_icon("close-search", &glyphs::CLOSE, "Close search", false, 28.0)
+                .on_press_tx(dismiss_search),
+        );
+    if reduced_motion {
+        field.transition(Transition::identity())
+    } else {
+        field
+            .transition(Transition::opacity())
+            .transition_motion(Curve::tween(0.105, Easing::EASE_OUT), Anim::INSTANT)
+    }
 }
 
 fn search_input(s: &State) -> El {
-    let mut input = TextInput::new(&s.search.edit)
+    TextInput::new(&s.search.edit)
         .leading_icon(&glyphs::SEARCH)
-        .placeholder(super::locale::tr(if s.section == Section::Messages {
-            "Search"
-        } else {
-            "Search calls"
-        }))
+        .placeholder(locale::tr(search_label(s)))
         .width(None)
-        .height(super::locale::scale(38.0))
+        .height(density(s, 38.0, 34.0))
         .on_edit(|s: &mut State| &mut s.search.edit)
-        .on_key(|s: &mut State, event, _| {
+        .on_key(|s: &mut State, event, tx| {
             if event.key == rune::Key::Escape && s.search.open {
-                s.close_search();
+                dismiss_search(s, tx);
                 return true;
             }
             // Enter opens a typed number when no existing chat already matches it.
@@ -553,57 +500,135 @@ fn search_input(s: &State) -> El {
                 return true;
             }
             false
-        });
-    if !s.search.edit.text.is_empty() {
-        input = input.trailing(
-            el().key("clear-search")
-                .size(24.0, 24.0)
-                .center()
-                .role("button")
-                .label(super::locale::tr("Clear search"))
-                .help(super::locale::tr("Clear search"))
-                .on_press(|s: &mut State| s.search.clear())
-                .child(icon(&glyphs::CLOSE, 14.0).color(MUTED)),
-        );
-    }
-    input
+        })
         .build(kit())
-        .help(super::locale::tr(if s.section == Section::Messages {
-            "Search chats and messages"
-        } else {
-            "Search calls"
-        }))
-        .px(12.0)
+        .key(SEARCH_INPUT)
         .hover(Color::TRANSPARENT)
         .press(Color::TRANSPARENT)
 }
 
-fn list_pane(s: &State) -> El {
-    let searching = s.searching_chats();
-    // The body slides down as the header grows, while what it holds lands at once.
-    let body = col()
-        .key("list-body")
+fn list_pane(s: &State, reduced_motion: bool, layer: &mut Vec<El>) -> El {
+    let compact = compact(s);
+    let inset = if compact { 4.0 } else { 14.0 };
+    let mut pane = col()
+        .key("sidebar-content")
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .instant_changes();
+    let mut content = col()
+        .key("sidebar-list-pane")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .child(list_body(s, searching).instant_changes());
-    col()
-        .h_full()
-        .padding(14.0)
-        .pt(14.0)
-        .gap(12.0)
-        .child(list_header(s, searching))
-        .child(body)
+        .pb(inset)
+        .pt(if compact { 2.0 } else { 14.0 })
+        .gap(if compact { 4.0 } else { 12.0 })
+        .child(toolbar(s, layer).px(if compact { 4.0 } else { 8.0 }));
+    if s.search.open && !s.preferences.open {
+        content = content.child(search_field(s, reduced_motion).animated_changes().px(inset));
+    }
+    if let Some(status) = connection_status(s) {
+        content = content.child(col().key("sync-notice").w_full().px(7.0).child(status));
+    }
+    pane = pane.child(
+        content.child(
+            col()
+                .key("sidebar-list")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .px(inset)
+                .child(list_body(s, s.searching_chats())),
+        ),
+    );
+    if let Some(footer) = super::updates::footer(s, reduced_motion) {
+        pane = pane.child(footer);
+    }
+    pane
+}
+
+/// A single line for reconnection or account-wide catch-up.
+fn connection_status(s: &State) -> Option<El> {
+    let connection = &s.snapshot.connection;
+    let offline = connection.sync_offline.as_ref();
+    let history = connection.sync_progress.filter(|_| connection.sync_history);
+    let queued = offline
+        .map(|backlog| backlog.messages)
+        .filter(|&count| count > 0);
+    let status = if !connection.syncing {
+        match connection.phase {
+            crate::model::Phase::Reconnecting => locale::tr("Reconnecting to WhatsApp…"),
+            crate::model::Phase::Error => locale::tr(connection.notice.as_deref()?),
+            _ => return None,
+        }
+    } else if let Some(count) = queued {
+        locale::format(
+            if count == 1 {
+                "Sync · {count} message queued"
+            } else {
+                "Sync · {count} messages queued"
+            },
+            &[("count", count.to_string())],
+        )
+    } else if let Some(progress) = history {
+        locale::format("Sync · {progress}%", &[("progress", progress.to_string())])
+    } else if offline.is_some_and(|backlog| backlog.app_data > 0) {
+        locale::tr("Updating chats…")
+    } else {
+        locale::tr("Syncing messages…")
+    };
+    // At larger text sizes, the icon can carry the sync label so the count fits.
+    let visible = if !connection.syncing && connection.phase == crate::model::Phase::Reconnecting {
+        locale::tr("Reconnecting…")
+    } else if let Some(count) = queued.filter(|_| connection.syncing)
+        && s.sidebar.width() < locale::scale(270.0)
+    {
+        locale::format(
+            if count == 1 {
+                "{count} message queued"
+            } else {
+                "{count} messages queued"
+            },
+            &[("count", count.to_string())],
+        )
+    } else {
+        status.clone()
+    };
+    Some(
+        row()
+            .key("sync-status")
+            .w_full()
+            .px(7.0)
+            .py(5.0)
+            .gap(6.0)
+            .center_y()
+            .radius(7.0)
+            .fill(PANEL.alpha(1.0).mix(MUTED, 0.035))
+            .border(1.0, MUTED.alpha(0.19))
+            .role("status")
+            .label(status.clone())
+            .live_region(LiveRegion::Polite)
+            .help(status)
+            .child(icon(&SYNC, 13.0).color(MINT.mix(INK, 0.25)).a11y_hidden())
+            .child(
+                label(visible, 11.0, INK.mix(MUTED, 0.24))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .a11y_hidden(),
+            ),
+    )
 }
 
 /// The chats, stories, calls or search results under the header.
 fn list_body(s: &State, searching: bool) -> El {
-    let mut panel = col().w_full().h_full().gap(12.0);
+    let mut panel = col().w_full().h_full().min_h(0.0).gap(12.0);
     if s.section == Section::Status {
-        return panel.child(super::stories::list(s));
+        return panel.child(super::stories::list(s, s.search.edit.text.trim()));
     }
     if s.section == Section::Calls {
-        panel = panel.child(search_input(s));
         return panel.child(
             col().gap(10.0).padding(10.0).child(
                 label(
@@ -669,6 +694,7 @@ fn list_body(s: &State, searching: bool) -> El {
     if s.chat_kind == ChatKind::Communities {
         return panel.child(communities(s));
     }
+    let row_height = super::view::density(s, 76.0, 48.0);
     panel.child(
         col()
             .key("chats")
@@ -680,11 +706,11 @@ fn list_body(s: &State, searching: bool) -> El {
             })
             .child(
                 col()
-                    .key(format!("chat-rows-{}", super::locale::scale(76.0)))
+                    .key(format!("chat-rows-{row_height}"))
                     .growth(GrowthSpec::default())
                     .virtual_rows(
                         count,
-                        super::locale::scale(76.0),
+                        row_height,
                         {
                             let rows = rows.clone();
                             move |s: &State, i| {
@@ -757,12 +783,13 @@ fn communities(s: &State) -> El {
     let rows = std::sync::Arc::new(rows);
     let keys = rows.clone();
     let avatars = rows.clone();
+    let row_height = super::view::density(s, 76.0, 48.0);
     let list = col()
         .w_full()
         .growth(GrowthSpec::default())
         .virtual_rows(
             rows.len(),
-            super::locale::scale(76.0),
+            row_height,
             move |_: &State, i| match &keys[i] {
                 CommunityRow::Heading(name) => format!("community-{i}-{name}").into(),
                 CommunityRow::Group(chat) => format!("community-chat-{}", chat.jid).into(),
@@ -824,12 +851,13 @@ fn archive_entry(s: &State) -> Option<El> {
     }
     let name = if back { "Back to chats" } else { "Archived" };
     let unread = archived.iter().filter(|c| c.unread > 0).count();
+    let compact = super::view::compact(s);
     let mut entry = row()
         .key("archived-entry")
         .w_full()
-        .h(super::locale::scale(44.0))
+        .h(super::view::density(s, 44.0, 40.0))
         .px(8.0)
-        .gap(12.0)
+        .gap(if compact { 8.0 } else { 12.0 })
         .center_y()
         .radius(12.0)
         .role("button")
@@ -857,17 +885,13 @@ fn archive_entry(s: &State) -> Option<El> {
         );
     if !back {
         entry = entry.child(if unread > 0 {
-            el().min_w(17.0)
-                .h(17.0)
-                .px(3.0)
-                .center()
-                .radius(8.5)
-                .fill(MINT)
-                .help(super::locale::tr("Unread"))
-                .child(label(unread.min(99).to_string(), 9.0, Color::BLACK))
+            unread_badge(unread, true)
         } else {
             label(archived.len().to_string(), 12.0, MUTED)
         });
+        if unread > 0 {
+            entry = entry.description(unread_chats_label(unread));
+        }
     }
     Some(entry)
 }
@@ -895,7 +919,7 @@ fn search_results(s: &State) -> El {
     }
     let empty = rows.is_empty() && chats.is_empty() && s.search.results.messages.is_empty();
     // Chats whose names match come first, under their kind, then the messages.
-    for screen in Screen::EVERY {
+    for screen in Screen::FILTERS {
         let Screen::Chats(kind) = screen else {
             continue;
         };
@@ -924,7 +948,7 @@ fn search_results(s: &State) -> El {
         .instant_changes()
         .virtual_rows(
             rows.len(),
-            78.0,
+            super::view::density(s, 78.0, 52.0),
             move |s: &State, i| match &keys[i] {
                 SearchRow::Heading(name) => format!("search-heading-{name}").into(),
                 SearchRow::Number(target) => format!("search-number-{}", target.digits).into(),
@@ -997,16 +1021,18 @@ fn number_row(s: &State, target: &crate::phone_links::PhoneTarget) -> El {
     } else {
         "Message this number"
     };
+    let compact = super::view::compact(s);
+    let height = super::view::density(s, 76.0, 54.0);
     let mut row = row()
         .key(format!("number-row-{}", target.digits))
         .w_full()
-        .h(super::locale::scale(76.0))
-        .min_h(super::locale::scale(76.0))
-        .max_h(super::locale::scale(76.0))
-        .px(10.0)
-        .gap(10.0)
+        .h(height)
+        .min_h(height)
+        .max_h(height)
+        .px(if compact { 8.0 } else { 10.0 })
+        .gap(if compact { 8.0 } else { 10.0 })
         .center_y()
-        .radius(13.0)
+        .radius(if compact { 8.0 } else { 13.0 })
         .role("button")
         .label(super::locale::format(
             "Message {number}",
@@ -1023,7 +1049,7 @@ fn number_row(s: &State, target: &crate::phone_links::PhoneTarget) -> El {
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(7.0)
+                .gap(if compact { 3.0 } else { 7.0 })
                 .child(title(&target.display, 13.0).truncate())
                 .child(
                     label(
@@ -1074,9 +1100,16 @@ pub(super) fn chat_title(chat: &Chat) -> String {
 }
 
 fn chat_row(s: &State, chat: &Chat) -> El {
+    let compact = super::view::compact(s);
     let selected = s.selected.as_deref() == Some(&chat.jid);
     let jid = chat.jid.clone();
-    let mut preview = row().grow(1.0).min_w(0.0).gap(4.0).center_y();
+    // Keep the name at the same height whether the preview has an unread badge or not.
+    let mut preview = row()
+        .w_full()
+        .min_w(0.0)
+        .min_h(locale::scale(18.0))
+        .gap(4.0)
+        .center_y();
     let is_call = matches!(
         chat.preview_kind.as_str(),
         "call" | "voice_call" | "video_call"
@@ -1117,35 +1150,40 @@ fn chat_row(s: &State, chat: &Chat) -> El {
         );
     }
     if chat.unread > 0 {
-        preview = preview.child(
-            el().min_w(17.0)
-                .h(17.0)
-                .px(3.0)
-                .center()
-                .radius(8.5)
-                .fill(MINT)
-                .child(label(
-                    if chat.unread > 99 {
-                        "99+".into()
-                    } else {
-                        chat.unread.to_string()
-                    },
-                    9.0,
-                    Color::BLACK,
-                )),
-        );
+        preview = preview.child(unread_badge(chat.unread as usize, chat.muted));
     }
     let context = chat.clone();
-    row()
+    let height = super::view::density(s, 76.0, 48.0);
+    let name = chat_title(chat);
+    let header = row()
+        .gap(6.0)
+        .center_y()
+        .child(
+            title(name.clone(), 13.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .help_when_truncated(name.clone()),
+        )
+        .child(
+            label(
+                super::times::chat_date(chat.updated_at),
+                9.0,
+                if selected { MINT } else { MUTED },
+            )
+            .max_w(if compact { 96.0 } else { 104.0 })
+            .truncate(),
+        );
+    let row = row()
         .key(format!("chat-row-{}", chat.jid))
         .w_full()
-        .h(super::locale::scale(76.0))
-        .min_h(super::locale::scale(76.0))
-        .max_h(super::locale::scale(76.0))
-        .px(10.0)
-        .gap(10.0)
+        .h(height)
+        .min_h(height)
+        .max_h(height)
+        .px(if compact { 8.0 } else { 10.0 })
+        .gap(if compact { 8.0 } else { 10.0 })
         .center_y()
-        .radius(13.0)
+        .radius(if compact { 8.0 } else { 13.0 })
         .fill(if selected {
             MINT.alpha(0.10)
         } else {
@@ -1153,7 +1191,7 @@ fn chat_row(s: &State, chat: &Chat) -> El {
         })
         .hover(Color::WHITE.alpha(0.035))
         .role("button")
-        .label(chat_title(chat))
+        .label(name)
         .on_secondary_press(move |s: &mut State, p, _| s.chat_menu(context.clone(), p))
         .on_press_tx(move |s: &mut State, tx| {
             if s.is_current_chat(&jid) {
@@ -1163,39 +1201,71 @@ fn chat_row(s: &State, chat: &Chat) -> El {
             tx.instant();
             tx.scroll_to_bottom_instant("messages");
         })
-        .child(super::stories::chat_avatar(s, chat))
+        // The status ring is wider than a plain avatar. Reserve its width in every row.
+        .child(
+            el().w(if compact { 34.0 } else { 42.0 })
+                .center()
+                .child(super::stories::chat_avatar(s, chat)),
+        )
         .child(
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(7.0)
-                .child(
-                    row()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            title(chat_title(chat), 13.0)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate()
-                                .help_when_truncated(chat_title(chat)),
-                        )
-                        .child(
-                            label(
-                                super::times::chat_date(chat.updated_at),
-                                9.0,
-                                if selected { MINT } else { MUTED },
-                            )
-                            .max_w(104.0)
-                            .truncate(),
-                        ),
-                )
+                .gap(if compact { 2.0 } else { 7.0 })
+                .child(header)
                 .child(preview),
+        );
+    if chat.unread == 0 {
+        row
+    } else {
+        row.description(if chat.unread == 1 {
+            locale::tr("1 unread message")
+        } else {
+            locale::format(
+                "{count} unread messages",
+                &[("count", chat.unread.to_string())],
+            )
+        })
+    }
+}
+
+fn unread_chats_label(count: usize) -> String {
+    if count == 1 {
+        locale::tr("1 unread chat")
+    } else {
+        locale::format("{count} unread chats", &[("count", count.to_string())])
+    }
+}
+
+fn badge_count(count: usize) -> String {
+    if count > 99 {
+        "99+".into()
+    } else {
+        count.to_string()
+    }
+}
+
+fn unread_badge(count: usize, muted: bool) -> El {
+    let ink = if muted { MUTED } else { MINT };
+    let height = locale::scale(18.0);
+    el().min_w(height)
+        .h(height)
+        .px(4.0)
+        .center()
+        .radius(height / 2.0)
+        .fill(ink.alpha(0.12))
+        .border(1.0, ink.alpha(0.23))
+        .a11y_hidden()
+        .child(
+            rune::text(badge_count(count))
+                .font(locale::style(9.0, 650.0))
+                .color(ink),
         )
 }
 
 fn calls(s: &State) -> El {
-    let query = s.search.edit.text.to_lowercase();
+    let compact = super::view::compact(s);
+    let query = s.search.edit.text.trim().to_lowercase();
     let calls: Vec<_> = s
         .snapshot
         .calls
@@ -1206,11 +1276,11 @@ fn calls(s: &State) -> El {
     let count = calls.len();
     let mut body = col().w_full().h_full().child(
         row()
-            .h(76.0)
-            .px(24.0)
-            .gap(12.0)
+            .h(super::view::density(s, 76.0, 48.0))
+            .px(if compact { 15.0 } else { 24.0 })
+            .gap(if compact { 9.0 } else { 12.0 })
             .center_y()
-            .child(icon(&PHONE, 23.0).color(MINT))
+            .child(icon(&PHONE, if compact { 20.0 } else { 23.0 }).color(MINT))
             .child(title(super::locale::tr("Calls"), 18.0))
             .child(el().grow(1.0))
             .child(label(
@@ -1220,19 +1290,19 @@ fn calls(s: &State) -> El {
             )),
     );
     if count == 0 {
-        return body.child(
-            col()
-                .grow(1.0)
-                .w_full()
-                .center()
-                .gap(12.0)
-                .child(title(super::locale::tr("No calls to show"), 22.0))
+        let mut empty = col().grow(1.0).w_full().center().gap(12.0);
+        if query.is_empty() {
+            empty = empty
+                .child(title(locale::tr("No calls to show"), 22.0))
                 .child(label(
-                    super::locale::tr("Call history appears here when WhatsApp syncs it."),
+                    locale::tr("Call history appears here when WhatsApp syncs it."),
                     13.0,
                     MUTED,
-                )),
-        );
+                ));
+        } else {
+            empty = empty.child(title(locale::tr("No results"), 22.0));
+        }
+        return body.child(empty);
     }
     let keys = calls.clone();
     let visible = calls.clone();
@@ -1247,11 +1317,11 @@ fn calls(s: &State) -> El {
             })
             .child(
                 col()
-                    .key(format!("call-rows-{}", super::locale::scale(82.0)))
+                    .key(format!("call-rows-{}", super::view::density(s, 82.0, 58.0)))
                     .growth(GrowthSpec::default())
                     .virtual_rows(
                         count,
-                        super::locale::scale(82.0),
+                        super::view::density(s, 82.0, 58.0),
                         move |_: &State, i| format!("{}:{}", keys[i].peer, keys[i].id).into(),
                         move |s: &State, i| {
                             let c = &calls[i];
@@ -1278,12 +1348,13 @@ fn calls(s: &State) -> El {
                                         .to_string()
                                 })
                                 .unwrap_or_default();
+                            let row_height = super::view::density(s, 82.0, 58.0);
                             row()
-                                .h(super::locale::scale(82.0))
-                                .min_h(super::locale::scale(82.0))
+                                .h(row_height)
+                                .min_h(row_height)
                                 .w_full()
-                                .px(24.0)
-                                .gap(14.0)
+                                .px(if compact { 15.0 } else { 24.0 })
+                                .gap(if compact { 9.0 } else { 14.0 })
                                 .center_y()
                                 .hover(Color::WHITE.alpha(0.025))
                                 .role("button")
@@ -1297,7 +1368,13 @@ fn calls(s: &State) -> El {
                                         s.select(peer.clone())
                                     }
                                 })
-                                .child(media::avatar(s, &c.peer, &c.name, c.photo_version, 42.0))
+                                .child(media::avatar(
+                                    s,
+                                    &c.peer,
+                                    &c.name,
+                                    c.photo_version,
+                                    if compact { 32.0 } else { 42.0 },
+                                ))
                                 .child(
                                     col()
                                         .grow(1.0)
