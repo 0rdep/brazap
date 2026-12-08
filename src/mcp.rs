@@ -5,30 +5,84 @@ use serde_json::{Value, json};
 
 use crate::service::Service;
 
+/// OAuth scopes granted to a Streamable HTTP client. The desktop window and
+/// the local IPC channel are not scoped (`Session::scopes` is `None`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Scopes {
+    pub read: bool,
+    pub send: bool,
+}
+
+impl Scopes {
+    /// Parse an OAuth `scope` value. Unknown scopes are rejected.
+    pub fn parse(value: &str) -> Result<Self> {
+        let mut scopes = Self::default();
+        for scope in value.split_whitespace() {
+            match scope {
+                "brazap.read" => scopes.read = true,
+                "brazap.send" => scopes.send = true,
+                other => bail!("Unknown scope: {other}"),
+            }
+        }
+        Ok(scopes)
+    }
+
+    pub fn to_scope(self) -> String {
+        match (self.read, self.send) {
+            (true, true) => "brazap.read brazap.send".into(),
+            (false, true) => "brazap.send".into(),
+            (true, false) => "brazap.read".into(),
+            (false, false) => String::new(),
+        }
+    }
+
+    fn allows(self, tool: &Value) -> bool {
+        if tool["annotations"]["readOnlyHint"]
+            .as_bool()
+            .unwrap_or(false)
+        {
+            self.read
+        } else {
+            self.send
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
     negotiated: bool,
     initialized: bool,
-    /// Set for connections forwarded by `brazap --mcp`. While MCP is disabled,
-    /// these connections cannot use any method, including internal ones.
-    pub(crate) bridge: bool,
+    /// Streamable HTTP sessions never see the desktop-only `brazap/*` methods.
+    pub(crate) http: bool,
+    /// Scopes of the access token behind a Streamable HTTP session.
+    pub(crate) scopes: Option<Scopes>,
+}
+
+impl Session {
+    pub(crate) fn http(scopes: Scopes) -> Self {
+        Self {
+            http: true,
+            scopes: Some(scopes),
+            ..Self::default()
+        }
+    }
 }
 
 /// JSON-RPC server error returned while the MCP server is disabled.
 pub const DISABLED_CODE: i32 = -32003;
 pub const DISABLED_MESSAGE: &str = "Brazap's MCP server is disabled. Turn it on in Settings → MCP, or start the Brazap service with BRAZAP_MCP=1.";
 
+/// Protocol revisions this server can serve. `2025-11-25` is the newest
+/// initialize-based revision; `server/discover` also advertises these so a
+/// newer client can detect the legacy era and fall back to `initialize`.
+pub const SUPPORTED_PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+pub const LATEST_PROTOCOL: &str = "2025-11-25";
+
 /// MCP protocol methods (initialize, tools/*, notifications/*, …), as opposed
 /// to the internal `brazap/*` methods the desktop window uses over the same
 /// authenticated loopback channel.
 fn is_mcp_method(method: &str) -> bool {
     method != "ping" && !method.starts_with("brazap/")
-}
-
-/// Actions the desktop window invokes through `brazap/call` but that must not
-/// become an unadvertised MCP surface through the stdio bridge.
-fn is_desktop_call(name: &str) -> bool {
-    matches!(name, "delete_messages")
 }
 
 fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -324,7 +378,7 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                 .await?,
         )?),
         // Internal desktop bridge over `brazap/call`. It is not listed in
-        // `tools()`, and `handle` refuses it for MCP bridge sessions.
+        // `tools()`, and HTTP sessions cannot use `brazap/call`.
         "delete_messages" => {
             let scope: crate::message_actions::DeleteScope =
                 serde_json::from_value(args["scope"].clone())
@@ -662,7 +716,7 @@ pub(crate) fn tools() -> Value {
             "Transcribe a voice message on this computer with the speech model selected in Settings (Whisper or Parakeet, automatic language detection). Voice messages already transcribed also carry a transcript in read_messages. Waits up to wait_seconds (default 120) and returns status done, failed, queued or running, plus the model that produced the text. Pass retranscribe to replace a finished transcript with a fresh one from the model selected in Settings.",
             json!({"chat":{"type":"string"},"sender":{"type":"string"},"id":{"type":"string"},"wait_seconds":{"type":"integer","minimum":0,"maximum":600},"retranscribe":{"type":"boolean","description":"Transcribe again even if a transcript exists"}}),
             vec!["chat", "sender", "id"],
-            true,
+            false,
         ),
         (
             "read_messages",
@@ -776,6 +830,25 @@ pub(crate) fn tools() -> Value {
     })).collect())
 }
 
+/// Tools visible to a session. Streamable HTTP clients only see what their
+/// scopes allow; the desktop and IPC sessions see the full catalog.
+pub(crate) fn tools_for(session: &Session) -> Value {
+    let all = tools();
+    let Some(scopes) = session.scopes else {
+        return all;
+    };
+    let Some(tools) = all.as_array() else {
+        return all;
+    };
+    Value::Array(
+        tools
+            .iter()
+            .filter(|tool| scopes.allows(tool))
+            .cloned()
+            .collect(),
+    )
+}
+
 pub async fn handle(
     service: &Arc<Service>,
     request: Value,
@@ -788,11 +861,14 @@ pub async fn handle(
     if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0") || method.is_empty() {
         return Some(error(-32600, "Invalid JSON-RPC request".into()));
     }
-    if (session.bridge || is_mcp_method(method)) && !service.mcp_enabled().await {
+    if (session.http || is_mcp_method(method)) && !service.mcp_enabled().await {
         session.negotiated = false;
         session.initialized = false;
         id.as_ref()?;
         return Some(error(DISABLED_CODE, DISABLED_MESSAGE.into()));
+    }
+    if session.http && method.starts_with("brazap/") {
+        return Some(error(-32601, format!("Method not found: {method}")));
     }
     if method == "notifications/initialized" {
         session.initialized = session.negotiated;
@@ -805,12 +881,54 @@ pub async fn handle(
     let result: Result<Value> = match method {
         "initialize" => {
             session.negotiated = true;
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(LATEST_PROTOCOL);
+            let protocol = if SUPPORTED_PROTOCOLS.contains(&requested) {
+                requested
+            } else {
+                LATEST_PROTOCOL
+            };
             Ok(
-                json!({"protocolVersion":"2025-06-18","serverInfo":{"name":"brazap","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{"listChanged":false}},"instructions":if service.config.demo {"Offline demo profile. All messages and actions are simulated locally in SQLite; no WhatsApp connection exists."} else {"Use exact chat JIDs from list_chats. Text and attachment sends deliver real WhatsApp messages."}}),
+                json!({"protocolVersion":protocol,"serverInfo":{"name":"brazap","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{"listChanged":false}},"instructions":if service.config.demo {"Offline demo profile. All messages and actions are simulated locally in SQLite; no WhatsApp connection exists."} else {"Use exact chat JIDs from list_chats. Text and attachment sends deliver real WhatsApp messages."}}),
             )
         }
+        // A newer client may probe before choosing between the modern
+        // stateless era and the initialize handshake. Advertising only
+        // initialize-based revisions makes it fall back to `initialize`.
+        "server/discover" => Ok(json!({
+            "supportedVersions": SUPPORTED_PROTOCOLS,
+            "serverInfo": {"name":"brazap","version":env!("CARGO_PKG_VERSION")},
+            "capabilities": {"tools":{"listChanged":false}},
+            "instructions": if service.config.demo {"Offline demo profile. All messages and actions are simulated locally in SQLite; no WhatsApp connection exists."} else {"Use exact chat JIDs from list_chats. Text and attachment sends deliver real WhatsApp messages."}
+        })),
         "ping" => Ok(json!({})),
         "brazap/mcp/status" => Ok(service.mcp_status().await),
+        "brazap/mcp_clients" => crate::mcp_http::clients_snapshot().await,
+        "brazap/mcp_decide" => {
+            let id = text_arg(&params, "id");
+            let allow = params.get("allow").and_then(Value::as_bool);
+            match (id, allow) {
+                (Ok(id), Some(allow)) => {
+                    crate::mcp_http::decide(
+                        id,
+                        allow,
+                        params
+                            .get("write")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false),
+                    )
+                    .await
+                }
+                (Err(error), _) => Err(error),
+                (_, None) => Err(anyhow::anyhow!("allow must be a boolean")),
+            }
+        }
+        "brazap/mcp_revoke" => match text_arg(&params, "id") {
+            Ok(id) => crate::mcp_http::revoke(id).await,
+            Err(error) => Err(error),
+        },
         "brazap/activate" => {
             service
                 .activate_desktop(
@@ -830,10 +948,13 @@ pub async fn handle(
             .await),
         "brazap/settings" => service.settings_view().await,
         "brazap/settings/save" => match serde_json::from_value(params) {
-            Ok(settings) => service
-                .save_settings(settings)
-                .await
-                .map(|revision| json!({"saved":true,"revision":revision})),
+            Ok(settings) => match service.save_settings(settings).await {
+                Ok(revision) => {
+                    crate::mcp_http::settings_changed().await;
+                    Ok(json!({"saved":true,"revision":revision}))
+                }
+                Err(error) => Err(error),
+            },
             Err(e) => Err(e.into()),
         },
         "brazap/privacy" => service.whatsapp_privacy().await.map(|v| json!(v)),
@@ -888,9 +1009,6 @@ pub async fn handle(
             Err(error) => Err(error.into()),
         },
         "brazap/call" => match text_arg(&params, "name") {
-            Ok(name) if session.bridge && is_desktop_call(name) => Err(anyhow::anyhow!(
-                "{name} is only available to the desktop window"
-            )),
             Ok(name) => {
                 call(
                     service,
@@ -904,17 +1022,38 @@ pub async fn handle(
             }
             Err(e) => Err(e),
         },
-        "tools/list" if session.initialized => Ok(json!({"tools":tools()})),
+        "tools/list" if session.initialized => Ok(json!({"tools":tools_for(session)})),
         "tools/call" if session.initialized => {
             let name = match text_arg(&params, "name") {
                 Ok(name) => name,
                 Err(e) => return Some(error(-32602, e.to_string())),
             };
-            if !tools()
+            let available = tools_for(session);
+            if !available
                 .as_array()
                 .is_some_and(|tools| tools.iter().any(|tool| tool["name"].as_str() == Some(name)))
             {
+                let known = tools().as_array().is_some_and(|tools| {
+                    tools.iter().any(|tool| tool["name"].as_str() == Some(name))
+                });
+                if known {
+                    return Some(error(
+                        -32001,
+                        format!("This client does not have the scope required for {name}"),
+                    ));
+                }
                 return Some(error(-32602, format!("Unknown tool: {name}")));
+            }
+            // The window can explicitly trigger a WhatsApp sync through
+            // brazap/call. The public sticker_catalog tool only lists stickers.
+            if session.http
+                && name == "sticker_catalog"
+                && params["arguments"].get("sync").is_some()
+            {
+                return Some(error(
+                    -32602,
+                    "sticker_catalog takes no sync argument".into(),
+                ));
             }
             match call(
                 service,
@@ -1017,15 +1156,12 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn disabled_mcp_bridge_cannot_use_internal_methods() {
+    async fn disabled_http_client_cannot_use_internal_methods() {
         let dir = tempfile::tempdir().unwrap();
         let service = demo_service(dir.path(), None).await;
-        let mut bridge = Session {
-            bridge: true,
-            ..Default::default()
-        };
+        let mut session = Session::http(Scopes::default());
         for method in ["ping", "brazap/snapshot", "brazap/call"] {
-            let response = handle(&service, request(1, method, json!({})), &mut bridge)
+            let response = handle(&service, request(1, method, json!({})), &mut session)
                 .await
                 .unwrap();
             assert!(disabled(&response), "{method} must be refused: {response}");
@@ -1040,10 +1176,10 @@ mod tests {
         settings.mcp.enabled = true;
         service.save_settings(settings.clone()).await.unwrap();
 
-        let mut session = Session {
-            bridge: true,
-            ..Default::default()
-        };
+        let mut session = Session::http(Scopes {
+            read: true,
+            send: true,
+        });
         let response = initialize(&service, &mut session).await;
         assert!(
             response["result"]["capabilities"]["tools"].is_object(),

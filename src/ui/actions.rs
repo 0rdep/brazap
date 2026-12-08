@@ -48,7 +48,6 @@ pub(super) struct Forwarding {
     pub source: String,
     pub selected: Vec<Message>,
     pub picker: bool,
-    pub search: TextEdit,
     pub destination: Option<String>,
     pub sending: bool,
     /// The destructive menu above the selection bar is open.
@@ -281,11 +280,11 @@ impl State {
         self.attachments_open = false;
         self.context_menu = None;
         self.media_menu = None;
+        self.forward_search = TextEdit::new("");
         self.forwarding = Some(Forwarding {
             source: message.chat.clone(),
             selected: vec![message],
             picker: false,
-            search: TextEdit::new(""),
             destination: None,
             sending: false,
             delete_menu: false,
@@ -531,7 +530,6 @@ pub(super) fn toolbar(s: &State, message: &Message) -> El {
         .gap(4.0)
         .group_opacity(0.0, 1.0)
         .child(action(&REACT, "React with an emoji", move |s, _| {
-            s.reaction_text.clear();
             s.reaction_menu = Some(react.clone());
         }))
         .child(action(&REPLY, "Reply to message", move |s, tx| {
@@ -1270,26 +1268,7 @@ pub(super) fn reaction_picker(s: &State) -> Vec<El> {
         "More emoji",
         move |s, _| s.open_picker(super::picker::Tab::Emoji, Some(full.clone())),
     ));
-    let custom = message.clone();
-    let body = col().padding(10.0).gap(9.0).child(choices).child(
-        row()
-            .gap(6.0)
-            .child(
-                TextInput::new(&s.reaction_text)
-                    .placeholder(super::locale::tr("Paste an emoji…"))
-                    .width(None)
-                    .on_edit(|s: &mut State| &mut s.reaction_text)
-                    .build(kit())
-                    .grow(1.0)
-                    .min_w(0.0),
-            )
-            .child(button("React", move |s, _| {
-                let emoji = s.reaction_text.text.trim().to_owned();
-                if !emoji.is_empty() {
-                    s.send_reaction(custom.clone(), emoji);
-                }
-            })),
-    );
+    let body = col().padding(10.0).child(choices);
     vec![
         el().absolute(0.0, 0.0)
             .w_full()
@@ -1387,19 +1366,16 @@ fn destination(s: &State, chat: &Chat, compact: bool) -> El {
 
 pub(super) fn forward_picker(s: &State) -> Option<El> {
     let flow = s.forwarding.as_ref().filter(|f| f.picker)?;
-    let query = flow.search.text.trim().to_lowercase();
+    let query = s.forward_search.text.trim().to_lowercase();
     let eligible =
         |chat: &&Chat| !chat.jid.ends_with("@broadcast") && !chat.jid.ends_with("@newsletter");
     let mut body = col().w_full().gap(18.0).padding(22.0);
     body = body.child(
-        TextInput::new(&flow.search)
+        TextInput::new(&s.forward_search)
             .placeholder(super::locale::tr("Search name or phone number"))
             .leading_icon(&glyphs::SEARCH)
             .width(None)
-            .on_edit(|s: &mut State| match s.forwarding.as_mut() {
-                Some(f) => &mut f.search,
-                None => &mut s.reaction_text,
-            })
+            .on_edit(|s: &mut State| &mut s.forward_search)
             .build(kit()),
     );
     if query.is_empty() {

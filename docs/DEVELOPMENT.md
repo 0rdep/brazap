@@ -1,7 +1,7 @@
 # Development
 
 Brazap is a Rust desktop application built with Rune and whatsapp-rust. The UI and
-stdio MCP adapter share one service and one SQLite archive.
+HTTP MCP adapter share one service and one SQLite archive.
 
 ## Requirements
 
@@ -55,23 +55,24 @@ Output: `target/x86_64-pc-windows-gnu/release/brazap.exe`. Set
 ```sh
 brazap --data-dir /path/to/profile
 brazap --headless
-brazap --mcp
 brazap --diagnostics
 brazap --version
 brazap --demo --data-dir /path/to/empty/demo-profile
 ```
 
-`BRAZAP_DATA_DIR` also selects the profile. Use the same profile for the UI,
-headless service and MCP client.
+`BRAZAP_DATA_DIR` also selects the profile. Use the same profile for the UI and
+headless service; HTTP clients only need the endpoint URL.
 
 MCP is off by default. Enable it in **Settings → MCP** (saved as `mcp.enabled` in
 the profile's `app_settings`) or with `BRAZAP_MCP=1` for the process that owns the
 service, for example `BRAZAP_MCP=1 brazap --demo --data-dir /path/to/demo --headless`.
-`BRAZAP_MCP=0` forces it off. The service checks the setting on every request: while
-disabled it refuses MCP protocol methods and every request forwarded by
-`brazap --mcp`, and `brazap --mcp` exits before serving stdio. Internal `brazap/*`
-requests from the desktop window keep using the same loopback channel. Each profile has one service owner and one
+`BRAZAP_MCP=0` forces it off. Connect to `http://127.0.0.1:3789/mcp` and
+authorize the client in the desktop window. Internal `brazap/*` requests from
+the desktop window use a separate authenticated loopback channel. Each profile has one service owner and one
 active desktop window; a second launch activates the existing window.
+The MCP port is shared by all profiles on the host: disable MCP in other profiles
+before connecting an agent to an isolated demo. Verify with `get_status` before
+exercising any tools that send messages.
 
 Keep database files, logs, cached media, session keys and upstream checkouts out
 of Git. `.local`, `.references`, `.build-deps`, `target` and `dist` are ignored.
@@ -80,7 +81,8 @@ of Git. `.local`, `.references`, `.build-deps`, `target` and `dist` are ignored.
 
 - `src/service.rs`: WhatsApp lifecycle, shared operations and durable ingestion.
 - `src/storage.rs`, `migrations/`, `queries/`: application archive and SQLite views.
-- `src/ipc.rs`, `src/mcp.rs`: authenticated local service coordination and the opt-in stdio MCP server.
+- `src/ipc.rs`: authenticated local service coordination for the desktop.
+- `src/mcp.rs`, `src/mcp_http.rs`: shared tool dispatch and the opt-in HTTP MCP server.
 - `src/ui/`: Rune layout, interactions, playback and settings.
 - `src/updates.rs`: release discovery, checksum validation and replacement.
 - `locales/`: English, Brazilian Portuguese and Spanish UI strings.

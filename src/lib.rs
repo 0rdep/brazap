@@ -15,11 +15,13 @@ pub mod diagnostics;
 pub(crate) mod edits;
 pub mod history;
 pub(crate) mod history_prefetch;
+pub(crate) mod i18n;
 pub(crate) mod identity;
 pub mod ipc;
 pub(crate) mod links;
 pub mod logging;
 pub mod mcp;
+pub mod mcp_http;
 #[cfg(feature = "desktop")]
 pub mod media_convert;
 pub(crate) mod media_recovery;

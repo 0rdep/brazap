@@ -76,8 +76,8 @@ its SHA-256 with the matching line in
 **Optional: connect Brazap to the agent over MCP.** The MCP server is off by
 default. After the user has linked their account, ask them to turn on
 **Settings → MCP → Enable MCP server** (or start a windowless service with
-`BRAZAP_MCP=1 <executable> --headless`), then register the installed executable
-above as a stdio MCP server with the argument `--mcp`. Details are in
+`BRAZAP_MCP=1 <executable> --headless`), then add the HTTP endpoint to the
+agent and approve its access in the Brazap window. Details are in
 [Connect your AI agent](#connect-your-ai-agent). Brazap's tools send real
 WhatsApp messages, so confirm with the user before sending anything.
 
@@ -117,7 +117,7 @@ messages, reply, react, forward, search and change settings. No WhatsApp connect
 is created. For a clean development fixture, use
 `brazap --demo --data-dir /path/to/empty/demo-profile`.
 
-The same demo profile works with `--headless` and `--mcp` (after enabling MCP, see
+The same demo profile works with `--headless` and HTTP clients (after enabling MCP, see
 below), making it suitable for manual checks and future UI/E2E automation. Pairing and account operations still
 need a real account to verify.
 
@@ -161,36 +161,31 @@ The MCP server is **off by default**, including for existing installations. Noth
 - In the app, open **Settings → MCP** and turn on **Enable MCP server**. The change applies immediately, without a restart, and is saved in the profile.
 - Without a window, start the service with `BRAZAP_MCP=1 brazap --headless`. `BRAZAP_MCP=1` (or `true`/`on`) and `BRAZAP_MCP=0` (or `false`/`off`) override the saved setting for the process that runs the app or headless service; unset follows the setting.
 
-While it is off, `brazap --mcp` exits with an explanation and the service refuses MCP requests (`initialize`, `tools/list`, `tools/call`), so no tools are offered.
+Keep Brazap running and add **`http://127.0.0.1:3789/mcp`** to a client that supports Streamable HTTP and OAuth. If you previously configured a command with `--mcp`, replace it with the URL. For example, in OpenCode:
 
-Once enabled, **Settings → MCP** shows a copyable configuration and the current tool catalog. Keep Brazap running, then add it to any MCP client that supports stdio:
-
-```json
-{
-  "mcpServers": {
-    "brazap": {
-      "command": "C:\\Apps\\Brazap\\brazap.exe",
-      "args": ["--mcp"]
-    }
-  }
-}
+```sh
+opencode mcp add brazap --global --url http://127.0.0.1:3789/mcp
 ```
 
-On macOS, use `/Applications/Brazap.app/Contents/MacOS/brazap` as `command`; with the Linux package, use `/usr/bin/brazap`; with an AppImage, use the AppImage's path. The configuration shown in **Settings → MCP** already contains the right path. For a service without a window, run `BRAZAP_MCP=1 brazap --headless` after linking your account.
+Start the client's authorization flow (in OpenCode, open `/mcps`, select **brazap** and sign in). Open the Brazap window for the same profile and approve or deny the request. Read access is the default; explicitly enable actions to allow sending messages or saving files. **Settings → MCP** lists authorized clients, indicates which have an active session, and lets you revoke access. Leave the authorization page open until it redirects back to the client.
+
+With Brazap on Windows and the agent in WSL2, the same URL works with **mirrored networking** (`wslinfo --networking-mode`). In WSL2's default NAT mode, `127.0.0.1` inside Linux refers to Linux. Use mirrored networking rather than exposing the WhatsApp endpoint to your LAN.
+
+Attachment paths refer to the computer running Brazap. For example, if Brazap runs on Windows, pass `C:\Users\...\photo.jpg` rather than `/mnt/c/Users/.../photo.jpg`; `wslpath -w` converts a WSL path.
 
 | Read and discover | Send and act |
 | --- | --- |
 | `get_status`, `list_chats`, `list_calls` | `send_message`, `react_message` |
 | `search`, `read_messages`, `sticker_catalog` | `forward_messages`, `send_attachment`, `send_album` |
 | `get_current_call` | `start_call`, `answer_call`, `end_call`, `mute_call`, `camera_call` |
-| `list_statuses`, `next_audio`, `transcribe_audio` | `view_status`, `reply_status` |
+| `list_statuses`, `next_audio` | `view_status`, `reply_status`, `transcribe_audio` |
 | `business_profile` | `send_sticker`, `save_attachment`, `edit_message` |
 
 `send_album` sends 2 to 100 photos and videos as one album, like the desktop does when you attach several. WhatsApp has no caption for an album itself: each item may carry its own, and the album's caption usually goes on the first.
 
 `send_attachment` (images and videos) and `send_voice` accept `view_once: true` to send view-once media. Brazap keeps no copy of it: messages show `kind: "view_once"` without media, and saving or forwarding them is refused. Received view-once media opens only on your phone, as in WhatsApp's other linked devices.
 
-The MCP adapter connects to the existing service over authenticated loopback. It uses the same SQLite archive and WhatsApp session as the UI. That loopback channel is also how the desktop window talks to the service, so it stays open when MCP is off; it only serves the app's own requests, authenticated by a token in the profile directory. Use chat identifiers returned by `list_chats`; sending tools deliver real WhatsApp messages.
+The HTTP endpoint shares the desktop's SQLite archive and WhatsApp session. The desktop uses a separate authenticated IPC channel that stays available when MCP is off. Use chat identifiers returned by `list_chats`; sending tools deliver real WhatsApp messages.
 
 ## Your data stays on this desktop
 

@@ -155,43 +155,6 @@ impl Remote {
         self.request_wait("brazap/call", json!({"name":name,"arguments":args}), None)
             .await
     }
-
-    pub async fn stdio(&self) -> Result<()> {
-        // Do not start an MCP server unless the running service allows it.
-        let status = self.request("brazap/mcp/status", json!({})).await?;
-        ensure!(
-            status["enabled"].as_bool() == Some(true),
-            "{}",
-            mcp::DISABLED_MESSAGE
-        );
-        let mut stream = BufReader::new(TcpStream::connect(self.address).await?);
-        let mut input = BufReader::new(tokio::io::stdin());
-        let mut output = tokio::io::stdout();
-        loop {
-            let message = match read_message(&mut input).await {
-                Ok(Some(message)) => message,
-                Ok(None) => break,
-                Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
-                    write_message(&mut output, &json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})).await?;
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            let needs_reply = message.get("id").is_some();
-            write_message(
-                stream.get_mut(),
-                &json!({"token":self.token,"mcp":true,"message":message}),
-            )
-            .await?;
-            if needs_reply {
-                let reply = read_message(&mut stream)
-                    .await?
-                    .context("Brazap disconnected")?;
-                write_message(&mut output, &reply).await?;
-            }
-        }
-        Ok(())
-    }
 }
 
 pub async fn start_or_connect(config: Config) -> Result<Instance> {
@@ -231,6 +194,12 @@ pub(crate) async fn open_or_connect(
             options
                 .open(path)?
                 .write_all(&serde_json::to_vec(&remote)?)?;
+            let http_service = service.clone();
+            tokio::spawn(async move {
+                if let Err(error) = crate::mcp_http::serve(http_service, config.data_dir).await {
+                    log::error!("MCP HTTP server stopped: {error:#}");
+                }
+            });
             let background_service = service.clone();
             tokio::spawn(async move {
                 if let Some(ready) = ready {
@@ -281,9 +250,10 @@ async fn connection(stream: TcpStream, service: Arc<Service>, token: String) -> 
             envelope.get("token").and_then(Value::as_str) == Some(token.as_str()),
             "Local client authentication failed"
         );
-        if envelope.get("mcp").and_then(Value::as_bool) == Some(true) {
-            session.bridge = true;
-        }
+        ensure!(
+            envelope.get("mcp").is_none(),
+            "The stdio bridge was removed. Connect to the MCP HTTP endpoint instead."
+        );
         let request = envelope
             .get("message")
             .cloned()

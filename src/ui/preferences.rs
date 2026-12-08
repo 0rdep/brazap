@@ -183,6 +183,10 @@ impl State {
             self.preferences.privacy_pending = true;
             self.request_preference("privacy", json!({}));
         }
+        if page == Page::Mcp {
+            // Show pending and authorized clients as soon as the page opens.
+            self.mcp.force = true;
+        }
         if matches!(page, Page::Debug | Page::Storage) {
             self.request_preference("get", json!({}));
         }

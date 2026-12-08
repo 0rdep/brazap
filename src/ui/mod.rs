@@ -118,6 +118,8 @@ enum Command {
     PrepareAttachment(u64, u64, attachments::Source),
     SendAttachments(String, Option<String>, i64, Vec<attachments::Upload>),
     Preferences(&'static str, Value),
+    /// MCP client authorization: `clients`, `decide`, or `revoke` and its arguments.
+    Mcp(&'static str, Value),
     Diagnostics,
     Select(String, u64),
     Viewing(Option<String>),
@@ -175,6 +177,7 @@ enum Event {
     Transcripts(String, Vec<crate::transcription::Item>),
     AttachmentPrepared(u64, u64, Result<attachments::Prepared, String>),
     Preferences(&'static str, Result<Value, String>),
+    Mcp(&'static str, Result<Value, String>),
     Diagnostics(Result<Value, String>),
     Done(Result<Value, String>),
     Sent(String, Result<Message, String>),
@@ -214,6 +217,7 @@ pub(super) struct State {
     background: background::Background,
     config: Config,
     preferences: preferences::Panel,
+    mcp: mcp::Panel,
     picker: picker::Panel,
     contact: Option<Message>,
     typing_text: String,
@@ -223,8 +227,8 @@ pub(super) struct State {
     /// The message being edited in the composer, and the draft it replaced.
     editing: Option<(Message, String)>,
     reaction_menu: Option<Message>,
-    reaction_text: TextEdit,
     forwarding: Option<actions::Forwarding>,
+    forward_search: TextEdit,
     voice: Option<audio::Voice>,
     voice_generation: u64,
     voice_next_tick: Option<f64>,
@@ -427,6 +431,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         background: Default::default(),
         config: ui_config,
         preferences: Default::default(),
+        mcp: Default::default(),
         picker: Default::default(),
         contact: None,
         typing_text: String::new(),
@@ -435,8 +440,8 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         reply: None,
         editing: None,
         reaction_menu: None,
-        reaction_text: TextEdit::new(""),
         forwarding: None,
+        forward_search: TextEdit::new(""),
         voice: None,
         voice_generation: 0,
         voice_next_tick: None,
@@ -1057,6 +1062,14 @@ async fn worker(
                             if action!="typing" {emit(&events,&wake,Event::Preferences(action,result));}
                         });continue;
                     }
+                    Some(Command::Mcp(action,args))=>{
+                        let remote=remote.clone();let events=events.clone();let wake=wake.clone();
+                        assets.spawn(async move {
+                            let method=match action {"status"=>"brazap/mcp/status","decide"=>"brazap/mcp_decide","revoke"=>"brazap/mcp_revoke",_=>"brazap/mcp_clients"};
+                            let result=remote.request(method,args).await.map_err(|e|format!("{e:#}"));
+                            emit(&events,&wake,Event::Mcp(action,result));
+                        });continue;
+                    }
                     Some(Command::Diagnostics)=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
@@ -1404,6 +1417,10 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             }
             Event::Preferences(action, result) => {
                 state.receive_preferences(action, result);
+                changed = true;
+            }
+            Event::Mcp(action, result) => {
+                state.receive_mcp(action, result);
                 changed = true;
             }
             Event::Diagnostics(result) => {
@@ -1899,8 +1916,12 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     let visible = tx.window_visible();
     if visible != state.window_visible {
         state.window_visible = visible;
+        if visible {
+            state.mcp.force = true;
+        }
         let _ = state.tx.send(Command::Visible(visible));
     }
+    state.poll_mcp(elapsed, tx);
     if visible {
         state.update_animations();
     } else {
@@ -2576,6 +2597,7 @@ impl State {
             && self.authenticated
             && self.section == Section::Messages
             && !self.preferences.open
+            && !self.mcp.awaiting()
             && !self.details
             && self.contact.is_none()
             && self.viewer.is_none()
@@ -2991,6 +3013,14 @@ fn message_enter(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    // An MCP authorization request needs an explicit answer. Let focus traversal
+    // and the focused control handle Tab, Return and Space; block other shortcuts
+    // so they cannot act on the conversation behind the modal.
+    if s.mcp.awaiting() {
+        let navigation = matches!(&event.key, rune::Key::Tab | rune::Key::Enter)
+            || matches!(&event.key, rune::Key::Text(text) if text == " ");
+        return !navigation;
+    }
     if event.key == rune::Key::Escape
         && (s.context_menu.is_some() || s.delete_chat.is_some() || s.media_menu.is_some())
     {

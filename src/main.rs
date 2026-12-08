@@ -29,9 +29,14 @@ fn run() -> Result<()> {
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
         println!(
-            "Brazap — native WhatsApp client\n\nUsage:\n  brazap             Open the desktop app\n  brazap --headless  Run the shared WhatsApp service without a window\n  brazap --mcp       Serve MCP over stdin/stdout using the running app/service (MCP must be enabled)\n  brazap --diagnostics  Report memory/cache diagnostics from the running app\n\n  brazap --demo      Explore fictional data without a WhatsApp account\n  brazap --version   Print the installed version\n\nSet BRAZAP_DATA_DIR to select a different SQLite data directory.\nThe MCP server is off by default. Turn it on in Settings → MCP, or set BRAZAP_MCP=1\n(BRAZAP_MCP=0 forces it off) for the process that runs the app or --headless service."
+            "Brazap — native WhatsApp client\n\nUsage:\n  brazap             Open the desktop app\n  brazap --headless  Run the shared WhatsApp service without a window\n  brazap --diagnostics  Report memory/cache diagnostics from the running app\n\n  brazap --demo      Explore fictional data without a WhatsApp account\n  brazap --version   Print the installed version\n\nSet BRAZAP_DATA_DIR to select a different SQLite data directory.\nMCP over HTTP is off by default. Enable it in Settings → MCP or set BRAZAP_MCP=1\n(BRAZAP_MCP=0 forces it off). Connect your client to http://127.0.0.1:3789/mcp."
         );
         return Ok(());
+    }
+    if args.iter().any(|arg| arg == "--mcp") {
+        anyhow::bail!(
+            "The stdio bridge was removed. Enable MCP in Brazap and configure your client with the HTTP URL from Settings → MCP."
+        );
     }
     let mut config = brazap::config::Config::load()?;
     if let Some(index) = args.iter().position(|arg| arg == "--data-dir") {
@@ -51,12 +56,6 @@ fn run() -> Result<()> {
     }
     std::fs::create_dir_all(&config.data_dir)?;
     brazap::logging::initialize(&config)?;
-    if args.iter().any(|arg| arg == "--mcp") {
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-        return runtime.block_on(brazap::ipc::Remote::load(&config)?.stdio());
-    }
     if args.iter().any(|arg| arg == "--diagnostics") {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -103,7 +102,7 @@ fn run() -> Result<()> {
                 .request("brazap/mcp/status", serde_json::json!({}))
                 .await?;
             if mcp["enabled"].as_bool() == Some(true) {
-                eprintln!("Brazap service ready. Connect an MCP client with brazap --mcp.");
+                eprintln!("MCP enabled. Connect at http://127.0.0.1:3789/mcp and approve new clients in the Brazap window.");
             } else {
                 eprintln!(
                     "Brazap service ready. The MCP server is off; restart with BRAZAP_MCP=1 or turn it on in Settings → MCP to connect an MCP client."
