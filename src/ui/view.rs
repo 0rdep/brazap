@@ -1303,11 +1303,17 @@ fn message_bubble(s: &State, message: &Message) -> El {
     } else {
         0.0
     };
-    // Keep the hover toolbar's gutter intact at every text size; compact only
-    // trims the outer lane and the bubble's own padding.
+    // Let long bubbles reach toward the center on wide windows, while
+    // reserving room for the avatar and hover actions on narrower ones.
     let gutter = if dense { 30.0 } else { 48.0 };
-    let max_width = if dense { 430.0 } else { 480.0 };
-    let width = (s.chat_bounds[2] - gutter - actions - avatar).clamp(120.0, max_width);
+    let pane_width = s.chat_bounds[2];
+    let (base_width, reading_limit) = if dense {
+        (430.0, 760.0)
+    } else {
+        (480.0, 840.0)
+    };
+    let max_width = (pane_width * 0.58).clamp(base_width, super::locale::scale(reading_limit));
+    let width = (pane_width - gutter - actions - avatar).clamp(120.0, max_width);
     let mut bubble = col()
         .key(format!("message-{}-{}", message.sender, message.id))
         .max_w(width)

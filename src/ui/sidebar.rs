@@ -249,14 +249,8 @@ fn toolbar_icon(key: &str, glyph: &'static Icon, name: &str, selected: bool, siz
     )
 }
 
-fn toolbar_label(s: &State, name: String) -> El {
-    // Keep single-line labels readable alongside four fixed shortcuts at 270 pt.
-    let size = if s.sidebar.width() < 340.0 {
-        12.0 / locale::scale(1.0)
-    } else {
-        12.0
-    };
-    title(name, size)
+fn toolbar_label(name: String) -> El {
+    title(name, 12.0)
         .grow(1.0)
         .min_w(0.0)
         .truncate()
@@ -300,7 +294,7 @@ fn chat_filter(s: &State, size: f32, layer: &mut Vec<El>) -> El {
     if s.sidebar.width() >= 340.0 {
         trigger = trigger.child(icon(selected.label().0, 15.0).color(MINT).a11y_hidden());
     }
-    trigger = trigger.child(toolbar_label(s, name));
+    trigger = trigger.child(toolbar_label(name));
     let unread = Screen::Chats(ChatKind::All).unread_chats(s);
     if unread > 0 {
         trigger = trigger
@@ -359,7 +353,7 @@ fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
     use super::shortcuts;
     let compact = compact(s);
     let size = if compact { 30.0 } else { 32.0 };
-    let primary = if s.section == Section::Messages {
+    let primary = if s.section == Section::Messages && !s.preferences.open {
         chat_filter(s, size, layer)
     } else {
         let name = locale::tr("Messages");
@@ -382,7 +376,7 @@ fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
             tx.focus(FILTER, true);
         })
         .child(icon(&BACK, 14.0).color(MUTED).a11y_hidden())
-        .child(toolbar_label(s, name))
+        .child(toolbar_label(name))
     };
     let mut bar = row()
         .key("sidebar-toolbar")
@@ -539,7 +533,7 @@ fn list_pane(s: &State, reduced_motion: bool, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
-                .px(inset)
+                .px(if compact { 8.0 } else { inset })
                 .child(list_body(s, s.searching_chats())),
         ),
     );

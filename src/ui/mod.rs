@@ -366,7 +366,7 @@ pub(super) struct State {
 /// The sidebar width that matches the chosen density. Switching density at
 /// runtime resets any hand-dragged width to this profile's default.
 fn density_sidebar(compact: bool) -> rune_kit::shell::PaneState {
-    rune_kit::shell::PaneState::new(if compact { 270.0 } else { 360.0 })
+    rune_kit::shell::PaneState::new(if compact { 294.0 } else { 380.0 })
         .range(if compact { 240.0 } else { 270.0 }, 500.0)
 }
 

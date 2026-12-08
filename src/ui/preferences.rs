@@ -78,6 +78,7 @@ pub(super) struct Panel {
 impl State {
     pub(super) fn open_preferences(&mut self) {
         self.preferences.open = true;
+        self.chat_filter_open = false;
         self.preferences.speech_delete = None;
         if !self.preferences.saving {
             self.preferences.value = self.snapshot.settings.clone();

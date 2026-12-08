@@ -773,7 +773,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "brazap"
-version = "0.1.33-dev.1"
+version = "0.1.33-dev.2"
 dependencies = [
  "anyhow",
  "async-trait",
