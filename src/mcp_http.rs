@@ -10,7 +10,7 @@
 //! methods continue to use the authenticated IPC channel and are refused here.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::IntoFuture,
     net::{IpAddr, Ipv4Addr},
     path::PathBuf,
@@ -62,9 +62,13 @@ const MAX_PENDING: usize = 16;
 const MAX_SESSIONS: usize = 128;
 const MAX_CODES: usize = 256;
 const MAX_COMPLETED: usize = 128;
-const MAX_TOKENS: usize = 512;
+const MAX_TOKENS_PER_CLIENT: usize = 64;
 /// Unapproved dynamic registrations stay only in memory, for this long.
 const REGISTRATION_TTL: i64 = 60 * 60;
+/// New registrations/authorization prompts allowed in one window.
+const NEW_REQUEST_WINDOW: i64 = 60;
+const MAX_NEW_REQUESTS: usize = 12;
+const REVOKED_TOKEN_RETENTION: i64 = 24 * 60 * 60;
 
 static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
 
@@ -94,6 +98,15 @@ pub async fn serve(service: Arc<Service>, data_dir: PathBuf) -> Result<()> {
         // One supervisor per process; a second call is not a second listener.
         return Ok(());
     }
+    let cleanup = manager.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(15 * 60)).await;
+            if let Err(error) = cleanup_tokens(&cleanup.service).await {
+                log::warn!("Could not clean up expired MCP tokens: {error:#}");
+            }
+        }
+    });
     let result = manager.supervise().await;
     manager.running.store(false, Ordering::SeqCst);
     result
@@ -278,6 +291,11 @@ pub async fn decide(id: &str, allow: bool, write: bool) -> Result<Value> {
             Completed::denied(redirect, now)
         };
         state.completed.insert(pending.id.clone(), completed);
+        if !allow && client.approved.is_none() {
+            // A registration that was never approved is discarded with its
+            // denied prompt; approved clients keep their existing grant.
+            state.clients.remove(&pending.client_id);
+        }
     }
     manager.service.changed();
     Ok(json!({"id":pending.id,"allowed":allow,"write":granted.send}))
@@ -301,9 +319,17 @@ pub async fn revoke(id: &str) -> Result<Value> {
             &manager.base_url,
         );
         let mut state = manager.state.lock().await;
+        if state
+            .clients
+            .get(&pending.client_id)
+            .is_some_and(|client| client.approved.is_none())
+        {
+            state.clients.remove(&pending.client_id);
+        }
         state
             .completed
             .insert(pending.id, Completed::denied(redirect, now));
+        drop(state);
         manager.service.changed();
         return Ok(json!({"id":id,"revoked":true}));
     }
@@ -368,6 +394,9 @@ struct Inner {
     refresh: HashMap<String, TokenRecord>,
     /// Why the listener is not accepting connections while MCP is enabled.
     listener_error: Option<String>,
+    /// Recent new registrations and authorization prompts, for loopback
+    /// prompt-storm mitigation.
+    new_requests: VecDeque<i64>,
 }
 
 #[derive(Clone)]
@@ -440,6 +469,7 @@ struct CodeRecord {
 #[derive(Clone)]
 struct TokenRecord {
     client_id: String,
+    grant_id: String,
     scopes: Scopes,
     expires_at: i64,
 }
@@ -1103,15 +1133,19 @@ async fn register_inner(manager: &Arc<Manager>, headers: &HeaderMap, body: Bytes
     }
     let requested = match value.get("scope").and_then(Value::as_str) {
         Some(scope) if !scope.trim().is_empty() => match Scopes::parse(scope) {
-            Ok(scopes) if scopes.read || scopes.send => scopes,
-            Ok(_) => Scopes {
-                read: true,
-                send: true,
-            },
+            Ok(scopes) if scopes.read => scopes,
+            Ok(_) => {
+                return oauth_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_scope",
+                    "The brazap.read scope is required; send-only requests are not supported",
+                    None,
+                );
+            }
             Err(error) => {
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
-                    "invalid_client_metadata",
+                    "invalid_scope",
                     &error.to_string(),
                     None,
                 );
@@ -1135,6 +1169,14 @@ async fn register_inner(manager: &Arc<Manager>, headers: &HeaderMap, body: Bytes
                 StatusCode::TOO_MANY_REQUESTS,
                 "temporarily_unavailable",
                 "Too many registered MCP clients",
+                None,
+            );
+        }
+        if !allow_new_request(&mut state, now) {
+            return oauth_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "temporarily_unavailable",
+                "Too many new MCP requests. Wait a moment and try again.",
                 None,
             );
         }
@@ -1236,8 +1278,16 @@ async fn authorize_inner(manager: &Arc<Manager>, params: HashMap<String, String>
     }
     let requested = match params.get("scope") {
         Some(scope) if !scope.trim().is_empty() => match Scopes::parse(scope) {
-            Ok(scopes) if scopes.read || scopes.send => scopes,
-            Ok(_) => client.requested,
+            Ok(scopes) if scopes.read => scopes,
+            Ok(_) => {
+                return redirect_response(error_redirect(
+                    redirect_uri,
+                    "invalid_scope",
+                    "The brazap.read scope is required; send-only requests are not supported",
+                    state.as_deref(),
+                    &manager.base_url,
+                ));
+            }
             Err(_) => {
                 return redirect_response(error_redirect(
                     redirect_uri,
@@ -1250,6 +1300,15 @@ async fn authorize_inner(manager: &Arc<Manager>, params: HashMap<String, String>
         },
         _ => client.requested,
     };
+    if !requested.read {
+        return redirect_response(error_redirect(
+            redirect_uri,
+            "invalid_scope",
+            "The brazap.read scope is required",
+            state.as_deref(),
+            &manager.base_url,
+        ));
+    }
     let resource = match params.get("resource").filter(|value| !value.is_empty()) {
         Some(requested) => {
             if !resource_uri_ok(&manager.base_url, requested) {
@@ -1282,6 +1341,16 @@ async fn authorize_inner(manager: &Arc<Manager>, params: HashMap<String, String>
     {
         let mut inner = manager.state.lock().await;
         prune(&mut inner, now);
+        if !allow_new_request(&mut inner, now) {
+            drop(inner);
+            return redirect_response(error_redirect(
+                redirect_uri,
+                "temporarily_unavailable",
+                "Too many new authorization requests. Wait a moment and try again.",
+                state.as_deref(),
+                &manager.base_url,
+            ));
+        }
         let superseded: Vec<String> = inner
             .pending
             .values()
@@ -1535,7 +1604,7 @@ async fn refresh_token_grant(manager: &Arc<Manager>, params: &HashMap<String, St
     };
     let now = now();
     let hash = token_hash(refresh);
-    let effective = {
+    let (record, effective) = {
         let mut state = manager.state.lock().await;
         prune(&mut state, now);
         let Some(record) = state.refresh.get(&hash).cloned() else {
@@ -1574,16 +1643,24 @@ async fn refresh_token_grant(manager: &Arc<Manager>, params: &HashMap<String, St
                 None,
             );
         };
-        effective
+        if !effective.read {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_scope",
+                "The brazap.read scope is required",
+                None,
+            );
+        }
+        (record, effective)
     };
     let scopes = match requested_scope {
         Some(requested) => {
             let requested = intersect_scopes(requested, effective);
-            if !requested.read && !requested.send {
+            if !requested.read {
                 return oauth_error(
                     StatusCode::BAD_REQUEST,
                     "invalid_scope",
-                    "The refresh token does not grant the requested scope",
+                    "The brazap.read scope is required",
                     None,
                 );
             }
@@ -1606,13 +1683,14 @@ async fn refresh_token_grant(manager: &Arc<Manager>, params: &HashMap<String, St
         &access_hash,
         &refresh_hash,
         client_id,
+        &record.grant_id,
         scopes,
         now,
         &resource,
     )
     .await
     {
-        Ok(rotated) => rotated,
+        Ok(rotation) => rotation,
         Err(error) => {
             log::error!("Could not rotate an MCP refresh token: {error:#}");
             return oauth_error(
@@ -1623,13 +1701,24 @@ async fn refresh_token_grant(manager: &Arc<Manager>, params: &HashMap<String, St
             );
         }
     };
-    if !rotated {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "The refresh token was already used or revoked",
-            None,
-        );
+    match rotated {
+        Rotation::Rotated => {}
+        Rotation::AlreadyUsed => {
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_grant",
+                "The refresh token was already used or revoked",
+                None,
+            );
+        }
+        Rotation::Quota => {
+            return oauth_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "temporarily_unavailable",
+                "This MCP client has too many active tokens",
+                None,
+            );
+        }
     }
 
     // The database is authoritative. Only after it commits do we replace the
@@ -1666,6 +1755,7 @@ async fn refresh_token_grant(manager: &Arc<Manager>, params: &HashMap<String, St
         access_hash,
         TokenRecord {
             client_id: client_id.into(),
+            grant_id: record.grant_id.clone(),
             scopes: final_scopes,
             expires_at: now + ACCESS_TTL,
         },
@@ -1674,6 +1764,7 @@ async fn refresh_token_grant(manager: &Arc<Manager>, params: &HashMap<String, St
         refresh_hash,
         TokenRecord {
             client_id: client_id.into(),
+            grant_id: record.grant_id.clone(),
             scopes: final_scopes,
             expires_at: now + REFRESH_TTL,
         },
@@ -1688,26 +1779,39 @@ async fn issue_tokens(manager: &Arc<Manager>, client_id: &str, scopes: Scopes) -
     let refresh = random_hex(32);
     let access_hash = token_hash(&access);
     let refresh_hash = token_hash(&refresh);
+    let grant_id = random_hex(16);
     let now = now();
     let resource = format!("{}/mcp", manager.base_url);
-    if let Err(error) = insert_token_pair(
+    match insert_token_pair(
         &manager.service,
         &access_hash,
         &refresh_hash,
         client_id,
+        &grant_id,
         scopes,
         now,
         &resource,
     )
     .await
     {
-        log::error!("Could not persist an MCP token pair: {error:#}");
-        return oauth_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "server_error",
-            "Could not save the tokens",
-            None,
-        );
+        Ok(true) => {}
+        Ok(false) => {
+            return oauth_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "temporarily_unavailable",
+                "This MCP client has too many active tokens",
+                None,
+            );
+        }
+        Err(error) => {
+            log::error!("Could not persist an MCP token pair: {error:#}");
+            return oauth_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "Could not save the tokens",
+                None,
+            );
+        }
     }
     let mut state = manager.state.lock().await;
     let current = state
@@ -1724,10 +1828,21 @@ async fn issue_tokens(manager: &Arc<Manager>, client_id: &str, scopes: Scopes) -
             None,
         );
     };
+    if !final_scopes.read {
+        drop(state);
+        let _ = revoke_token_hashes(&manager.service, &[access_hash, refresh_hash], now).await;
+        return oauth_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            "The brazap.read scope is required",
+            None,
+        );
+    }
     state.access.insert(
         access_hash,
         TokenRecord {
             client_id: client_id.into(),
+            grant_id: grant_id.clone(),
             scopes: final_scopes,
             expires_at: now + ACCESS_TTL,
         },
@@ -1736,6 +1851,7 @@ async fn issue_tokens(manager: &Arc<Manager>, client_id: &str, scopes: Scopes) -
         refresh_hash,
         TokenRecord {
             client_id: client_id.into(),
+            grant_id,
             scopes: final_scopes,
             expires_at: now + REFRESH_TTL,
         },
@@ -1796,35 +1912,106 @@ async fn revoke_token_inner(manager: &Arc<Manager>, headers: &HeaderMap, body: B
     };
     let hash = token_hash(raw);
     let now = now();
-    let client_id = {
-        let mut state = manager.state.lock().await;
-        let record = state
-            .access
-            .remove(&hash)
-            .or_else(|| state.refresh.remove(&hash));
-        record.map(|record| record.client_id)
+    // Look up without consuming anything. RFC 7009 requires client validation
+    // before the request can affect state.
+    let found = {
+        let state = manager.state.lock().await;
+        if let Some(record) = state.access.get(&hash) {
+            Some((false, record.clone()))
+        } else {
+            state
+                .refresh
+                .get(&hash)
+                .map(|record| (true, record.clone()))
+        }
     };
-    if let Some(client_id) = client_id {
-        if params
-            .get("client_id")
-            .is_some_and(|requested| requested != &client_id)
-        {
+    let Some((is_refresh, record)) = found else {
+        return ok_empty_response();
+    };
+    if params
+        .get("client_id")
+        .is_some_and(|requested| requested != &record.client_id)
+    {
+        return oauth_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_client",
+            "The token does not belong to this client",
+            None,
+        );
+    }
+    // Persist first. A failed write leaves the in-memory token untouched and
+    // is reported to the caller instead of pretending the token was revoked.
+    let revoked = if is_refresh {
+        revoke_grant(&manager.service, &record.client_id, &record.grant_id, now).await
+    } else {
+        revoke_token_row(&manager.service, &hash, now).await
+    };
+    let revoked = match revoked {
+        Ok(count) => count,
+        Err(error) => {
+            log::error!("Could not persist an MCP token revocation: {error:#}");
             return oauth_error(
-                StatusCode::UNAUTHORIZED,
-                "invalid_client",
-                "The token does not belong to this client",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                "Could not revoke the token",
                 None,
             );
         }
-        if let Err(error) = revoke_token_row(&manager.service, &hash, now).await {
-            log::warn!("Could not persist an MCP token revocation: {error:#}");
+    };
+    if revoked == 0 {
+        let state = manager.state.lock().await;
+        let still_present = if is_refresh {
+            state.refresh.contains_key(&hash)
+                || state.access.values().any(|token| {
+                    token.client_id == record.client_id && token.grant_id == record.grant_id
+                })
+        } else {
+            state.access.contains_key(&hash)
+        };
+        drop(state);
+        if !still_present {
+            // A concurrent revocation won the race; revocation is idempotent.
+            return ok_empty_response();
         }
-        let mut state = manager.state.lock().await;
+        log::warn!("An MCP token existed in memory but not in SQLite");
+        return oauth_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "Could not revoke the token",
+            None,
+        );
+    }
+    let mut state = manager.state.lock().await;
+    if is_refresh {
+        // A refresh token is the grant handle: revoking it also invalidates
+        // every access/refresh token issued by that grant and their sessions.
+        let mut access_hashes = Vec::new();
+        state.access.retain(|hash, token| {
+            if token.client_id == record.client_id && token.grant_id == record.grant_id {
+                access_hashes.push(hash.clone());
+                false
+            } else {
+                true
+            }
+        });
+        state.refresh.retain(|_, token| {
+            !(token.client_id == record.client_id && token.grant_id == record.grant_id)
+        });
+        state
+            .sessions
+            .retain(|_, session| !access_hashes.contains(&session.token_hash));
+    } else {
+        state.access.remove(&hash);
         state
             .sessions
             .retain(|_, session| session.token_hash != hash);
-        manager.service.changed();
     }
+    drop(state);
+    manager.service.changed();
+    ok_empty_response()
+}
+
+fn ok_empty_response() -> Response {
     let mut response = json_response(StatusCode::OK, json!({}));
     response
         .headers_mut()
@@ -2091,9 +2278,29 @@ fn prune(state: &mut Inner, now: i64) {
     });
     state.access.retain(|_, token| token.expires_at > now);
     state.refresh.retain(|_, token| token.expires_at > now);
+    while state
+        .new_requests
+        .front()
+        .is_some_and(|request| *request <= now - NEW_REQUEST_WINDOW)
+    {
+        state.new_requests.pop_front();
+    }
     trim_completed(state);
-    trim_tokens(&mut state.access);
-    trim_tokens(&mut state.refresh);
+}
+
+fn allow_new_request(state: &mut Inner, now: i64) -> bool {
+    while state
+        .new_requests
+        .front()
+        .is_some_and(|request| *request <= now - NEW_REQUEST_WINDOW)
+    {
+        state.new_requests.pop_front();
+    }
+    if state.new_requests.len() >= MAX_NEW_REQUESTS {
+        return false;
+    }
+    state.new_requests.push_back(now);
+    true
 }
 
 fn trim_completed(state: &mut Inner) {
@@ -2107,19 +2314,6 @@ fn trim_completed(state: &mut Inner) {
             break;
         };
         state.completed.remove(&oldest);
-    }
-}
-
-fn trim_tokens(tokens: &mut HashMap<String, TokenRecord>) {
-    while tokens.len() > MAX_TOKENS {
-        let Some(oldest) = tokens
-            .iter()
-            .min_by_key(|(_, token)| token.expires_at)
-            .map(|(hash, _)| hash.clone())
-        else {
-            break;
-        };
-        tokens.remove(&oldest);
     }
 }
 
@@ -2348,6 +2542,7 @@ CREATE TABLE IF NOT EXISTS brazap_mcp_tokens(
     client_id TEXT NOT NULL,
     scopes TEXT NOT NULL,
     resource TEXT,
+    grant_id TEXT,
     created_at INTEGER NOT NULL,
     expires_at INTEGER NOT NULL,
     revoked_at INTEGER
@@ -2375,6 +2570,12 @@ struct ClientRow {
 }
 
 #[derive(QueryableByName)]
+struct ColumnRow {
+    #[diesel(sql_type = Text)]
+    name: String,
+}
+
+#[derive(QueryableByName)]
 struct TokenRow {
     #[diesel(sql_type = Text)]
     token_hash: String,
@@ -2384,6 +2585,8 @@ struct TokenRow {
     client_id: String,
     #[diesel(sql_type = Text)]
     scopes: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    grant_id: Option<String>,
     #[diesel(sql_type = BigInt)]
     expires_at: i64,
     #[diesel(sql_type = Nullable<BigInt>)]
@@ -2397,6 +2600,21 @@ async fn migrate(service: &Arc<Service>) -> Result<()> {
         .sql()
         .run(|connection| {
             connection.batch_execute(SCHEMA).map_err(db_error)?;
+            let columns = diesel::sql_query("PRAGMA table_info(brazap_mcp_tokens)")
+                .load::<ColumnRow>(connection)
+                .map_err(db_error)?;
+            if !columns.iter().any(|column| column.name == "grant_id") {
+                connection
+                    .batch_execute("ALTER TABLE brazap_mcp_tokens ADD COLUMN grant_id TEXT")
+                    .map_err(db_error)?;
+            }
+            // Tokens issued before grants were tracked become one grant per
+            // client, so refresh revocation can still find all of them.
+            connection
+                .batch_execute(
+                    "UPDATE brazap_mcp_tokens SET grant_id='legacy:' || client_id                      WHERE grant_id IS NULL",
+                )
+                .map_err(db_error)?;
             // Registrations that were never approved are ephemeral and cannot
             // occupy the durable client quota.
             connection
@@ -2404,6 +2622,27 @@ async fn migrate(service: &Arc<Service>) -> Result<()> {
                     "DELETE FROM brazap_mcp_clients WHERE approved_at IS NULL AND revoked_at IS NULL",
                 )
                 .map_err(db_error)?;
+            Ok(())
+        })
+        .await?;
+    cleanup_tokens(service).await?;
+    Ok(())
+}
+
+async fn cleanup_tokens(service: &Arc<Service>) -> Result<()> {
+    let now = now();
+    let obsolete = now - REVOKED_TOKEN_RETENTION;
+    service
+        .archive
+        .sql()
+        .run(move |connection| {
+            diesel::sql_query(
+                "DELETE FROM brazap_mcp_tokens WHERE expires_at <= ?                  OR (revoked_at IS NOT NULL AND revoked_at <= ?)",
+            )
+            .bind::<BigInt, _>(now)
+            .bind::<BigInt, _>(obsolete)
+            .execute(connection)
+            .map_err(db_error)?;
             Ok(())
         })
         .await?;
@@ -2468,7 +2707,7 @@ async fn load_persisted(
         .sql()
         .read(move |connection| {
             diesel::sql_query(
-                "SELECT token_hash,kind,client_id,scopes,expires_at,revoked_at \
+                "SELECT token_hash,kind,client_id,scopes,grant_id,expires_at,revoked_at \
                  FROM brazap_mcp_tokens WHERE revoked_at IS NULL AND expires_at > ?",
             )
             .bind::<BigInt, _>(now)
@@ -2491,8 +2730,13 @@ async fn load_persisted(
         let Some(scopes) = effective_scopes(scopes, approved) else {
             continue;
         };
+        let grant_id = row
+            .grant_id
+            .clone()
+            .unwrap_or_else(|| format!("legacy:{}", row.client_id));
         let record = TokenRecord {
             client_id: row.client_id,
+            grant_id,
             scopes,
             expires_at: row.expires_at,
         };
@@ -2546,25 +2790,48 @@ async fn revoke_client(service: &Arc<Service>, id: &str, now: i64) -> Result<usi
         .archive
         .sql()
         .run(move |connection| {
-            let changed = diesel::sql_query(
-                "UPDATE brazap_mcp_clients SET revoked_at=COALESCE(revoked_at,?) WHERE id=?",
-            )
-            .bind::<BigInt, _>(now)
-            .bind::<Text, _>(id)
-            .execute(connection)
-            .map_err(db_error)?;
-            diesel::sql_query(
-                "UPDATE brazap_mcp_tokens SET revoked_at=COALESCE(revoked_at,?) \
-                 WHERE client_id=? AND revoked_at IS NULL",
-            )
-            .bind::<BigInt, _>(now)
-            .bind::<Text, _>(tokens)
-            .execute(connection)
-            .map_err(db_error)?;
-            Ok(changed)
+            connection
+                .transaction::<usize, diesel::result::Error, _>(|connection| {
+                    let changed = diesel::sql_query(
+                        "UPDATE brazap_mcp_clients SET revoked_at=COALESCE(revoked_at,?) WHERE id=?",
+                    )
+                    .bind::<BigInt, _>(now)
+                    .bind::<Text, _>(id)
+                    .execute(connection)?;
+                    diesel::sql_query(
+                        "UPDATE brazap_mcp_tokens SET revoked_at=COALESCE(revoked_at,?) \
+                         WHERE client_id=? AND revoked_at IS NULL",
+                    )
+                    .bind::<BigInt, _>(now)
+                    .bind::<Text, _>(tokens)
+                    .execute(connection)?;
+                    Ok(changed)
+                })
+                .map_err(db_error)
         })
         .await?;
     Ok(changed)
+}
+
+#[derive(QueryableByName)]
+struct TokenCountRow {
+    #[diesel(sql_type = BigInt)]
+    count: i64,
+}
+
+fn active_token_count(
+    connection: &mut diesel::SqliteConnection,
+    client_id: &str,
+    now: i64,
+) -> diesel::QueryResult<i64> {
+    Ok(diesel::sql_query(
+        "SELECT COUNT(*) AS count FROM brazap_mcp_tokens \
+         WHERE client_id=? AND revoked_at IS NULL AND expires_at > ?",
+    )
+    .bind::<Text, _>(client_id)
+    .bind::<BigInt, _>(now)
+    .get_result::<TokenCountRow>(connection)?
+    .count)
 }
 
 fn insert_token_query(
@@ -2572,17 +2839,20 @@ fn insert_token_query(
     hash: &str,
     kind: &str,
     client_id: &str,
+    grant_id: &str,
     scopes: &str,
     resource: &str,
     created_at: i64,
     expires_at: i64,
 ) -> diesel::QueryResult<usize> {
     diesel::sql_query(
-        "INSERT OR REPLACE INTO brazap_mcp_tokens(token_hash,kind,client_id,scopes,resource,created_at,expires_at)          VALUES(?,?,?,?,?,?,?)",
+        "INSERT OR REPLACE INTO brazap_mcp_tokens(token_hash,kind,client_id,grant_id,scopes,resource,created_at,expires_at) \
+         VALUES(?,?,?,?,?,?,?,?)",
     )
     .bind::<Text, _>(hash)
     .bind::<Text, _>(kind)
     .bind::<Text, _>(client_id)
+    .bind::<Text, _>(grant_id)
     .bind::<Text, _>(scopes)
     .bind::<Nullable<Text>, _>(Some(resource))
     .bind::<BigInt, _>(created_at)
@@ -2595,80 +2865,25 @@ async fn insert_token_pair(
     access_hash: &str,
     refresh_hash: &str,
     client_id: &str,
-    scopes: Scopes,
-    now: i64,
-    resource: &str,
-) -> Result<()> {
-    let access = access_hash.to_owned();
-    let refresh = refresh_hash.to_owned();
-    let client_id = client_id.to_owned();
-    let scopes = scopes.to_scope();
-    let resource = resource.to_owned();
-    service
-        .archive
-        .sql()
-        .run(move |connection| {
-            connection
-                .transaction::<(), diesel::result::Error, _>(|connection| {
-                    insert_token_query(
-                        connection,
-                        &access,
-                        "access",
-                        &client_id,
-                        &scopes,
-                        &resource,
-                        now,
-                        now + ACCESS_TTL,
-                    )?;
-                    insert_token_query(
-                        connection,
-                        &refresh,
-                        "refresh",
-                        &client_id,
-                        &scopes,
-                        &resource,
-                        now,
-                        now + REFRESH_TTL,
-                    )?;
-                    Ok(())
-                })
-                .map_err(db_error)
-        })
-        .await?;
-    Ok(())
-}
-
-/// Atomically revoke one refresh token and insert its replacement pair.
-/// Returns false when another request already rotated or revoked it.
-async fn rotate_refresh_tokens(
-    service: &Arc<Service>,
-    old_hash: &str,
-    access_hash: &str,
-    refresh_hash: &str,
-    client_id: &str,
+    grant_id: &str,
     scopes: Scopes,
     now: i64,
     resource: &str,
 ) -> Result<bool> {
-    let old_hash = old_hash.to_owned();
     let access = access_hash.to_owned();
     let refresh = refresh_hash.to_owned();
     let client_id = client_id.to_owned();
+    let grant_id = grant_id.to_owned();
     let scopes = scopes.to_scope();
     let resource = resource.to_owned();
-    let rotated = service
+    let inserted = service
         .archive
         .sql()
         .run(move |connection| {
             connection
                 .transaction::<bool, diesel::result::Error, _>(|connection| {
-                    let revoked = diesel::sql_query(
-                        "UPDATE brazap_mcp_tokens SET revoked_at=?                          WHERE token_hash=? AND kind='refresh' AND revoked_at IS NULL",
-                    )
-                    .bind::<BigInt, _>(now)
-                    .bind::<Text, _>(old_hash)
-                    .execute(connection)?;
-                    if revoked == 0 {
+                    let count = active_token_count(connection, &client_id, now)?;
+                    if count + 2 > MAX_TOKENS_PER_CLIENT as i64 {
                         return Ok(false);
                     }
                     insert_token_query(
@@ -2676,6 +2891,7 @@ async fn rotate_refresh_tokens(
                         &access,
                         "access",
                         &client_id,
+                        &grant_id,
                         &scopes,
                         &resource,
                         now,
@@ -2686,6 +2902,7 @@ async fn rotate_refresh_tokens(
                         &refresh,
                         "refresh",
                         &client_id,
+                        &grant_id,
                         &scopes,
                         &resource,
                         now,
@@ -2696,7 +2913,85 @@ async fn rotate_refresh_tokens(
                 .map_err(db_error)
         })
         .await?;
-    Ok(rotated)
+    Ok(inserted)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rotation {
+    Rotated,
+    AlreadyUsed,
+    Quota,
+}
+
+/// Atomically revoke one refresh token and insert its replacement pair.
+async fn rotate_refresh_tokens(
+    service: &Arc<Service>,
+    old_hash: &str,
+    access_hash: &str,
+    refresh_hash: &str,
+    client_id: &str,
+    grant_id: &str,
+    scopes: Scopes,
+    now: i64,
+    resource: &str,
+) -> Result<Rotation> {
+    let old_hash = old_hash.to_owned();
+    let access = access_hash.to_owned();
+    let refresh = refresh_hash.to_owned();
+    let client_id = client_id.to_owned();
+    let grant_id = grant_id.to_owned();
+    let scopes = scopes.to_scope();
+    let resource = resource.to_owned();
+    let rotation = service
+        .archive
+        .sql()
+        .run(move |connection| {
+            connection
+                .transaction::<Rotation, diesel::result::Error, _>(|connection| {
+                    // Rotation revokes one refresh token and adds an access
+                    // and a refresh token: the active count grows by one.
+                    let count = active_token_count(connection, &client_id, now)?;
+                    if count + 1 > MAX_TOKENS_PER_CLIENT as i64 {
+                        return Ok(Rotation::Quota);
+                    }
+                    let revoked = diesel::sql_query(
+                        "UPDATE brazap_mcp_tokens SET revoked_at=? \
+                         WHERE token_hash=? AND kind='refresh' AND revoked_at IS NULL",
+                    )
+                    .bind::<BigInt, _>(now)
+                    .bind::<Text, _>(old_hash)
+                    .execute(connection)?;
+                    if revoked == 0 {
+                        return Ok(Rotation::AlreadyUsed);
+                    }
+                    insert_token_query(
+                        connection,
+                        &access,
+                        "access",
+                        &client_id,
+                        &grant_id,
+                        &scopes,
+                        &resource,
+                        now,
+                        now + ACCESS_TTL,
+                    )?;
+                    insert_token_query(
+                        connection,
+                        &refresh,
+                        "refresh",
+                        &client_id,
+                        &grant_id,
+                        &scopes,
+                        &resource,
+                        now,
+                        now + REFRESH_TTL,
+                    )?;
+                    Ok(Rotation::Rotated)
+                })
+                .map_err(db_error)
+        })
+        .await?;
+    Ok(rotation)
 }
 
 async fn revoke_token_hashes(service: &Arc<Service>, hashes: &[String], now: i64) -> Result<()> {
@@ -2709,7 +3004,8 @@ async fn revoke_token_hashes(service: &Arc<Service>, hashes: &[String], now: i64
                 .transaction::<(), diesel::result::Error, _>(|connection| {
                     for hash in &hashes {
                         diesel::sql_query(
-                            "UPDATE brazap_mcp_tokens SET revoked_at=COALESCE(revoked_at,?)                              WHERE token_hash=?",
+                            "UPDATE brazap_mcp_tokens SET revoked_at=COALESCE(revoked_at,?) \
+                             WHERE token_hash=?",
                         )
                         .bind::<BigInt, _>(now)
                         .bind::<Text, _>(hash)
@@ -2723,23 +3019,49 @@ async fn revoke_token_hashes(service: &Arc<Service>, hashes: &[String], now: i64
     Ok(())
 }
 
-async fn revoke_token_row(service: &Arc<Service>, hash: &str, now: i64) -> Result<()> {
-    let hash = hash.to_owned();
-    service
+async fn revoke_grant(
+    service: &Arc<Service>,
+    client_id: &str,
+    grant_id: &str,
+    now: i64,
+) -> Result<usize> {
+    let client_id = client_id.to_owned();
+    let grant_id = grant_id.to_owned();
+    let changed = service
         .archive
         .sql()
         .run(move |connection| {
             diesel::sql_query(
-                "UPDATE brazap_mcp_tokens SET revoked_at=COALESCE(revoked_at,?) WHERE token_hash=?",
+                "UPDATE brazap_mcp_tokens SET revoked_at=COALESCE(revoked_at,?) \
+                 WHERE client_id=? AND grant_id=? AND revoked_at IS NULL",
+            )
+            .bind::<BigInt, _>(now)
+            .bind::<Text, _>(client_id)
+            .bind::<Text, _>(grant_id)
+            .execute(connection)
+            .map_err(db_error)
+        })
+        .await?;
+    Ok(changed)
+}
+
+async fn revoke_token_row(service: &Arc<Service>, hash: &str, now: i64) -> Result<usize> {
+    let hash = hash.to_owned();
+    let changed = service
+        .archive
+        .sql()
+        .run(move |connection| {
+            diesel::sql_query(
+                "UPDATE brazap_mcp_tokens SET revoked_at=COALESCE(revoked_at,?) \
+                 WHERE token_hash=?",
             )
             .bind::<BigInt, _>(now)
             .bind::<Text, _>(hash)
             .execute(connection)
-            .map_err(db_error)?;
-            Ok(())
+            .map_err(db_error)
         })
         .await?;
-    Ok(())
+    Ok(changed)
 }
 
 // Re-exported so axum's IntoResponse is in scope for status-only responses.
