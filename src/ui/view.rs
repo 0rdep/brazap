@@ -496,6 +496,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if let Some(call) = super::calling::overlay(s) {
         layer.push(call);
     }
+    super::global_search::dialog(s, &mut layer);
     rune_kit::root(root, layer).on_paste_content(|s: &mut State, content, _| s.paste_chat(content))
 }
 

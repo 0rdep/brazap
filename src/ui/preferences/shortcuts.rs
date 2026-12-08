@@ -134,6 +134,7 @@ pub(super) fn view(body: El) -> El {
     // stay as the keyboard prints them.
     let click = locale::tr("Click");
     let space = locale::tr("Space");
+    let global_search = super::super::shortcuts::chord_label(super::super::global_search::SHORTCUT);
     body.child(section(
         "Keyboard shortcuts",
         "Shortcuts for this computer. They work while Brazap is the active window.",
@@ -141,6 +142,7 @@ pub(super) fn view(body: El) -> El {
     .child(group(
         "General",
         vec![
+            shortcut("Global search", None, keys(&[&global_search])),
             shortcut("Search chats and messages", None, keys(&command("K"))),
             shortcut(
                 "Find in this conversation",

@@ -10,6 +10,7 @@ mod details;
 mod diagnostics;
 mod fonts;
 mod formatting;
+mod global_search;
 mod links;
 mod locale;
 mod mcp;
@@ -248,6 +249,7 @@ pub(super) struct State {
     compact_layout: bool,
     search: search::Panel,
     chat_search: search::Panel,
+    global_search: search::Panel,
     composer_focus_at: Option<std::time::Instant>,
     search_focus_at: Option<std::time::Instant>,
     history_focus: bool,
@@ -456,6 +458,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         compact_layout: compact_demo,
         search: search::Panel::default(),
         chat_search: search::Panel::default(),
+        global_search: search::Panel::default(),
         composer_focus_at: None,
         search_focus_at: None,
         history_focus: false,
@@ -562,6 +565,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
     };
     let mut app = App::new(spec)
         .maximized(true)
+        .on_key_capture(global_search::capture_keys)
         .emoji_family("Brazap Emoji")
         // Bounded 4-8 MiB suballocation blocks keep the GPU memory a mostly idle chat window
         // reserves small. Buffers and textures still grow with their content.
@@ -1527,7 +1531,9 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                     });
                     results
                 });
-                if request.chat.is_none() {
+                if request.global {
+                    global_search::receive(state, &request, result);
+                } else if request.chat.is_none() {
                     state.search.receive(&request, result);
                 } else {
                     state.chat_search.receive(&request, result);
@@ -2255,23 +2261,19 @@ fn receive_snapshot(state: &mut State, mut snapshot: Snapshot, tx: &mut Tx) -> b
             state.preferences.value = snapshot.settings.clone();
         }
         state.sync_density_layout();
-        state
-            .search
-            .results
-            .chats
-            .retain(|hit| snapshot.chats.iter().any(|chat| chat.matches_jid(&hit.jid)));
-        state.search.results.messages.retain(|hit| {
-            snapshot
-                .chats
-                .iter()
-                .any(|chat| chat.matches_jid(&hit.chat.jid))
-        });
-        state.chat_search.results.messages.retain(|hit| {
-            snapshot
-                .chats
-                .iter()
-                .any(|chat| chat.matches_jid(&hit.chat.jid))
-        });
+        let visible = |jid: &str| snapshot.chats.iter().any(|chat| chat.matches_jid(jid));
+        for panel in [
+            &mut state.search,
+            &mut state.chat_search,
+            &mut state.global_search,
+        ] {
+            panel.results.chats.retain(|hit| visible(&hit.jid));
+            panel.results.messages.retain(|hit| visible(&hit.chat.jid));
+        }
+        if !state.authenticated && state.global_search.open {
+            state.global_search.clear();
+            state.global_search.open = false;
+        }
         let refreshed = state.snapshot.revision != snapshot.revision;
         state.snapshot = snapshot;
         state.update_badge();

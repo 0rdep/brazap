@@ -39,7 +39,19 @@ pub(super) enum Page {
     About,
 }
 impl Page {
-    fn name(self) -> &'static str {
+    pub(super) const ALL: [Self; 9] = [
+        Self::Appearance,
+        Self::Notifications,
+        Self::Privacy,
+        Self::Transcription,
+        Self::Storage,
+        Self::Shortcuts,
+        Self::Mcp,
+        Self::Debug,
+        Self::About,
+    ];
+
+    pub(super) fn name(self) -> &'static str {
         match self {
             Self::Appearance => "Appearance",
             Self::Notifications => "Notifications",
@@ -163,7 +175,7 @@ impl State {
         self.preferences.save_value = Some(self.preferences.value.clone());
         self.request_preference("save", json!(self.preferences.value));
     }
-    fn preferences_page(&mut self, page: Page) {
+    pub(super) fn preferences_page(&mut self, page: Page) {
         self.preferences.page = page;
         self.preferences.speech_delete = None;
         self.preferences.error = None;
@@ -610,17 +622,7 @@ fn set_retention(settings: &mut Settings, kind: &str, days: u32) {
 pub(super) fn view(s: &State) -> El {
     // The pages scroll on a short window; Log out stays pinned under them.
     let mut pages = col().w_full().gap(8.0);
-    for page in [
-        Page::Appearance,
-        Page::Notifications,
-        Page::Privacy,
-        Page::Transcription,
-        Page::Storage,
-        Page::Shortcuts,
-        Page::Mcp,
-        Page::Debug,
-        Page::About,
-    ] {
+    for page in Page::ALL {
         pages = pages.child(
             label(
                 super::locale::tr(page.name()),

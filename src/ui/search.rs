@@ -12,6 +12,7 @@ pub(super) struct Request {
     pub chat: Option<String>,
     /// The sidebar screen's kind of conversation; `None` inside one chat.
     pub kind: Option<crate::model::ChatKind>,
+    pub global: bool,
     generation: u64,
     pub cursor: Option<MessageCursor>,
 }
@@ -66,10 +67,15 @@ impl Panel {
                 || self.observed != self.edit.text.trim())
     }
 
+    pub fn current_results(&self) -> Option<&SearchResults> {
+        (self.observed == self.edit.text.trim()).then_some(&self.results)
+    }
+
     fn tick(
         &mut self,
         chat: Option<String>,
         kind: Option<crate::model::ChatKind>,
+        global: bool,
         elapsed: f64,
         tx: &mut Tx,
     ) -> (bool, Option<Request>) {
@@ -97,6 +103,7 @@ impl Panel {
                     query: self.observed.clone(),
                     chat,
                     kind,
+                    global,
                     generation: self.generation,
                     cursor: None,
                 }),
@@ -142,14 +149,23 @@ fn same_message(a: &SearchHit, b: &SearchHit) -> bool {
 pub(super) fn poll(s: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
     if s.searching_chats() {
-        let (update, request) = s.search.tick(None, Some(s.search_kind), elapsed, tx);
+        let (update, request) = s.search.tick(None, Some(s.search_kind), false, elapsed, tx);
         changed |= update;
         if let Some(request) = request {
             let _ = s.tx.send(Command::Search(request));
         }
     }
     if s.chat_search.open {
-        let (update, request) = s.chat_search.tick(s.selected.clone(), None, elapsed, tx);
+        let (update, request) = s
+            .chat_search
+            .tick(s.selected.clone(), None, false, elapsed, tx);
+        changed |= update;
+        if let Some(request) = request {
+            let _ = s.tx.send(Command::Search(request));
+        }
+    }
+    if s.global_search.open {
+        let (update, request) = s.global_search.tick(None, None, true, elapsed, tx);
         changed |= update;
         if let Some(request) = request {
             let _ = s.tx.send(Command::Search(request));
@@ -182,7 +198,7 @@ pub(super) fn chat_for_number<'a>(
 }
 
 /// Lower case without accents, so "fam" finds "Família".
-fn fold(text: &str) -> String {
+pub(super) fn fold(text: &str) -> String {
     text.to_lowercase()
         .chars()
         .map(|c| match c {
@@ -201,14 +217,19 @@ fn fold(text: &str) -> String {
 /// Chats whose names match the search, best first: a name that starts with it, then a
 /// word in the name that does, then the rest, each most recent first.
 pub(super) fn matching_chats(s: &State) -> Vec<&Chat> {
-    let query = fold(s.search.edit.text.trim());
+    ranked_chats(&s.snapshot.chats, &s.search, s.search_kind)
+}
+
+pub(super) fn ranked_chats<'a>(
+    chats: &'a [Chat],
+    panel: &Panel,
+    kind: crate::model::ChatKind,
+) -> Vec<&'a Chat> {
+    let query = fold(panel.edit.text.trim());
     let digits: String = query.chars().filter(char::is_ascii_digit).collect();
-    let mut found: Vec<(u8, &Chat)> = s
-        .snapshot
-        .chats
+    let mut found: Vec<(u8, &Chat)> = chats
         .iter()
-        // The search's filter keeps one kind of conversation, or all of them.
-        .filter(|chat| s.search_kind.includes(chat))
+        .filter(|chat| kind.includes(chat))
         .filter_map(|chat| {
             let name = fold(&super::sidebar::chat_title(chat));
             let rank = if name.starts_with(&query) {
@@ -221,11 +242,9 @@ pub(super) fn matching_chats(s: &State) -> Vec<&Chat> {
             } else if name.contains(&query) {
                 2
             } else if (digits.len() >= 3 && chat.phone.contains(&digits))
-                || s.search
-                    .results
-                    .chats
-                    .iter()
-                    .any(|hit| chat.matches_jid(&hit.jid))
+                || panel.current_results().is_some_and(|results| {
+                    results.chats.iter().any(|hit| chat.matches_jid(&hit.jid))
+                })
             {
                 3
             } else {
@@ -362,6 +381,7 @@ impl State {
             query: self.chat_search.observed.clone(),
             chat: self.selected.clone(),
             kind: None,
+            global: false,
             generation: self.chat_search.generation,
             cursor: Some(cursor),
         }));
