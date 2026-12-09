@@ -1,0 +1,40 @@
+diff --git a/src/client/app_state.rs b/src/client/app_state.rs
+index 6ac7e5d..d6ff987 100644
+--- a/src/client/app_state.rs
++++ b/src/client/app_state.rs
+@@ -3371,6 +3371,11 @@ impl Client {
+                     "Recovered the {name} collection from the primary device: {} record(s)",
+                     mutations.len()
+                 );
++                if let Some(hook) = self.inbound_durability_hook()
++                    && let Err(error) = hook.on_app_state_recovery(self, patch_name, &mutations).await
++                {
++                    warn!(target: "Client/AppState", "Could not mirror recovered {name}: {error:#}");
++                }
+                 wacore::telemetry::appstate_mutations(mutations.len() as u64);
+                 // Announced unconditionally, even if the connection has gone in
+                 // the meantime. The rows are committed and the collection now
+diff --git a/src/types/durability_hook.rs b/src/types/durability_hook.rs
+index 0564c82..c8b7fd7 100644
+--- a/src/types/durability_hook.rs
++++ b/src/types/durability_hook.rs
+@@ -101,6 +101,19 @@ pub trait InboundDurabilityHook: wacore::sync_marker::MaybeSendSync {
+     /// window, including reconnects of the same Client. A process restart still
+     /// requires the idempotent durable consumer described above.
+     async fn on_messages(&self, client: Arc<Client>, batch: &[InboundMessage]) -> Result<()>;
++
++    /// Observe a full, accepted app-state snapshot recovered from the primary
++    /// device. The SDK has committed the collection and awaits this callback
++    /// before publishing individual mutations. A failed callback does not
++    /// undo the SDK commit or suppress mutation events.
++    async fn on_app_state_recovery(
++        &self,
++        _client: &Client,
++        _collection: wacore::appstate::patch_decode::WAPatchName,
++        _mutations: &[crate::appstate_sync::Mutation],
++    ) -> Result<()> {
++        Ok(())
++    }
+ }
+ 
+ /// Optional capture of history-sync bytes before attempting their receipt.

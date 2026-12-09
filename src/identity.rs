@@ -20,7 +20,7 @@ pub(crate) struct Identities {
     peers: HashMap<String, Vec<String>>,
     saved_names: HashMap<String, String>,
     known_names: HashMap<String, String>,
-    locked: HashSet<String>,
+    chat_locks: HashMap<String, bool>,
     own: HashSet<String>,
 }
 #[derive(QueryableByName)]
@@ -103,7 +103,10 @@ fn address(value: &str, server: &str) -> Option<String> {
 
 impl Identities {
     pub(crate) fn is_locked(&self, jid: &str) -> bool {
-        self.locked.contains(&self.canonical(jid))
+        self.chat_lock(jid).unwrap_or(false)
+    }
+    pub(crate) fn chat_lock(&self, jid: &str) -> Option<bool> {
+        self.chat_locks.get(&self.canonical(jid)).copied()
     }
     pub(crate) fn canonical(&self, jid: &str) -> String {
         let jid = normalize(jid);
@@ -424,11 +427,7 @@ impl Archive {
         }
         for lock in locks {
             let jid = identities.canonical(&lock.jid);
-            if lock.locked != 0 {
-                identities.locked.insert(jid);
-            } else {
-                identities.locked.remove(&jid);
-            }
+            identities.chat_locks.insert(jid, lock.locked != 0);
         }
         let own = self.own_jids().await?;
         identities.own = own.iter().map(|jid| identities.canonical(jid)).collect();

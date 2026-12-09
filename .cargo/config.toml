@@ -5,6 +5,9 @@ rune = { path = ".build-deps/rune/crates/rune" }
 rune-kit = { path = ".build-deps/rune/crates/rune-kit" }
 procwatch = { path = ".build-deps/rune/crates/procwatch" }
 
+[patch."https://github.com/oxidezap/whatsapp-rust"]
+whatsapp-rust = { path = ".build-deps/whatsapp-rust" }
+
 # Rune's own [patch.crates-io] (its root Cargo.toml at the pinned revision): Cargo does
 # not inherit a dependency's patches, so apps that build Rune repeat them. They point at
 # the crates vendored in the same prepared checkout; keep this list in step with Rune's.

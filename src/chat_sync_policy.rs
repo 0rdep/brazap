@@ -14,13 +14,37 @@ struct Count {
     value: i64,
 }
 
+#[derive(Debug)]
+pub(crate) struct ChatLock {
+    pub(crate) jid: String,
+    pub(crate) locked: bool,
+    pub(crate) changed_at: i64,
+}
+
 impl Archive {
     pub(crate) async fn set_chat_locked(&self, jid: String, locked: bool, at: i64) -> Result<()> {
+        self.store_chat_locks(vec![ChatLock {
+            jid,
+            locked,
+            changed_at: at,
+        }])
+        .await
+    }
+
+    pub(crate) async fn store_chat_locks(&self, locks: Vec<ChatLock>) -> Result<()> {
         let account = self.account as i64;
         self.sql().run(move |conn| {
-            diesel::sql_query("INSERT INTO brazap_chat_locks(account,jid,locked,changed_at) VALUES(?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET locked=excluded.locked,changed_at=excluded.changed_at WHERE excluded.changed_at>=brazap_chat_locks.changed_at")
-                .bind::<BigInt,_>(account).bind::<Text,_>(jid).bind::<BigInt,_>(i64::from(locked)).bind::<BigInt,_>(at).execute(conn).map_err(db_error)?;
-            Ok(())
+            conn.transaction(|conn| {
+                for lock in locks {
+                    diesel::sql_query("INSERT INTO brazap_chat_locks(account,jid,locked,changed_at) VALUES(?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET locked=excluded.locked,changed_at=excluded.changed_at WHERE excluded.changed_at>=brazap_chat_locks.changed_at")
+                        .bind::<BigInt,_>(account)
+                        .bind::<Text,_>(lock.jid)
+                        .bind::<BigInt,_>(i64::from(lock.locked))
+                        .bind::<BigInt,_>(lock.changed_at)
+                        .execute(conn)?;
+                }
+                Ok(())
+            }).map_err(db_error)
         }).await?;
         Ok(())
     }

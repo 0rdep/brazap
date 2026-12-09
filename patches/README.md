@@ -66,3 +66,11 @@ When updating Rune, update the manifest pins and `rune.rev` together, compare
 covers and review the rest against the new source. Then build and manually
 check the Windows UI, image/video/voice playback, and renderer allocations. Do
 not add tests unless explicitly requested, as required by `AGENTS.md`.
+
+## whatsapp-rust build patch
+
+`whatsapp-rust.patch` exposes an awaited callback for a full app-state
+snapshot recovered from the primary phone. Brazap uses it to commit recovered
+chat locks before declaring their state ready and resuming MCP event delivery.
+`scripts/cargo` prepares the revision pinned in `Cargo.toml` in
+`.build-deps/whatsapp-rust`; the upstream reference checkout is untouched.

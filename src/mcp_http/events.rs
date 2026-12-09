@@ -293,15 +293,14 @@ impl Watch {
 
     async fn read_next(&mut self, service: &crate::service::Service) -> anyhow::Result<Delivery> {
         let archive = &service.archive;
+        // Read readiness first so newly ready streams load locks after the
+        // recovery transaction commits.
+        let locks_ready = service.chat_locks_ready.load(Ordering::Acquire);
         let identities = archive.identities().await?;
-        if identities.is_locked(&self.chat) {
-            return Ok(Delivery::Locked);
-        }
-        if !service.config.demo
-            && !service.chat_locks_ready.load(Ordering::Acquire)
-            && !archive.chat_visibility_known(&self.chat).await?
-        {
-            return Ok(Delivery::Waiting);
+        match identities.chat_lock(&self.chat) {
+            Some(true) => return Ok(Delivery::Locked),
+            None if !locks_ready && !service.config.demo => return Ok(Delivery::Waiting),
+            _ => {}
         }
         let window = archive.event_window(now() - RETENTION_SECS).await?;
         if self.position < window.floor {

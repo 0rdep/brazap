@@ -4,9 +4,10 @@ set -euo pipefail
 project_root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$project_root"
 
-# Build from the pinned upstream source plus Brazap's small Rune patch.
+# Build from pinned upstream sources plus Brazap's tracked patches.
 # This does not modify the read-only references used for source consultation.
 "$project_root/scripts/prepare-rune"
+bash "$project_root/scripts/prepare-whatsapp-rust"
 
 # Use the optional, ignored development toolchain on minimal Linux hosts.
 # Ordinary developer machines use their installed compiler and pkg-config.

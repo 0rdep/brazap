@@ -11,10 +11,11 @@ use anyhow::{Context, Result, bail, ensure};
 use tokio::sync::{Mutex, Notify, RwLock, Semaphore};
 use whatsapp_rust::{
     Client, HistorySyncDurabilityHook, HistorySyncKey, HistorySyncMetadata, InboundDurabilityHook,
-    prelude::*,
+    appstate_sync::Mutation, prelude::*, wacore::appstate::patch_decode::WAPatchName,
 };
 
 use crate::{
+    chat_sync_policy::ChatLock,
     config::Config,
     model::{Connection, Message, Phase, Snapshot, now},
     storage::{Archive, StoredMessage, outgoing, project_message},
@@ -776,13 +777,22 @@ impl Service {
                             // The app previously ignored lock mutations. Replay this
                             // collection once per process so cached SDK versions cannot
                             // leave the application unaware of the phone's locks.
-                            let synced=ready_client.resync_app_state(
-                                [whatsapp_rust::wacore::appstate::patch_decode::WAPatchName::RegularLow],
-                                whatsapp_rust::AppStateResyncMode::Snapshot,
-                            ).await.is_ok_and(|report|report.all_synced());
-                            if synced {
-                                service.chat_locks_ready.store(true, Ordering::Release);
-                            } else {
+                            let synced = ready_client
+                                .resync_app_state(
+                                    [WAPatchName::RegularLow],
+                                    whatsapp_rust::AppStateResyncMode::Snapshot,
+                                )
+                                .await
+                                .is_ok_and(|report| report.all_synced());
+                            let current = service.client.read().await;
+                            if current
+                                .as_ref()
+                                .is_some_and(|c| Arc::ptr_eq(c, &ready_client))
+                                && service.connection_epoch.load(Ordering::Acquire) == epoch
+                                && synced
+                            {
+                                service.chat_locks_synced();
+                            } else if !service.chat_locks_ready.load(Ordering::Acquire) {
                                 log::warn!(
                                     "Could not refresh all chat privacy state; automatic history remains paused. Notifications use archived chat visibility."
                                 );
@@ -2411,6 +2421,16 @@ impl Service {
 }
 
 impl Service {
+    fn chat_locks_synced(&self) {
+        if !self.logout_in_progress.load(Ordering::Acquire)
+            && !self.chat_locks_ready.swap(true, Ordering::AcqRel)
+        {
+            self.history_prefetch.wake();
+            self.mcp_events_changed.notify_waiters();
+            self.changed();
+        }
+    }
+
     /// Asks WhatsApp about each address of a chat separately and reports the raw
     /// answers, to find where a name shown on phones comes from.
     pub(crate) async fn diagnose_contact(&self, chat: String) -> Result<serde_json::Value> {
@@ -2550,6 +2570,64 @@ impl InboundDurabilityHook for Persistence {
                 .await?;
         }
         self.revision.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    async fn on_app_state_recovery(
+        &self,
+        client: &Client,
+        collection: WAPatchName,
+        mutations: &[Mutation],
+    ) -> Result<()> {
+        if collection != WAPatchName::RegularLow {
+            return Ok(());
+        }
+        let Some(service) = self.service.upgrade() else {
+            return Ok(());
+        };
+        let current = service.client.read().await;
+        if !current
+            .as_deref()
+            .is_some_and(|active| std::ptr::eq(active, client))
+            || service.logout_in_progress.load(Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        service.apply_recovered_chat_locks(mutations).await
+    }
+}
+
+impl Service {
+    async fn apply_recovered_chat_locks(&self, mutations: &[Mutation]) -> Result<()> {
+        let mut locks = Vec::new();
+        for mutation in mutations {
+            if mutation.index.first().is_none_or(|kind| kind != "lock") {
+                continue;
+            }
+            let jid = mutation
+                .index
+                .get(1)
+                .and_then(|value| value.parse::<whatsapp_rust::Jid>().ok())
+                .context("Recovered chat lock has no valid JID")?;
+            let action = mutation
+                .action_value
+                .as_ref()
+                .context("Recovered chat lock has no action")?;
+            let locked = action
+                .lock_chat_action
+                .as_option()
+                .and_then(|lock| lock.locked)
+                .context("Recovered chat lock has no explicit state")?;
+            locks.push(ChatLock {
+                jid: jid.to_string(),
+                locked,
+                changed_at: action
+                    .timestamp
+                    .context("Recovered chat lock has no timestamp")?,
+            });
+        }
+        self.archive.store_chat_locks(locks).await?;
+        self.chat_locks_synced();
         Ok(())
     }
 }
