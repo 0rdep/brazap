@@ -980,6 +980,7 @@ async fn modern_request(
             }),
         );
     }
+    let cacheable = matches!(method, "server/discover" | "tools/list");
     let result = match method {
         "server/discover" => json!({
             "supportedVersions": [mcp::MODERN_PROTOCOL],
@@ -1001,16 +1002,27 @@ async fn modern_request(
         "ping" | "tools/list" | "tools/call" => {
             let mut session = mcp::Session::stateless(token.scopes);
             return match mcp::handle(&manager.service, request, &mut session).await {
-                Some(reply) => json_response(StatusCode::OK, reply),
+                Some(reply) => modern_json_response(reply, cacheable),
                 None => accepted(),
             };
         }
         _ => return rpc_error(StatusCode::OK, id, -32601, "Method not found"),
     };
-    json_response(
-        StatusCode::OK,
-        json!({"jsonrpc":"2.0","id":id,"result":result}),
-    )
+    modern_json_response(json!({"jsonrpc":"2.0","id":id,"result":result}), cacheable)
+}
+
+fn modern_json_response(mut reply: Value, cacheable: bool) -> Response {
+    // The shared dispatcher uses legacy envelopes. Modern results need a
+    // discriminator, including completed tools that report isError.
+    if let Some(result) = reply.get_mut("result") {
+        result["resultType"] = json!("complete");
+        if cacheable {
+            // The catalog depends on the current OAuth grant.
+            result["ttlMs"] = json!(0);
+            result["cacheScope"] = json!("private");
+        }
+    }
+    json_response(StatusCode::OK, reply)
 }
 
 fn rpc_error(status: StatusCode, id: &Value, code: i32, message: &str) -> Response {
