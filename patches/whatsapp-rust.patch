@@ -1,13 +1,15 @@
 diff --git a/src/client/app_state.rs b/src/client/app_state.rs
-index 6ac7e5d..d6ff987 100644
+index 6ac7e5d..ad6645e 100644
 --- a/src/client/app_state.rs
 +++ b/src/client/app_state.rs
-@@ -3371,6 +3371,11 @@ impl Client {
+@@ -3371,6 +3371,13 @@ impl Client {
                      "Recovered the {name} collection from the primary device: {} record(s)",
                      mutations.len()
                  );
 +                if let Some(hook) = self.inbound_durability_hook()
-+                    && let Err(error) = hook.on_app_state_recovery(self, patch_name, &mutations).await
++                    && let Err(error) = hook
++                        .on_app_state_recovery(self, patch_name, &mutations)
++                        .await
 +                {
 +                    warn!(target: "Client/AppState", "Could not mirror recovered {name}: {error:#}");
 +                }
