@@ -5,6 +5,7 @@ mod audio;
 mod background;
 mod business;
 mod calling;
+mod chat_actions;
 mod context_menu;
 mod details;
 mod diagnostics;
@@ -23,7 +24,6 @@ mod qr;
 mod recording;
 mod render;
 mod search;
-mod shortcuts;
 mod sidebar;
 mod startup;
 mod stories;
@@ -36,7 +36,7 @@ use crate::playback as video;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, mpsc},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -75,7 +75,7 @@ struct UiWake {
 
 enum Command {
     Deselect,
-    ManageChat(&'static str, Value),
+    ManageChat(u64, String, chat_actions::Change),
     /// A sticker from the picker for a chat: its upload runs beside other work.
     /// A reaction (empty removes yours), shown at once and confirmed by the service.
     React(String, MessageCursor, String),
@@ -158,7 +158,8 @@ enum Event {
         Vec<u8>,
         Arc<std::sync::atomic::AtomicBool>,
     ),
-    Snapshot(Snapshot),
+    Snapshot(Snapshot, Instant),
+    ChatManaged(u64, Instant, Result<(), String>),
     Conversation(String, u64, Result<MessagePage, String>),
     SnapshotFailed(String),
     Update(Result<crate::updates::UpdateState, String>),
@@ -211,6 +212,8 @@ struct PairingQr {
 pub(super) struct State {
     context_menu: Option<context_menu::Open>,
     delete_chat: Option<Chat>,
+    chat_actions: Vec<chat_actions::Pending>,
+    chat_action_id: u64,
     viewport: [f32; 2],
     copy_generation: u64,
     story: Option<stories::Playback>,
@@ -254,6 +257,7 @@ pub(super) struct State {
     search: search::Panel,
     chat_search: search::Panel,
     global_search: search::Panel,
+    global_search_actions: Option<global_search::Actions>,
     composer_focus_at: Option<std::time::Instant>,
     search_focus_at: Option<std::time::Instant>,
     history_focus: bool,
@@ -262,6 +266,7 @@ pub(super) struct State {
     attachments_open: bool,
     viewer: Option<Message>,
     viewer_zoom: media::Zoom,
+    viewer_picture: media::PictureState,
     chat_bounds: [f32; 4],
     viewer_generation: u64,
     video: Option<video::Player>,
@@ -313,10 +318,11 @@ pub(super) struct State {
     detached: bool,
     show_archived: bool,
     chat_kind: sidebar::ChatKind,
-    /// The kind the open sidebar search is filtered to; it starts at the current chat filter.
     search_kind: sidebar::ChatKind,
     chat_filter_open: bool,
     badge: Option<u32>,
+    #[cfg(target_os = "windows")]
+    taskbar_scale: f64,
     /// A WhatsApp link opened from outside, waiting for the connection.
     pending_link: Option<String>,
     /// A short confirmation shown at the bottom, and when it disappears.
@@ -426,6 +432,8 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
     let mut state = State {
         context_menu: None,
         delete_chat: None,
+        chat_actions: Vec::new(),
+        chat_action_id: 0,
         viewport: [1180.0, 800.0],
         copy_generation: 0,
         background: Default::default(),
@@ -464,6 +472,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         search: search::Panel::default(),
         chat_search: search::Panel::default(),
         global_search: search::Panel::default(),
+        global_search_actions: None,
         composer_focus_at: None,
         search_focus_at: None,
         history_focus: false,
@@ -472,6 +481,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         attachments_open: false,
         viewer: None,
         viewer_zoom: media::Zoom::default(),
+        viewer_picture: media::PictureState::default(),
         chat_bounds: [333.0, 16.0, 831.0, 768.0],
         viewer_generation: 0,
         video: None,
@@ -518,6 +528,8 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         search_kind: sidebar::ChatKind::All,
         chat_filter_open: false,
         badge: None,
+        #[cfg(target_os = "windows")]
+        taskbar_scale: 0.0,
         pending_link: None,
         notice: None,
         sync_completed: None,
@@ -616,6 +628,17 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         .on_ready(move |_| {
             ready.notify_one();
         });
+    #[cfg(target_os = "windows")]
+    {
+        app = app.on_window_geometry(|s, geometry, _| {
+            if geometry.scale_factor != s.taskbar_scale {
+                s.taskbar_scale = geometry.scale_factor;
+                s.badge = None;
+                s.update_badge();
+            }
+            false
+        });
+    }
     state.background.attach(app.handle(), state.config.demo);
     if state.background.tray.is_some() {
         app = app
@@ -661,9 +684,9 @@ fn emit(sender: &mpsc::Sender<Event>, wake: &Arc<std::sync::Mutex<UiWake>>, even
     let app = wake.lock().ok().and_then(|wake| wake.app.clone());
     if let Some(app) = app {
         match event {
-            Event::Snapshot(snapshot) => {
+            Event::Snapshot(snapshot, started) => {
                 app.update_if(move |state, tx| {
-                    let changed = receive_snapshot(state, snapshot, tx);
+                    let changed = receive_snapshot(state, snapshot, started, tx);
                     if changed {
                         state.sync_floating();
                     }
@@ -733,7 +756,7 @@ async fn worker(
     let remote = instance.remote.clone();
     if let Some(service) = &instance.owned {
         match service.desktop_bootstrap().await {
-            Ok(Some(snapshot)) => emit(&events, &wake, Event::Snapshot(snapshot)),
+            Ok(Some(snapshot)) => emit(&events, &wake, Event::Snapshot(snapshot, Instant::now())),
             Ok(None) => {}
             Err(error) => log::debug!("Could not read the initial chat list: {error:#}"),
         }
@@ -756,8 +779,12 @@ async fn worker(
     let mut snapshot_retry_at = None;
     let mut snapshot_failures = 0u32;
     let mut snapshot_loaded = false;
-    let (snapshot_done, mut snapshot_results) =
-        tokio::sync::mpsc::unbounded_channel::<(u64, Option<String>, Result<Snapshot, String>)>();
+    let (snapshot_done, mut snapshot_results) = tokio::sync::mpsc::unbounded_channel::<(
+        u64,
+        Option<String>,
+        Instant,
+        Result<Snapshot, String>,
+    )>();
     let mut snapshot_generation = 0u64;
     let mut snapshot_pending = false;
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
@@ -778,11 +805,11 @@ async fn worker(
                         selected=None;viewing=None;snapshot_generation=snapshot_generation.wrapping_add(1);
                         snapshot_retry_at=None;interval.reset_immediately();continue;
                     }
-                    Some(Command::ManageChat(name,args))=>{
+                    Some(Command::ManageChat(id,jid,change))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let result=remote.call(name,args).await.map_err(|e|format!("{e:#}"));
-                            emit(&events,&wake,Event::Done(result));
+                            let result=change.execute(&remote,&jid).await;
+                            emit(&events,&wake,Event::ChatManaged(id,Instant::now(),result));
                         });continue;
                     }
                     Some(Command::SendSticker(chat,hash,id,reply))=>{
@@ -1175,7 +1202,7 @@ async fn worker(
                 interval.reset_immediately();
             }
             Some(_)=assets.join_next(), if !assets.is_empty()=>{},
-            Some((generation,requested,result))=snapshot_results.recv()=>{
+            Some((generation,requested,started,result))=snapshot_results.recv()=>{
                 snapshot_pending=false;
                 if generation != snapshot_generation || requested != selected { interval.reset_immediately();continue; }
                 match result {
@@ -1184,7 +1211,7 @@ async fn worker(
                         snapshot_failures=0;
                         snapshot_loaded=true;
                         preview_call=snapshot.live_call.clone();
-                        emit(&events,&wake,Event::Snapshot(snapshot));
+                        emit(&events,&wake,Event::Snapshot(snapshot,started));
                     },
                     Err(error)=>{
                         log::warn!("Could not load the local snapshot: {error}");
@@ -1263,11 +1290,12 @@ async fn worker(
                         && activation["activate"].as_bool() == Some(true) {
                         emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
                     }
+                    let started=Instant::now();
                     let result=match tokio::time::timeout(Duration::from_secs(15),remote.snapshot(requested.as_deref())).await {
                         Ok(result)=>result.map_err(|error|format!("{error:#}")),
                         Err(error)=>Err(error.to_string()),
                     };
-                    let _=done.send((generation,requested,result));
+                    let _=done.send((generation,requested,started,result));
                 });
             }
         }
@@ -1427,8 +1455,12 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                 state.diagnostics.receive(result);
                 changed = true;
             }
-            Event::Snapshot(snapshot) => {
-                changed |= receive_snapshot(state, snapshot, tx);
+            Event::Snapshot(snapshot, started) => {
+                changed |= receive_snapshot(state, snapshot, started, tx);
+            }
+            Event::ChatManaged(id, at, result) => {
+                state.receive_chat_action(id, at, result);
+                changed = true;
             }
             Event::Conversation(chat, generation, result) => {
                 if state.selected.as_deref() == Some(&chat)
@@ -1533,24 +1565,24 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             Event::Search(request, result) => {
                 let result = result.map(|mut results| {
                     results.chats.retain(|hit| {
-                        state
-                            .snapshot
-                            .chats
-                            .iter()
-                            .any(|chat| chat.matches_jid(&hit.jid))
+                        chat_actions::keep_search_chat(
+                            &state.chat_actions,
+                            &state.snapshot.chats,
+                            &hit.jid,
+                        )
                     });
                     results.messages.retain(|hit| {
-                        state
-                            .snapshot
-                            .chats
-                            .iter()
-                            .any(|chat| chat.matches_jid(&hit.chat.jid))
+                        chat_actions::keep_search_chat(
+                            &state.chat_actions,
+                            &state.snapshot.chats,
+                            &hit.chat.jid,
+                        )
                     });
                     results
                 });
                 if request.global {
                     global_search::receive(state, &request, result);
-                } else if request.chat.is_none() {
+                } else if request.kind.is_some() {
                     state.search.receive(&request, result);
                 } else {
                     state.chat_search.receive(&request, result);
@@ -2008,6 +2040,7 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
+    changed |= media::poll_picture(state);
     changed |= stories::poll(state, elapsed, tx);
     changed |= search::poll(state, elapsed, tx);
     if let Some(at) = state.composer_focus_at {
@@ -2113,7 +2146,12 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-fn receive_snapshot(state: &mut State, mut snapshot: Snapshot, tx: &mut Tx) -> bool {
+fn receive_snapshot(
+    state: &mut State,
+    mut snapshot: Snapshot,
+    started: Instant,
+    tx: &mut Tx,
+) -> bool {
     // An in-flight pre-logout snapshot must not reopen cached chats while the
     // unlink request runs in the background. Fresh pairing snapshots are safe.
     if state.preferences.logging_out
@@ -2195,6 +2233,12 @@ fn receive_snapshot(state: &mut State, mut snapshot: Snapshot, tx: &mut Tx) -> b
             }
         }
     }
+    if !snapshot.connection.has_session
+        && matches!(snapshot.connection.phase, Phase::LoggedOut | Phase::Pairing)
+    {
+        state.chat_actions.clear();
+    }
+    let reconciled = state.project_chat_actions(&mut snapshot, started);
     // Every handled WhatsApp event (presence, receipts, typing) bumps the
     // revision. When that is all that changed, skip the merge and the rebuild.
     let revision = snapshot.revision;
@@ -2209,7 +2253,7 @@ fn receive_snapshot(state: &mut State, mut snapshot: Snapshot, tx: &mut Tx) -> b
                 state.load_picker_catalog(false);
             }
         }
-        return call_changed || recovered;
+        return call_changed || recovered || reconciled;
     }
     {
         let was_authenticated = state.authenticated;
@@ -2282,7 +2326,9 @@ fn receive_snapshot(state: &mut State, mut snapshot: Snapshot, tx: &mut Tx) -> b
             state.preferences.value = snapshot.settings.clone();
         }
         state.sync_density_layout();
-        let visible = |jid: &str| snapshot.chats.iter().any(|chat| chat.matches_jid(jid));
+        let chat_actions = &state.chat_actions;
+        let visible =
+            |jid: &str| chat_actions::keep_search_chat(chat_actions, &snapshot.chats, jid);
         for panel in [
             &mut state.search,
             &mut state.chat_search,
@@ -2291,9 +2337,11 @@ fn receive_snapshot(state: &mut State, mut snapshot: Snapshot, tx: &mut Tx) -> b
             panel.results.chats.retain(|hit| visible(&hit.jid));
             panel.results.messages.retain(|hit| visible(&hit.chat.jid));
         }
-        if !state.authenticated && state.global_search.open {
-            state.global_search.clear();
-            state.global_search.open = false;
+        if !state.authenticated {
+            state.close_search();
+            if state.global_search.open {
+                global_search::close(state);
+            }
         }
         let refreshed = state.snapshot.revision != snapshot.revision;
         state.snapshot = snapshot;
@@ -2639,6 +2687,9 @@ impl State {
     }
 
     fn select_chat(&mut self, chat: String, force: bool) {
+        if self.chat_action_blocks_selection(&chat) {
+            return;
+        }
         if !force && self.is_current_chat(&chat) {
             return;
         }
@@ -3044,14 +3095,6 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         }
         return true;
     }
-    if event.is_command('f') && !event.mods.shift && shortcuts::chat_search_available(s) {
-        s.open_chat_search(tx);
-        return true;
-    }
-    if event.is_command('k') && !event.mods.shift && shortcuts::search_available(s) {
-        s.open_search(tx);
-        return true;
-    }
     if event.is_command('m') && event.mods.shift {
         s.diagnostics.open = !s.diagnostics.open;
         s.diagnostics.next_sample = 0.0;
@@ -3232,19 +3275,21 @@ impl State {
     }
 
     fn visible_chats(&self) -> Vec<&Chat> {
-        if !self.searching_chats() || self.search.edit.text.trim().is_empty() {
-            self.snapshot
-                .chats
-                .iter()
-                .filter(|c| c.archived == self.show_archived && self.chat_kind.includes(c))
-                .collect()
-        } else {
-            search::matching_chats(self)
+        if self.searching_chats() && !self.search.edit.text.trim().is_empty() {
+            return search::ranked_chats(&self.snapshot.chats, &self.search, self.search_kind);
         }
+        self.snapshot
+            .chats
+            .iter()
+            .filter(|c| c.archived == self.show_archived && self.chat_kind.includes(c))
+            .collect()
     }
 
     fn jump(&mut self, hit: SearchHit) {
         self.select_chat(hit.message.chat.clone(), true);
+        if !self.is_current_chat(&hit.message.chat) {
+            return;
+        }
         self.history_focus = true;
         self.highlighted = Some(hit.message.id.clone());
         self.loading_older = true;
@@ -3565,10 +3610,24 @@ impl State {
             .filter_map(|i| i.size())
             .map(|[w, h]| u64::from(w) * u64::from(h) * 16 / 3)
             .sum();
+        let viewer = self.viewer.as_ref().map(|message| {
+            (
+                media::thumbnail_key(message),
+                media::image_request(message).key(),
+            )
+        });
         while self.image_order.len() > 96 || bytes > 32 * 1024 * 1024 {
-            let Some(key) = self.image_order.pop_front() else {
+            let Some(index) = self.image_order.iter().position(|key| {
+                viewer
+                    .as_ref()
+                    .is_none_or(|(poster, original)| key != poster && key != original)
+            }) else {
                 break;
             };
+            let key = self
+                .image_order
+                .remove(index)
+                .expect("position is in bounds");
             if let Some(image) = self.images.remove(&key) {
                 if let Some([w, h]) = image.size() {
                     bytes = bytes.saturating_sub(u64::from(w) * u64::from(h) * 16 / 3);
@@ -3601,6 +3660,7 @@ impl State {
         self.viewer_generation = self.viewer_generation.wrapping_add(1);
         self.viewer = None;
         self.viewer_zoom = media::Zoom::default();
+        self.viewer_picture = media::PictureState::default();
         self.video = None;
         self.video_status = None;
         *VIDEO_STATUS.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -3618,6 +3678,7 @@ impl State {
         self.close_viewer();
         self.attachments_open = false;
         self.media_menu = None;
+        self.request_thumbnail(&message);
         if message.kind == "video" {
             let _ = self
                 .tx
@@ -3625,11 +3686,7 @@ impl State {
             self.viewer = Some(message);
             return;
         }
-        let request = AssetRequest::Image {
-            chat: message.chat.clone(),
-            sender: message.sender.clone(),
-            id: message.id.clone(),
-        };
+        let request = media::image_request(&message);
         let key = request.key();
         self.image_failures.remove(&key);
         self.request_asset(key, request);

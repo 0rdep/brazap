@@ -753,20 +753,6 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
                 s.start_call(true)
             }))
     };
-    let search = super::shortcuts::with_hint(
-        icon_button(&glyphs::SEARCH, "Search this chat", |s, tx| {
-            s.open_chat_search(tx);
-        })
-        .help(super::shortcuts::help_with_shortcut(
-            super::locale::tr("Search this chat"),
-            super::shortcuts::CHAT_SEARCH,
-        ))
-        .shortcut_hint(super::shortcuts::chord_label(super::shortcuts::CHAT_SEARCH)),
-        s,
-        super::shortcuts::CHAT_SEARCH,
-        super::shortcuts::chat_search_available(s),
-    );
-    let header = header.child(search);
     let thumb = s.scroll_thumb.clone();
     let height = s.scroll_height.clone();
     let metrics = s.scroll_metrics.clone();

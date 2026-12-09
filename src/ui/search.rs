@@ -1,5 +1,5 @@
 use super::{Command, State, locale, view::*};
-use crate::model::{Chat, MessageCursor, SearchHit, SearchResults};
+use crate::model::{Chat, ChatKind, MessageCursor, SearchHit, SearchResults};
 use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row};
 use rune_kit::{TextInput, glyphs};
 use std::time::Duration;
@@ -10,8 +10,7 @@ const DEBOUNCE: f64 = 0.18;
 pub(super) struct Request {
     pub query: String,
     pub chat: Option<String>,
-    /// The sidebar screen's kind of conversation; `None` inside one chat.
-    pub kind: Option<crate::model::ChatKind>,
+    pub kind: Option<ChatKind>,
     pub global: bool,
     generation: u64,
     pub cursor: Option<MessageCursor>,
@@ -24,7 +23,7 @@ pub(super) struct Panel {
     pub selected: Option<usize>,
     pub error: Option<String>,
     observed: String,
-    observed_kind: Option<crate::model::ChatKind>,
+    observed_kind: Option<ChatKind>,
     generation: u64,
     due: Option<f64>,
     in_flight: Option<u64>,
@@ -51,6 +50,7 @@ impl Panel {
     pub fn clear(&mut self) {
         self.edit.clear();
         self.observed.clear();
+        self.observed_kind = None;
         self.generation = self.generation.wrapping_add(1);
         self.results = Default::default();
         self.selected = None;
@@ -74,13 +74,12 @@ impl Panel {
     fn tick(
         &mut self,
         chat: Option<String>,
-        kind: Option<crate::model::ChatKind>,
+        kind: Option<ChatKind>,
         global: bool,
         elapsed: f64,
         tx: &mut Tx,
     ) -> (bool, Option<Request>) {
         let query = self.edit.text.trim();
-        // Moving to another screen searches that screen's conversations instead.
         let changed = query != self.observed || kind != self.observed_kind;
         if changed {
             self.observed = query.to_owned();
@@ -137,6 +136,11 @@ impl Panel {
             Err(error) => self.error = Some(error),
         }
     }
+
+    pub fn results_for_kind(&self, kind: ChatKind) -> Option<&SearchResults> {
+        self.current_results()
+            .filter(|_| self.observed_kind.is_none_or(|observed| observed == kind))
+    }
 }
 
 fn same_message(a: &SearchHit, b: &SearchHit) -> bool {
@@ -174,21 +178,13 @@ pub(super) fn poll(s: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     changed
 }
 
-/// The phone number or WhatsApp link typed in the sidebar search, when it is one.
 pub(super) fn phone_target(s: &State) -> Option<crate::phone_links::PhoneTarget> {
-    // Starting a chat with a number belongs to private chats (and everything).
-    if !s.searching_chats()
-        || !matches!(
-            s.search_kind,
-            crate::model::ChatKind::Chats | crate::model::ChatKind::All
-        )
-    {
+    if !s.searching_chats() || !matches!(s.search_kind, ChatKind::Chats | ChatKind::All) {
         return None;
     }
     crate::phone_links::parse(&s.search.edit.text, s.snapshot.region.as_deref())
 }
 
-/// A chat already open with the number in the search, so the number row is not needed.
 pub(super) fn chat_for_number<'a>(
     s: &'a State,
     target: &crate::phone_links::PhoneTarget,
@@ -216,17 +212,10 @@ pub(super) fn fold(text: &str) -> String {
 
 /// Chats whose names match the search, best first: a name that starts with it, then a
 /// word in the name that does, then the rest, each most recent first.
-pub(super) fn matching_chats(s: &State) -> Vec<&Chat> {
-    ranked_chats(&s.snapshot.chats, &s.search, s.search_kind)
-}
-
-pub(super) fn ranked_chats<'a>(
-    chats: &'a [Chat],
-    panel: &Panel,
-    kind: crate::model::ChatKind,
-) -> Vec<&'a Chat> {
+pub(super) fn ranked_chats<'a>(chats: &'a [Chat], panel: &Panel, kind: ChatKind) -> Vec<&'a Chat> {
     let query = fold(panel.edit.text.trim());
     let digits: String = query.chars().filter(char::is_ascii_digit).collect();
+    let results = panel.results_for_kind(kind);
     let mut found: Vec<(u8, &Chat)> = chats
         .iter()
         .filter(|chat| kind.includes(chat))
@@ -242,7 +231,7 @@ pub(super) fn ranked_chats<'a>(
             } else if name.contains(&query) {
                 2
             } else if (digits.len() >= 3 && chat.phone.contains(&digits))
-                || panel.current_results().is_some_and(|results| {
+                || results.is_some_and(|results| {
                     results.chats.iter().any(|hit| chat.matches_jid(&hit.jid))
                 })
             {
@@ -258,23 +247,19 @@ pub(super) fn ranked_chats<'a>(
 }
 
 impl State {
-    /// Whether the sidebar's chat search is open (it lives on the chat screens).
     pub(super) fn searching_chats(&self) -> bool {
         self.search.open && self.section == super::Section::Messages && !self.preferences.open
     }
 
-    /// Opens the sidebar search in the current section; Settings returns to Messages.
     pub(super) fn open_search(&mut self, tx: &mut Tx) {
-        if !self.search.open {
-            self.close_story();
-            if self.preferences.open {
-                self.section = super::Section::Messages;
-            }
+        self.close_story();
+        if self.preferences.open {
+            self.section = super::Section::Messages;
             self.preferences.open = false;
-            self.search.clear();
-            self.search.open = true;
-            self.search_kind = self.chat_kind;
         }
+        self.search.clear();
+        self.search.open = true;
+        self.search_kind = self.chat_kind;
         self.chat_filter_open = false;
         self.composer_focus_at = None;
         self.search_focus_at = None;
@@ -291,10 +276,12 @@ impl State {
         }
     }
 
-    /// Opens the chat for the number or link in the sidebar search, after WhatsApp
-    /// confirms the number has an account.
     pub(super) fn open_number(&mut self) {
-        if self.busy || phone_target(self).is_none() {
+        if self.busy
+            || phone_target(self).is_none()
+            || (self.snapshot.connection.phase != crate::model::Phase::Connected
+                && !self.config.demo)
+        {
             return;
         }
         self.busy = true;

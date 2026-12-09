@@ -66,15 +66,21 @@ impl Session {
             ..Self::default()
         }
     }
+
+    pub(crate) fn stateless(scopes: Scopes) -> Self {
+        Self {
+            initialized: true,
+            ..Self::http(scopes)
+        }
+    }
 }
 
 /// JSON-RPC server error returned while the MCP server is disabled.
 pub const DISABLED_CODE: i32 = -32003;
 pub const DISABLED_MESSAGE: &str = "Brazap's MCP server is disabled. Turn it on in Settings → MCP, or start the Brazap service with BRAZAP_MCP=1.";
 
-/// Protocol revisions this server can serve. `2025-11-25` is the newest
-/// initialize-based revision; `server/discover` also advertises these so a
-/// newer client can detect the legacy era and fall back to `initialize`.
+pub(crate) const MODERN_PROTOCOL: &str = "2026-07-28";
+/// Revisions that use the initialize handshake.
 pub const SUPPORTED_PROTOCOLS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 pub const LATEST_PROTOCOL: &str = "2025-11-25";
 
@@ -894,15 +900,6 @@ pub async fn handle(
                 json!({"protocolVersion":protocol,"serverInfo":{"name":"brazap","version":env!("CARGO_PKG_VERSION")},"capabilities":{"tools":{"listChanged":false}},"instructions":if service.config.demo {"Offline demo profile. All messages and actions are simulated locally in SQLite; no WhatsApp connection exists."} else {"Use exact chat JIDs from list_chats. Text and attachment sends deliver real WhatsApp messages."}}),
             )
         }
-        // A newer client may probe before choosing between the modern
-        // stateless era and the initialize handshake. Advertising only
-        // initialize-based revisions makes it fall back to `initialize`.
-        "server/discover" => Ok(json!({
-            "supportedVersions": SUPPORTED_PROTOCOLS,
-            "serverInfo": {"name":"brazap","version":env!("CARGO_PKG_VERSION")},
-            "capabilities": {"tools":{"listChanged":false}},
-            "instructions": if service.config.demo {"Offline demo profile. All messages and actions are simulated locally in SQLite; no WhatsApp connection exists."} else {"Use exact chat JIDs from list_chats. Text and attachment sends deliver real WhatsApp messages."}
-        })),
         "ping" => Ok(json!({})),
         "brazap/mcp/status" => Ok(service.mcp_status().await),
         "brazap/mcp_clients" => crate::mcp_http::clients_snapshot().await,

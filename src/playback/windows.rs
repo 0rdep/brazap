@@ -96,10 +96,15 @@ impl Player {
     }
 
     pub fn status(&self) -> Status {
-        self.status
+        let mut status = self
+            .status
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clone()
+            .clone();
+        // A decoded frame can still be waiting for its first GPU draw. Keep
+        // the poster through that handoff, including on a cold renderer.
+        status.has_frame = status.has_frame && self.surface.counts().0 > 0;
+        status
     }
     pub fn view(&self) -> rune::El {
         rune::el()
@@ -499,6 +504,7 @@ fn run(
             let position = engine.0.GetCurrentTime();
             let next = Status {
                 loading: !ready,
+                has_frame: frames.as_ref().is_some_and(|frames| frames.count > 0),
                 playing: ready && !engine.0.IsPaused().as_bool() && !engine.0.IsEnded().as_bool(),
                 ended: engine.0.IsEnded().as_bool(),
                 muted: engine.0.GetMuted().as_bool(),

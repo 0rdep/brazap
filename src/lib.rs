@@ -21,6 +21,7 @@ pub mod ipc;
 pub(crate) mod links;
 pub mod logging;
 pub mod mcp;
+pub(crate) mod mcp_events;
 pub mod mcp_http;
 #[cfg(feature = "desktop")]
 pub mod media_convert;

@@ -1,5 +1,6 @@
-use super::{Command, State, view::*};
+use super::{Command, State, chat_actions::Change, view::*};
 use crate::{
+    chat::ChatAction,
     config::Config,
     ipc::Remote,
     model::{Chat, Message, Phase},
@@ -54,18 +55,6 @@ impl State {
         self.context_menu = None;
         self.media_menu = None;
     }
-    fn manage_chat(&mut self, name: &'static str, args: serde_json::Value) {
-        if self.busy {
-            return;
-        }
-        self.close_context_menu();
-        self.busy = true;
-        self.error = None;
-        if self.tx.send(Command::ManageChat(name, args)).is_err() {
-            self.busy = false;
-            self.error = Some("The local service stopped".into());
-        }
-    }
     fn copy_media(&mut self, message: Message) {
         self.close_context_menu();
         self.copy_generation = self.copy_generation.wrapping_add(1);
@@ -108,32 +97,32 @@ pub(super) fn item(
 }
 
 fn chat_items(s: &State, c: &Chat) -> El {
-    let enabled = !s.busy && s.snapshot.connection.phase == Phase::Connected;
+    let enabled = s.can_manage_chat(&c.jid);
     let mut body = col()
         .min_w(super::locale::scale(222.0))
         .gap(2.0)
         .padding(6.0);
     for (action, active, yes, no) in [
-        ("pin", c.pinned, "Pin chat", "Unpin chat"),
+        (ChatAction::Pin, c.pinned, "Pin chat", "Unpin chat"),
         (
-            "mute",
+            ChatAction::Mute,
             c.muted,
             "Mute notifications",
             "Unmute notifications",
         ),
-        ("archive", c.archived, "Archive chat", "Unarchive chat"),
+        (
+            ChatAction::Archive,
+            c.archived,
+            "Archive chat",
+            "Unarchive chat",
+        ),
     ] {
         let jid = c.jid.clone();
         body = body.child(item(
             if active { no } else { yes },
             enabled,
             false,
-            move |s, _| {
-                s.manage_chat(
-                    "chat_action",
-                    json!({"chat":jid,"action":action,"enabled":!active}),
-                )
-            },
+            move |s, _| s.manage_chat(&jid, Change::Setting(action, !active)),
         ));
     }
     let jid = c.jid.clone();
@@ -146,26 +135,7 @@ fn chat_items(s: &State, c: &Chat) -> El {
         },
         enabled,
         false,
-        move |s, _| {
-            if !unread && s.selected.as_deref() == Some(&jid) {
-                s.drafts.insert(jid.clone(), s.draft.text.clone());
-                s.selected = None;
-                s.snapshot.selected_chat = None;
-                s.snapshot.current_chat = None;
-                s.timeline.clear();
-                if s.forwarding.as_ref().is_none_or(|flow| !flow.sending) {
-                    s.forwarding = None;
-                }
-                s.stop_voice();
-                s.close_viewer();
-                s.update_viewing();
-                let _ = s.tx.send(Command::Deselect);
-            }
-            s.manage_chat(
-                if unread { "mark_read" } else { "mark_unread" },
-                json!({"chat":jid}),
-            );
-        },
+        move |s, _| s.manage_chat(&jid, Change::Unread(!unread)),
     ));
     let chat = c.clone();
     body.child(el().w_full().h(1.0).my(4.0).fill(BORDER))
@@ -483,7 +453,7 @@ pub(super) fn confirmation(s: &State) -> Option<El> {
                 .child(button("Cancel",|s,_|s.delete_chat=None))
                 .child(button("Delete chat",move |s,_|{
                     if s.attachments.is_some() || s.recording.is_some() {s.error=Some("Finish or discard attachments and recordings before deleting a chat.".into());return;}
-                    s.delete_chat=None;s.manage_chat("delete_chat",json!({"chat":chat.jid}));
+                    s.delete_chat=None;s.manage_chat(&chat.jid, Change::Delete);
                 }))))))
 }
 

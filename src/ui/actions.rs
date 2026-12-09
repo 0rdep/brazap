@@ -122,6 +122,7 @@ pub(super) fn unobstructed(s: &State) -> bool {
         && !s.details
         && !s.chat_search.open
         && !s.search.open
+        && !s.global_search.open
         && !s.attachments_open
         && s.attachments.is_none()
         && s.recording.is_none()

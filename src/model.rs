@@ -183,6 +183,14 @@ impl Chat {
     pub fn matches_jid(&self, jid: &str) -> bool {
         self.jid == jid || self.aliases.iter().any(|a| a == jid)
     }
+
+    pub(crate) fn list_order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .pinned
+            .cmp(&self.pinned)
+            .then_with(|| other.updated_at.cmp(&self.updated_at))
+            .then_with(|| self.jid.cmp(&other.jid))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

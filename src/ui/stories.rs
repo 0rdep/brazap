@@ -3,7 +3,7 @@ use crate::{
     assets::AssetRequest,
     model::{Message, StatusUpdate},
 };
-use rune::{Color, El, Icon, SurfaceFit, Tx, col, el, icon, row};
+use rune::{Color, El, Icon, Tx, col, el, icon, row};
 use rune_kit::glyphs;
 
 pub(super) const STATUS: Icon = Icon {
@@ -34,7 +34,7 @@ fn author(s: &State, sender: &str) -> String {
         .map_or_else(|| sender.to_owned(), |c| c.jid.clone())
 }
 
-fn authors(s: &State) -> Vec<StatusUpdate> {
+pub(super) fn authors(s: &State) -> Vec<StatusUpdate> {
     let mut rows: Vec<StatusUpdate> = Vec::new();
     for update in &s.snapshot.statuses {
         let key = author(s, &update.message.sender);
@@ -55,6 +55,14 @@ fn authors(s: &State) -> Vec<StatusUpdate> {
     rows
 }
 
+pub(super) fn status_name(message: &Message) -> String {
+    if message.from_me {
+        super::locale::tr("My status")
+    } else {
+        message.sender_name.clone()
+    }
+}
+
 impl State {
     pub(super) fn request_status_avatars(&mut self) {
         for status in authors(self) {
@@ -69,7 +77,6 @@ impl State {
 
     pub(super) fn open_story(&mut self, sender: &str) {
         self.draft.focused = false;
-        self.search.edit.focused = false;
         self.chat_search.edit.focused = false;
         let key = author(self, sender);
         let mut queue: Vec<_> = self
@@ -310,20 +317,30 @@ pub(super) fn list(s: &State, query: &str) -> El {
         .scroll(rune::ScrollSpec {
             stick_bottom: false,
         });
-    let query = query.to_lowercase();
-    let mut matches = 0;
-    for update in authors(s) {
+    let query = super::search::fold(query);
+    let mut updates = authors(s)
+        .into_iter()
+        .filter(|update| super::search::fold(&status_name(&update.message)).contains(&query))
+        .peekable();
+    if updates.peek().is_none() {
+        return list.child(
+            label(
+                super::locale::tr(if query.is_empty() {
+                    "No status updates yet"
+                } else {
+                    "No results"
+                }),
+                13.0,
+                MUTED,
+            )
+            .wrap()
+            .padding(12.0),
+        );
+    }
+    for update in updates {
         let m = &update.message;
         let sender = m.sender.clone();
-        let name = if m.from_me {
-            super::locale::tr("My status")
-        } else {
-            m.sender_name.clone()
-        };
-        if !query.is_empty() && !name.to_lowercase().contains(&query) {
-            continue;
-        }
-        matches += 1;
+        let name = status_name(m);
         list = list.child(
             row()
                 .key(format!("status-author-{sender}"))
@@ -356,20 +373,7 @@ pub(super) fn list(s: &State, query: &str) -> El {
                 ),
         );
     }
-    if matches > 0 {
-        list
-    } else {
-        let message = if query.is_empty() {
-            "No status updates yet"
-        } else {
-            "No results"
-        };
-        list.child(
-            label(super::locale::tr(message), 13.0, MUTED)
-                .wrap()
-                .padding(12.0),
-        )
-    }
+    list
 }
 
 /// The status pane: every kept status update as a group conversation, oldest
@@ -657,8 +661,9 @@ pub(super) fn poll(s: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     {
         player.toggle();
     }
-    let failed = if m.kind == "image" {
-        s.image_failures.contains_key(&image_key(&m))
+    let picture = (m.kind == "image").then(|| media::picture_state(s, &image_key(&m)));
+    let failed = if let Some(picture) = picture {
+        picture == media::PictureState::Unavailable
     } else if m.kind == "video" {
         s.video_error.is_some() || status.as_ref().is_some_and(|p| p.error.is_some())
     } else {
@@ -666,8 +671,11 @@ pub(super) fn poll(s: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             || status.as_ref().is_some_and(|p| p.error.is_some())
     };
     let ready = match m.kind.as_str() {
-        "image" => s.images.contains_key(&image_key(&m)),
-        "video" | "audio" => status
+        "image" => picture == Some(media::PictureState::Ready),
+        "video" => status
+            .as_ref()
+            .is_some_and(|p| p.has_frame && p.error.is_none()),
+        "audio" => status
             .as_ref()
             .is_some_and(|p| !p.loading && p.error.is_none()),
         _ => true,
@@ -792,26 +800,30 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         });
     match m.kind.as_str() {
         "image" => {
-            display = if let Some(image) = s.images.get(&image_key(m)) {
-                display.pixels_fit(image.pixels(), SurfaceFit::Fit)
-            } else {
-                display.child(label(
-                    super::locale::tr(if s.image_failures.contains_key(&image_key(m)) {
-                        "Status media is unavailable"
-                    } else {
-                        "Loading image…"
-                    }),
-                    14.0,
-                    MUTED,
-                ))
+            let (surface, state) = media::picture_surface(s, m, display);
+            display = match state {
+                media::PictureState::Ready => surface,
+                media::PictureState::Loading => {
+                    surface.child(media::viewer_notice("Loading image…", None))
+                }
+                media::PictureState::Unavailable => {
+                    let key = image_key(m);
+                    let error = s.image_failures.get(&key).and_then(|(_, e)| e.as_deref());
+                    surface.child(media::viewer_notice(
+                        error.unwrap_or("Status media is unavailable"),
+                        None,
+                    ))
+                }
             };
         }
         "video" => {
-            display = if let Some(player) = &s.video {
-                display.child(player.view())
-            } else {
-                display.child(label(super::locale::tr("Loading video…"), 14.0, MUTED))
-            };
+            let status = status.as_ref().cloned().unwrap_or_default();
+            display = media::video_surface(s, m, &status, display);
+            if let Some(error) = s.video_error.as_ref().or(status.error.as_ref()) {
+                display = display.child(media::viewer_notice(error, None));
+            } else if s.video.is_none() || status.loading {
+                display = display.child(media::viewer_notice("Loading video…", None));
+            }
         }
         "audio" => {
             display = display.child(super::audio::view(s, m, super::audio::TRANSCRIPT_WIDTH));
@@ -830,15 +842,6 @@ pub(super) fn viewer(s: &State) -> Option<El> {
                 .child(super::links::text(&m.text, 24.0).center());
         }
     }
-    let error = if m.kind == "image" {
-        s.image_failures
-            .get(&image_key(m))
-            .and_then(|(_, e)| e.as_ref())
-    } else {
-        s.video_error
-            .as_ref()
-            .or_else(|| status.as_ref().and_then(|p| p.error.as_ref()))
-    };
     let mut card = col()
         .w_full()
         .max_w(560.0)
@@ -884,7 +887,9 @@ pub(super) fn viewer(s: &State) -> Option<El> {
     if matches!(m.kind.as_str(), "image" | "video") && !m.text.is_empty() {
         card = card.child(super::links::text(&m.text, 14.0));
     }
-    if let Some(error) = error {
+    if m.kind == "audio"
+        && let Some(error) = status.as_ref().and_then(|p| p.error.as_ref())
+    {
         card = card.child(label(super::locale::tr(error), 12.0, MUTED).wrap());
     }
     if let Some(at) = m.deleted_at {

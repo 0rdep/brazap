@@ -39,11 +39,13 @@ use tokio::net::TcpListener;
 
 use crate::{
     mcp::{self, Scopes},
+    mcp_events,
     service::Service,
     storage::db_error,
 };
 
 mod approval;
+mod events;
 
 /// The default port of the local MCP HTTP listener.
 pub const DEFAULT_PORT: u16 = 3789;
@@ -125,8 +127,7 @@ pub async fn settings_changed() {
 ///
 /// Shape: `{ "pending": [{"id","name","write"}],
 /// "clients": [{"id","name","write","connected"}], "listener_error"?: string }`.
-/// `connected` is true while the listener is active and the client has a valid
-/// MCP session whose access token is still live.
+/// `connected` is true for a valid MCP session or active event stream.
 pub async fn clients_snapshot() -> Result<Value> {
     let Some(manager) = MANAGER.get() else {
         return Ok(json!({"pending":[],"clients":[]}));
@@ -156,12 +157,12 @@ pub async fn clients_snapshot() -> Result<Value> {
         .filter_map(|client| {
             let approved = client.approved?;
             let connected = listener_active
-                && sessions.values().any(|session| {
+                && (sessions.values().any(|session| {
                     session.client_id == client.id
                         && access
                             .get(&session.token_hash)
                             .is_some_and(|token| token.expires_at > now)
-                });
+                }) || manager.event_streams.has_client(access, &client.id, now));
             Some(json!({
                 "id": client.id,
                 "name": client.name,
@@ -368,6 +369,7 @@ pub async fn revoke(id: &str) -> Result<Value> {
         }
     }
     drop(state);
+    manager.changed.notify_waiters();
     manager.service.changed();
     Ok(json!({"id":id,"revoked":true}))
 }
@@ -378,6 +380,7 @@ struct Manager {
     port: u16,
     base_url: String,
     state: tokio::sync::Mutex<Inner>,
+    event_streams: events::Streams,
     changed: tokio::sync::Notify,
     active: AtomicBool,
     running: AtomicBool,
@@ -498,6 +501,7 @@ impl Manager {
                 ..Default::default()
             }),
             changed: tokio::sync::Notify::new(),
+            event_streams: events::Streams::default(),
             active: AtomicBool::new(false),
             running: AtomicBool::new(false),
         })
@@ -596,6 +600,7 @@ impl Manager {
 
     async fn deactivate(&self) {
         self.active.store(false, Ordering::SeqCst);
+        self.changed.notify_waiters();
         let now = now();
         {
             let mut state = self.state.lock().await;
@@ -727,7 +732,7 @@ async fn preflight(State(manager): State<Arc<Manager>>, headers: HeaderMap) -> R
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
         HeaderValue::from_static(
-            "authorization, content-type, mcp-session-id, mcp-protocol-version, last-event-id",
+            "authorization, content-type, mcp-session-id, mcp-protocol-version, mcp-method, mcp-name, last-event-id",
         ),
     );
     headers.insert(
@@ -806,13 +811,9 @@ async fn mcp_post(manager: &Arc<Manager>, headers: &HeaderMap, body: Bytes) -> R
             "MCP requests must be JSON",
         );
     }
-    if let Some(version) = headers
+    let version = headers
         .get("mcp-protocol-version")
-        .and_then(|value| value.to_str().ok())
-        && !mcp::SUPPORTED_PROTOCOLS.contains(&version)
-    {
-        return text_response(StatusCode::BAD_REQUEST, "Unsupported MCP-Protocol-Version");
-    }
+        .and_then(|value| value.to_str().ok());
     let token = match authenticate(manager, headers).await {
         Ok(token) => token,
         Err(response) => return response,
@@ -851,16 +852,10 @@ async fn mcp_post(manager: &Arc<Manager>, headers: &HeaderMap, body: Bytes) -> R
         );
     }
 
-    // Discovery is deliberately stateless: a newer client may probe before it
-    // chooses between the modern stateless era and `initialize`. The answer
-    // lists only initialize-based revisions, so the client falls back.
-    if method == "server/discover" {
-        let mut session = mcp::Session::http(token.scopes);
-        let reply = mcp::handle(&manager.service, request, &mut session).await;
-        return match reply {
-            Some(reply) => json_response(StatusCode::OK, reply),
-            None => accepted(),
-        };
+    if version.is_some_and(|version| !mcp::SUPPORTED_PROTOCOLS.contains(&version))
+        || request["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"].is_string()
+    {
+        return modern_request(manager, headers, request, token).await;
     }
 
     if method == "initialize" {
@@ -936,6 +931,95 @@ async fn mcp_post(manager: &Arc<Manager>, headers: &HeaderMap, body: Bytes) -> R
     }
 }
 
+async fn modern_request(
+    manager: &Arc<Manager>,
+    headers: &HeaderMap,
+    request: Value,
+    token: AuthToken,
+) -> Response {
+    let id = &request["id"];
+    let method = request["method"].as_str().unwrap_or_default();
+    if request["jsonrpc"] != "2.0" || !(id.is_string() || id.is_i64() || id.is_u64()) {
+        return rpc_error(
+            StatusCode::BAD_REQUEST,
+            &Value::Null,
+            -32600,
+            "Invalid request",
+        );
+    }
+    let params = &request["params"];
+    let meta = &params["_meta"];
+    let field = |name| headers.get(name).and_then(|value| value.to_str().ok());
+    let version = field("mcp-protocol-version");
+    let name = match method {
+        "tools/call" | "events/stream" => params["name"].as_str(),
+        "resources/read" => params["uri"].as_str(),
+        "prompts/get" => params["name"].as_str(),
+        _ => None,
+    };
+    if version.is_none()
+        || version != meta["io.modelcontextprotocol/protocolVersion"].as_str()
+        || field("mcp-method") != Some(method)
+        || name.is_some_and(|name| field("mcp-name") != Some(name))
+    {
+        return rpc_error(
+            StatusCode::BAD_REQUEST,
+            id,
+            -32020,
+            "MCP headers do not match request metadata",
+        );
+    }
+    if version != Some(mcp::MODERN_PROTOCOL) {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "jsonrpc":"2.0","id":id,"error":{
+                    "code":-32022,"message":"Unsupported protocol version",
+                    "data":{"supported":[mcp::MODERN_PROTOCOL],"requested":version}
+                }
+            }),
+        );
+    }
+    let result = match method {
+        "server/discover" => json!({
+            "supportedVersions": [mcp::MODERN_PROTOCOL],
+            "capabilities": {
+                "tools": {},
+                "extensions": { (mcp_events::EXTENSION): {} }
+            },
+            "_meta": {"io.modelcontextprotocol/serverInfo": {
+                "name": "brazap", "version": env!("CARGO_PKG_VERSION")
+            }},
+            "instructions": if manager.service.config.demo {
+                "Offline demo profile. No WhatsApp connection exists."
+            } else {
+                "Use exact chat JIDs from list_chats. Text and attachment sends deliver real WhatsApp messages."
+            }
+        }),
+        "events/list" => events::catalog(),
+        "events/stream" => return events::open(manager, headers, id, params, token).await,
+        "ping" | "tools/list" | "tools/call" => {
+            let mut session = mcp::Session::stateless(token.scopes);
+            return match mcp::handle(&manager.service, request, &mut session).await {
+                Some(reply) => json_response(StatusCode::OK, reply),
+                None => accepted(),
+            };
+        }
+        _ => return rpc_error(StatusCode::OK, id, -32601, "Method not found"),
+    };
+    json_response(
+        StatusCode::OK,
+        json!({"jsonrpc":"2.0","id":id,"result":result}),
+    )
+}
+
+fn rpc_error(status: StatusCode, id: &Value, code: i32, message: &str) -> Response {
+    json_response(
+        status,
+        json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}),
+    )
+}
+
 async fn mcp_delete(manager: &Arc<Manager>, headers: &HeaderMap) -> Response {
     if !active(manager) {
         return service_unavailable();
@@ -1006,6 +1090,7 @@ async fn authenticate(manager: &Arc<Manager>, headers: &HeaderMap) -> Result<Aut
         hash,
         client_id: record.client_id,
         scopes,
+        expires_at: record.expires_at,
     })
 }
 
@@ -1013,6 +1098,7 @@ struct AuthToken {
     hash: String,
     client_id: String,
     scopes: Scopes,
+    expires_at: i64,
 }
 
 async fn register(
@@ -2007,6 +2093,7 @@ async fn revoke_token_inner(manager: &Arc<Manager>, headers: &HeaderMap, body: B
             .retain(|_, session| session.token_hash != hash);
     }
     drop(state);
+    manager.changed.notify_waiters();
     manager.service.changed();
     ok_empty_response()
 }

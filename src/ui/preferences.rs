@@ -89,6 +89,7 @@ pub(super) struct Panel {
 }
 impl State {
     pub(super) fn open_preferences(&mut self) {
+        self.close_search();
         self.preferences.open = true;
         self.chat_filter_open = false;
         self.preferences.speech_delete = None;
@@ -142,6 +143,7 @@ impl State {
         self.phone_mode = false;
         self.startup_error = None;
         self.error = None;
+        self.chat_actions.clear();
         self.snapshot = crate::model::Snapshot {
             settings: self.preferences.value.clone(),
             ..Default::default()

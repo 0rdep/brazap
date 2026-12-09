@@ -34,6 +34,7 @@ pub struct StoredMessage {
     pub encoded: Vec<u8>,
     pub name: String,
     pub metadata: String,
+    pub(crate) publish_incoming: bool,
 }
 
 #[derive(QueryableByName)]
@@ -241,6 +242,8 @@ impl Archive {
                     .map_err(db_error)?;
                 conn.batch_execute(include_str!("../migrations/029_sticker_sounds.sql"))
                     .map_err(db_error)?;
+                conn.batch_execute(include_str!("../migrations/030_mcp_events.sql"))
+                    .map_err(db_error)?;
                 crate::transcription::upgrade_schema(conn)
             })
             .await?;
@@ -252,6 +255,15 @@ impl Archive {
     }
 
     pub async fn store_messages(&self, rows: Vec<StoredMessage>, live: bool) -> Result<()> {
+        self.store_message_batch(rows, live).await?;
+        Ok(())
+    }
+
+    pub(crate) async fn store_message_batch(
+        &self,
+        rows: Vec<StoredMessage>,
+        live: bool,
+    ) -> Result<bool> {
         let account = self.account;
         let identities = self.identities().await?;
         let rows: Vec<_> = rows
@@ -263,8 +275,9 @@ impl Archive {
                 (row, aliases, senders)
             })
             .collect();
-        self.sql().run(move |conn| {
+        let published = self.sql().run(move |conn| {
             conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                let mut published = false;
                 for (row,aliases,senders) in rows {
                     let mut m = row.view;
                     let fresh_outgoing=m.from_me && m.status=="sending" && row.metadata=="{}";
@@ -298,6 +311,10 @@ impl Archive {
                         forget_view_once_media(conn, account as i64, &aliases, &senders, &m.id)?;
                     }
                     if !m.visible() {continue;}
+                    if row.publish_incoming && existed.count == 0 && live && !m.from_me {
+                        crate::mcp_events::record(conn, account as i64, &m)?;
+                        published = true;
+                    }
                     // Search and the chat preview use the latest edit, if one arrived first.
                     crate::edits::overlay(conn, account as i64, &mut m, &aliases, &senders)?;
                     index_message(conn, account as i64, &m)?;
@@ -310,10 +327,13 @@ impl Archive {
                     ).bind::<BigInt,_>(account as i64).bind::<Text,_>(&m.chat).bind::<Text,_>(row.name)
                         .bind::<Text,_>(preview).bind::<BigInt,_>(m.timestamp).bind::<BigInt,_>(unread).execute(conn)?;
                 }
-                Ok(())
+                if published {
+                    crate::mcp_events::prune(conn)?;
+                }
+                Ok(published)
             }).map_err(db_error)
         }).await?;
-        Ok(())
+        Ok(published)
     }
 
     pub async fn chats(&self) -> Result<Vec<Chat>> {
@@ -755,6 +775,7 @@ pub fn project_message(
         encoded: message.encode_to_vec(),
         name,
         metadata,
+        publish_incoming: false,
     }
 }
 

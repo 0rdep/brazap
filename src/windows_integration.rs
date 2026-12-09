@@ -9,7 +9,7 @@ use windows::{
     Data::Xml::Dom::XmlDocument,
     UI::Notifications::{ToastNotification, ToastNotificationManager},
     Win32::{
-        Foundation::{HINSTANCE, HWND, LPARAM, PROPERTYKEY, WPARAM},
+        Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, PROPERTYKEY, WPARAM},
         Graphics::Gdi::{CreateBitmap, DeleteObject},
         System::{
             Com::{
@@ -25,13 +25,17 @@ use windows::{
             WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
         },
         UI::{
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
             Shell::{
-                IShellLinkW, ITaskbarList3, PropertiesSystem::IPropertyStore,
-                SetCurrentProcessExplicitAppUserModelID, ShellLink, TaskbarList,
+                DefSubclassProc, IShellLinkW, ITaskbarList3, PropertiesSystem::IPropertyStore,
+                RemoveWindowSubclass, SetCurrentProcessExplicitAppUserModelID, SetWindowSubclass,
+                ShellLink, TaskbarList,
             },
             WindowsAndMessaging::{
-                CreateIconIndirect, HICON, ICONINFO, IMAGE_ICON, LR_SHARED, LoadImageW,
-                SendMessageW, WM_SETICON,
+                CreateIconIndirect, DestroyIcon, HICON, ICON_BIG, ICON_SMALL, ICON_SMALL2,
+                ICONINFO, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW, SM_CXICON, SM_CXSMICON,
+                SM_CYICON, SM_CYSMICON, SendMessageW, WM_DPICHANGED, WM_GETICON, WM_NCDESTROY,
+                WM_SETICON,
             },
         },
     },
@@ -126,47 +130,106 @@ pub fn notify(title: String, preview: String, chat: String, sound: bool) {
 pub fn set_window_icon(window: &rune::WindowHandle) {
     let _ = window.with_raw_handle(|handle| {
         if let rune::raw_window_handle::RawWindowHandle::Win32(handle) = handle.as_raw() {
-            // Shared resource icons are owned by the module, and live as long as the process.
+            let hwnd = HWND(handle.hwnd.get() as *mut _);
             unsafe {
-                let Ok(module) = GetModuleHandleW(None) else {
-                    return;
-                };
-                for (kind, size) in [(0usize, 32), (1, 64)] {
-                    if let Ok(icon) = LoadImageW(
-                        Some(HINSTANCE(module.0)),
-                        PCWSTR(1usize as *const u16),
-                        IMAGE_ICON,
-                        size,
-                        size,
-                        LR_SHARED,
-                    ) {
-                        SendMessageW(
-                            HWND(handle.hwnd.get() as *mut _),
-                            WM_SETICON,
-                            Some(WPARAM(kind)),
-                            Some(LPARAM(icon.0 as isize)),
-                        );
-                    }
-                }
+                let _ = SetWindowSubclass(hwnd, Some(window_icon_proc), 0, 0);
             }
+            apply_window_icons(hwnd);
         }
     });
 }
 
 thread_local! {
     static TASKBAR: std::cell::RefCell<Option<ITaskbarList3>> = const { std::cell::RefCell::new(None) };
-    // Badge icons are tiny and few, so they are kept for the life of the process.
-    static BADGES: std::cell::RefCell<std::collections::HashMap<String, HICON>> = Default::default();
+    // WM_GETICON lends these handles to Windows; keep them for the life of the process.
+    static WINDOW_ICONS: std::cell::RefCell<std::collections::HashMap<(i32, i32), HICON>> = Default::default();
 }
 
-fn badge_icon(count: u32) -> Option<HICON> {
-    let label = crate::badge::label(count);
-    if let Some(icon) = BADGES.with_borrow(|icons| icons.get(&label).copied()) {
-        return Some(icon);
+fn window_icon(kind: u32, dpi: u32) -> Option<HICON> {
+    let (x, y) = match kind {
+        ICON_BIG => (SM_CXICON, SM_CYICON),
+        ICON_SMALL | ICON_SMALL2 => (SM_CXSMICON, SM_CYSMICON),
+        _ => return None,
+    };
+    unsafe {
+        let size = (
+            GetSystemMetricsForDpi(x, dpi),
+            GetSystemMetricsForDpi(y, dpi),
+        );
+        if size.0 <= 0 || size.1 <= 0 {
+            return None;
+        }
+        WINDOW_ICONS.with_borrow_mut(|icons| {
+            if let Some(icon) = icons.get(&size) {
+                return Some(*icon);
+            }
+            let module = GetModuleHandleW(None).ok()?;
+            // LR_SHARED can return a cached icon with the same name at a different size.
+            let icon = LoadImageW(
+                Some(HINSTANCE(module.0)),
+                PCWSTR(1usize as *const u16),
+                IMAGE_ICON,
+                size.0,
+                size.1,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()?;
+            let icon = HICON(icon.0);
+            icons.insert(size, icon);
+            Some(icon)
+        })
     }
-    let size = crate::badge::SIZE as i32;
+}
+
+fn apply_window_icons(hwnd: HWND) {
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    for kind in [ICON_SMALL, ICON_BIG] {
+        if let Some(icon) = window_icon(kind, dpi) {
+            unsafe {
+                SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(kind as usize)),
+                    Some(LPARAM(icon.0 as isize)),
+                );
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn window_icon_proc(
+    hwnd: HWND,
+    message: u32,
+    kind: WPARAM,
+    parameter: LPARAM,
+    id: usize,
+    _: usize,
+) -> LRESULT {
+    // The subclass runs on the window thread and doesn't retain window-specific pointers.
+    unsafe {
+        if message == WM_GETICON {
+            let dpi = u32::try_from(parameter.0)
+                .ok()
+                .filter(|dpi| (96..=960).contains(dpi))
+                .unwrap_or_else(|| GetDpiForWindow(hwnd).max(96));
+            if let Some(icon) = window_icon(kind.0 as u32, dpi) {
+                return LRESULT(icon.0 as isize);
+            }
+        }
+        if message == WM_NCDESTROY {
+            let _ = RemoveWindowSubclass(hwnd, Some(window_icon_proc), id);
+        }
+        let result = DefSubclassProc(hwnd, message, kind, parameter);
+        if message == WM_DPICHANGED {
+            apply_window_icons(hwnd);
+        }
+        result
+    }
+}
+
+fn badge_icon(count: u32, size: u32) -> Option<HICON> {
     // 32-bit bitmaps hold premultiplied BGRA; the mask is ignored when the colors carry alpha.
-    let bgra = crate::badge::render(count)
+    let bgra = crate::badge::render_scaled(count, size)
         .chunks_exact(4)
         .flat_map(|p| {
             let alpha = u16::from(p[3]);
@@ -175,6 +238,7 @@ fn badge_icon(count: u32) -> Option<HICON> {
         })
         .collect::<Vec<u8>>();
     unsafe {
+        let size = size as i32;
         let color = CreateBitmap(size, size, 1, 32, Some(bgra.as_ptr().cast()));
         let mask = CreateBitmap(size, size, 1, 1, None);
         let info = ICONINFO {
@@ -187,9 +251,6 @@ fn badge_icon(count: u32) -> Option<HICON> {
         let icon = CreateIconIndirect(&info).ok();
         let _ = DeleteObject(color.into());
         let _ = DeleteObject(mask.into());
-        if let Some(icon) = icon {
-            BADGES.with_borrow_mut(|icons| icons.insert(label, icon));
-        }
         icon
     }
 }
@@ -204,10 +265,10 @@ pub fn set_unread_badge(window: &rune::WindowHandle, count: u32, description: &s
             };
             let hwnd = HWND(handle.hwnd.get() as *mut _);
             unsafe {
-                // The window thread is normally an apartment already; a mismatch is harmless.
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                 let Some(taskbar) = TASKBAR.with_borrow_mut(|cached| {
                     if cached.is_none() {
+                        // The window thread is normally an apartment already; a mismatch is harmless.
+                        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
                         let list: ITaskbarList3 =
                             CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok()?;
                         list.HrInit().ok()?;
@@ -222,12 +283,17 @@ pub fn set_unread_badge(window: &rune::WindowHandle, count: u32, description: &s
                         .SetOverlayIcon(hwnd, HICON::default(), PCWSTR::null())
                         .is_ok();
                 }
-                let Some(icon) = badge_icon(count) else {
+                let dpi = GetDpiForWindow(hwnd).max(96);
+                let size = ((16 * dpi + 48) / 96).clamp(16, 96);
+                let Some(icon) = badge_icon(count, size) else {
                     return false;
                 };
-                taskbar
+                let applied = taskbar
                     .SetOverlayIcon(hwnd, icon, &HSTRING::from(description))
-                    .is_ok()
+                    .is_ok();
+                // The taskbar owns a copy of the overlay.
+                let _ = DestroyIcon(icon);
+                applied
             }
         })
         .unwrap_or(false)

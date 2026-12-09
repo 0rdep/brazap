@@ -63,21 +63,23 @@ fn main() {
     // The artwork's landscape canvas includes a wide glow. Fit the square mark,
     // not that canvas, into Windows' tiny icon slots without stretching it.
     let source = logo.crop_imm(318, 64, 894, 894);
-    let frames: Vec<_> = [16, 24, 32, 48, 64, 128, 256]
-        .into_iter()
-        .map(|size| {
-            let pixels = source.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
-            let mut png = std::io::Cursor::new(Vec::new());
-            pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
-            image::codecs::ico::IcoFrame::with_encoded(
-                png.into_inner(),
-                size,
-                size,
-                image::ExtendedColorType::Rgba8,
-            )
-            .unwrap()
-        })
-        .collect();
+    let frames: Vec<_> = [
+        16, 20, 24, 28, 32, 36, 40, 48, 56, 64, 72, 80, 96, 112, 128, 256,
+    ]
+    .into_iter()
+    .map(|size| {
+        let pixels = source.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
+        let mut png = std::io::Cursor::new(Vec::new());
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        image::codecs::ico::IcoFrame::with_encoded(
+            png.into_inner(),
+            size,
+            size,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap()
+    })
+    .collect();
     image::codecs::ico::IcoEncoder::new(fs::File::create(out.join("brazap.ico")).unwrap())
         .encode_images(&frames)
         .expect("Encode the Windows icon");

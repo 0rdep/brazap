@@ -2,7 +2,7 @@ use std::{
     io::Read,
     path::Path,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -96,6 +96,7 @@ pub struct Service {
     pub archive: Archive,
     pub(crate) config: Config,
     pub(crate) settings: RwLock<crate::settings::Settings>,
+    pub(crate) mcp_events_changed: Notify,
     pub(crate) updates: RwLock<crate::updates::UpdateState>,
     pub(crate) update_lock: Mutex<()>,
     pub(crate) update_channel_changed: Arc<Notify>,
@@ -188,6 +189,7 @@ impl Service {
             send_order: Default::default(),
             config: config.clone(),
             settings: RwLock::new(settings),
+            mcp_events_changed: Notify::new(),
             updates: RwLock::new(updates),
             update_lock: Mutex::new(()),
             update_channel_changed: Default::default(),
@@ -310,6 +312,7 @@ impl Service {
             let hooks = Persistence {
                 archive: self.archive.clone(),
                 revision: self.revision.clone(),
+                service: weak.clone(),
             };
             let mut sync = whatsapp_rust::wacore::store::device::default_history_sync_config();
             sync.full_sync_days_limit = Some(365);
@@ -1022,9 +1025,7 @@ impl Service {
                 // The durability hook already committed hook-fed batches; store
                 // only event-only ones (newsletters, recoveries that bypass it).
                 if !batch.hook_committed {
-                    self.archive
-                        .store_messages(project_inbound(&batch.messages), true)
-                        .await?;
+                    self.store_inbound(&batch.messages).await?;
                 }
                 let mut viewed = std::collections::HashSet::new();
                 for inbound in batch.messages.iter() {
@@ -1066,7 +1067,7 @@ impl Service {
                 let info = &event.info;
                 let (chat, group) = conversation(&info.source);
                 let name = chat_name(info, group);
-                let row = project_message(
+                let mut row = project_message(
                     chat,
                     info.source.sender.to_string(),
                     info.id.to_string(),
@@ -1076,8 +1077,11 @@ impl Service {
                     name,
                     serde_json::to_string(&**info).unwrap_or_default(),
                 );
+                row.publish_incoming = self.mcp_enabled().await && self.is_fresh_incoming(info);
                 let view = row.view.clone();
-                self.archive.store_messages(vec![row], true).await?;
+                if self.archive.store_message_batch(vec![row], true).await? {
+                    self.mcp_events_changed.notify_waiters();
+                }
                 if !info.source.is_from_me && self.desktop_viewing(&view.chat).await {
                     if let Err(error) = self.mark_chat_read(view.chat.clone()).await {
                         log::warn!("Could not mark the visible conversation read: {error}");
@@ -1356,6 +1360,7 @@ impl Service {
                                 .timestamp_millis(),
                         )
                         .await?;
+                    self.mcp_events_changed.notify_waiters();
                     if locked {
                         if let Some(call) = self.live_call().await.filter(|call| !call.ended()) {
                             if self.archive.identities().await?.is_locked(&call.chat) {
@@ -2393,6 +2398,7 @@ impl Service {
     pub async fn shutdown(&self) {
         self.stop_calls().await;
         self.stopping.store(true, Ordering::Relaxed);
+        self.mcp_events_changed.notify_waiters();
         self.history_prefetch.wake();
         if let Some(client) = self.client.read().await.clone() {
             let report = client.shutdown().await;
@@ -2499,18 +2505,50 @@ fn project_inbound(batch: &[InboundMessage]) -> Vec<StoredMessage> {
         .collect()
 }
 
+impl Service {
+    fn is_fresh_incoming(&self, info: &whatsapp_rust::types::message::MessageInfo) -> bool {
+        use whatsapp_rust::wacore_binary::JidExt;
+        let timestamp = info.timestamp.timestamp();
+        let now = now();
+        !info.source.is_from_me
+            && !info.is_offline
+            && info.unavailable_request_id.is_none()
+            && timestamp >= self.connected_at.load(Ordering::Acquire) as i64
+            && (now - 120..=now + 30).contains(&timestamp)
+            && !info.source.chat.is_status_broadcast()
+    }
+
+    async fn store_inbound(&self, batch: &[InboundMessage]) -> Result<()> {
+        let mut rows = project_inbound(batch);
+        if self.mcp_enabled().await {
+            for (row, inbound) in rows.iter_mut().zip(batch) {
+                row.publish_incoming = self.is_fresh_incoming(&inbound.info);
+            }
+        }
+        if self.archive.store_message_batch(rows, true).await? {
+            self.mcp_events_changed.notify_waiters();
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct Persistence {
     archive: Archive,
     revision: Arc<AtomicU64>,
+    service: Weak<Service>,
 }
 
 #[async_trait::async_trait]
 impl InboundDurabilityHook for Persistence {
     async fn on_messages(&self, _client: Arc<Client>, batch: &[InboundMessage]) -> Result<()> {
-        self.archive
-            .store_messages(project_inbound(batch), true)
-            .await?;
+        if let Some(service) = self.service.upgrade() {
+            service.store_inbound(batch).await?;
+        } else {
+            self.archive
+                .store_messages(project_inbound(batch), true)
+                .await?;
+        }
         self.revision.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }

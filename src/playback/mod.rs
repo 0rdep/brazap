@@ -10,6 +10,7 @@ pub(crate) use voice::prepare as prepare_audio;
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
 pub(crate) struct Status {
     pub loading: bool,
+    pub has_frame: bool,
     pub playing: bool,
     pub ended: bool,
     pub muted: bool,
@@ -74,6 +75,7 @@ impl Player {
         let state = self.clip.state();
         Status {
             loading: matches!(state, rune::PlayerState::Loading),
+            has_frame: self.clip.presented_time().is_some(),
             playing: self.clip.is_playing(),
             ended: matches!(state, rune::PlayerState::Ended),
             muted: self.clip.muted(),

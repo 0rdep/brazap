@@ -517,27 +517,41 @@ pub(super) fn menu(s: &State) -> Vec<El> {
 }
 
 pub(super) fn viewer(s: &State) -> Option<El> {
-    let m = s.viewer.as_ref()?;
-    if m.kind == "video" {
-        return Some(video_viewer(s, m));
-    }
-    let key = AssetRequest::Image {
-        chat: m.chat.clone(),
-        sender: m.sender.clone(),
-        id: m.id.clone(),
-    }
-    .key();
-    let image = s.images.get(&key).filter(|image| image.error().is_none());
-    let save = m.clone();
+    let message = s.viewer.as_ref()?;
+    let (name, save, media) = if message.kind == "video" {
+        ("Video preview", "Download video", video_viewer(s, message))
+    } else {
+        ("Image preview", "Save original", picture_viewer(s, message))
+    };
+    let header = viewer_header(s, message, name, save);
+    let content = col()
+        .w_full()
+        .h_full()
+        .padding(16.0)
+        .gap(12.0)
+        .child(header);
+    Some(viewer_shell(s, message, name, content.child(media)))
+}
+
+fn viewer_header(s: &State, message: &Message, name: &str, save_label: &str) -> El {
+    let save = message.clone();
     let mut header = row()
+        .key("media-viewer-header")
         .gap(10.0)
         .center_y()
-        .child(title(super::locale::tr("Image preview"), 16.0))
+        .child(title(
+            super::locale::tr(if message.kind == "video" {
+                "Video"
+            } else {
+                name
+            }),
+            16.0,
+        ))
         .child(el().grow(1.0));
     // An album's photos and videos are browsed in place: ←/→ or these buttons.
-    let items = album_items(s, m);
+    let items = album_items(s, message);
     if items.len() > 1
-        && let Some(at) = items.iter().position(|item| item.id == m.id)
+        && let Some(at) = items.iter().position(|item| item.id == message.id)
     {
         header = header
             .child(icon_button(&PREVIOUS, "Previous · ←", |s, _| {
@@ -548,72 +562,91 @@ pub(super) fn viewer(s: &State) -> Option<El> {
                 s.step_viewer(true);
             }));
     }
-    let mut content = col()
-        .w_full()
-        .h_full()
-        .padding(16.0)
-        .gap(12.0)
-        .on_press(|_: &mut State| {})
-        .child(
-            header
-                .child(icon_button(&DOWNLOAD, "Save original", move |s, tx| {
-                    save_file(s, tx, save.clone())
-                }))
-                .child(icon_button(
-                    &glyphs::CLOSE,
-                    "Close preview · Escape",
-                    |s, _| s.close_viewer(),
-                )),
-        );
-    let target = m.clone();
+    header
+        .child(icon_button(&DOWNLOAD, save_label, move |s, tx| {
+            save_file(s, tx, save.clone())
+        }))
+        .child(icon_button(
+            &glyphs::CLOSE,
+            "Close preview · Escape",
+            |s, _| s.close_viewer(),
+        ))
+}
+
+pub(super) fn image_request(message: &Message) -> AssetRequest {
+    AssetRequest::Image {
+        chat: message.chat.clone(),
+        sender: message.sender.clone(),
+        id: message.id.clone(),
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum PictureState {
+    #[default]
+    Loading,
+    Ready,
+    Unavailable,
+}
+
+fn asset_pixels<'a>(s: &'a State, key: &str) -> Option<&'a rune::Pixels> {
+    s.animations
+        .pixels(key)
+        .or_else(|| s.images.get(key).map(rune::Image::pixels))
+}
+
+pub(super) fn picture_state(s: &State, key: &str) -> PictureState {
+    if asset_pixels(s, key).is_some_and(|pixels| {
+        let (width, height) = pixels.size();
+        width > 0 && height > 0
+    }) {
+        PictureState::Ready
+    } else if s.image_failures.contains_key(key)
+        || s.images
+            .get(key)
+            .is_some_and(|image| image.error().is_some())
+    {
+        PictureState::Unavailable
+    } else {
+        PictureState::Loading
+    }
+}
+
+pub(super) fn poll_picture(s: &mut State) -> bool {
+    let Some(message) = s.viewer.as_ref().filter(|message| message.kind != "video") else {
+        return false;
+    };
+    let state = picture_state(s, &image_request(message).key());
+    if state == s.viewer_picture {
+        return false;
+    }
+    s.viewer_picture = state;
+    true
+}
+
+fn picture_viewer(s: &State, message: &Message) -> El {
+    let target = message.clone();
     let display = el()
+        .key("media-picture-display")
         .grow(1.0)
         .min_h(0.0)
         .w_full()
         .center()
+        .fill(rune::Color::BLACK)
         .on_secondary_press(move |s: &mut State, p, _| s.message_menu(target.clone(), p));
-    let pixels = s
-        .animations
-        .pixels(&key)
-        .or_else(|| image.map(|image| image.pixels()));
-    content = content.child(if let Some(pixels) = pixels {
-        zoomable(s, pixels, display)
-    } else {
-        display.child(label(super::locale::tr("Loading image…"), 14.0, MUTED))
-    });
-    if let Some((_, Some(error))) = s.image_failures.get(&key) {
-        let retry = m.clone();
-        content = content
-            .child(label(super::locale::tr(error), 12.0, INK).wrap())
-            .child(button("Retry image", move |s, _| {
-                s.open_image(retry.clone())
-            }));
-    } else if s.image_pending.contains(&key) {
-        content =
-            content.child(label(super::locale::tr("Loading full image…"), 11.0, MUTED).center());
+    let (display, state) = zoomable(s, message, display);
+    match state {
+        PictureState::Ready => display,
+        PictureState::Loading => display.child(viewer_notice("Loading full image…", None)),
+        PictureState::Unavailable => {
+            let key = image_request(message).key();
+            let error = s.image_failures.get(&key).and_then(|(_, e)| e.as_deref());
+            display.child(viewer_notice(
+                error.unwrap_or("Preview unavailable"),
+                Some((message.clone(), "Retry image")),
+            ))
+        }
     }
-    let extra = if s
-        .image_failures
-        .get(&key)
-        .is_some_and(|(_, error)| error.is_some())
-    {
-        100.0
-    } else if s.image_pending.contains(&key) {
-        24.0
-    } else {
-        0.0
-    };
-    Some(viewer_shell(
-        s,
-        "image-viewer",
-        "Image preview",
-        content,
-        s.image_sizes
-            .get(&key)
-            .copied()
-            .or_else(|| image.and_then(|i| i.size())),
-        80.0 + extra,
-    ))
 }
 
 /// The image viewer's zoom: the wheel or a pinch zooms about the pointer, a drag pans
@@ -663,7 +696,7 @@ impl Zoom {
     }
 }
 
-fn zoomable(s: &State, pixels: &rune::Pixels, display: El) -> El {
+fn zoomable(s: &State, message: &Message, display: El) -> (El, PictureState) {
     let zoom = s.viewer_zoom;
     let zoomed = zoom.scale > 1.001;
     let mut display = display
@@ -703,22 +736,49 @@ fn zoomable(s: &State, pixels: &rune::Pixels, display: El) -> El {
                 zoom.clamp();
             });
     }
-    display.child(
-        el().w_full()
-            .h_full()
-            .pixels_fit(pixels, SurfaceFit::Fit)
-            .scale(zoom.scale)
-            .offset(zoom.pan[0], zoom.pan[1])
-            .motion(rune::tok::motion::SNAPPY),
-    )
+    let picture = el()
+        .key("media-picture")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .animated_changes()
+        .transition(rune::Transition::identity())
+        .scale(zoom.scale)
+        .offset(zoom.pan[0], zoom.pan[1])
+        .motion(rune::tok::motion::SNAPPY);
+    let (picture, state) = picture_surface(s, message, picture);
+    (display.child(picture), state)
+}
+
+pub(super) fn picture_surface(s: &State, message: &Message, mut display: El) -> (El, PictureState) {
+    let key = image_request(message).key();
+    let state = picture_state(s, &key);
+    if state != PictureState::Ready
+        && let Some(poster) = asset_pixels(s, &thumbnail_key(message))
+    {
+        display = display.pixels_fit(poster, SurfaceFit::Fit);
+    }
+    if let Some(pixels) = asset_pixels(s, &key) {
+        // Pending pixels paint nothing. Keep the decoded image in the same
+        // slot and leave the thumbnail underneath until that slot is ready.
+        display = display.child(
+            el().key("media-original")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .transition(rune::Transition::identity())
+                .pixels_fit(pixels, SurfaceFit::Fit),
+        );
+    }
+    (display, state)
 }
 
 fn video_viewer(s: &State, message: &Message) -> El {
     let status = s.video.as_ref().map(|v| v.status()).unwrap_or_default();
     let error = s.video_error.as_ref().or(status.error.as_ref());
-    let save = message.clone();
     let target = message.clone();
     let mut display = el()
+        .key("media-video-display")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
@@ -734,30 +794,18 @@ fn video_viewer(s: &State, message: &Message) -> El {
             }
         })
         .on_secondary_press(move |s: &mut State, p, _| s.message_menu(target.clone(), p));
-    if let Some(video) = &s.video {
-        display = display.child(video.view());
-    } else if let Some(poster) = s.images.get(&thumbnail_key(message)) {
-        display = display.pixels_fit(poster.pixels(), SurfaceFit::Fit);
-    }
-    if s.video.is_none() || status.loading {
-        display = display.child(
-            label(
-                super::locale::tr(
-                    &(if error.is_some() {
-                        "Video unavailable"
-                    } else if s.video.is_none() {
-                        "Preparing video…"
-                    } else {
-                        "Loading video…"
-                    }),
-                ),
-                14.0,
-                INK,
-            )
-            .padding(14.0)
-            .radius(10.0)
-            .fill(rune::Color::BLACK.alpha(0.7)),
-        );
+    display = video_surface(s, message, &status, display);
+    if let Some(error) = error {
+        display = display.child(viewer_notice(error, Some((message.clone(), "Retry video"))));
+    } else if !status.has_frame {
+        display = display.child(viewer_notice(
+            if s.video.is_none() {
+                "Preparing video…"
+            } else {
+                "Loading video…"
+            },
+            None,
+        ));
     }
     let progress = status
         .duration
@@ -787,27 +835,12 @@ fn video_viewer(s: &State, message: &Message) -> El {
                 .fill(rune::Color::WHITE.alpha(0.12))
                 .child(el().w_frac(progress).h(4.0).radius(2.0).fill(MINT)),
         );
-    let mut content = col()
+    col()
+        .key("media-video-body")
         .w_full()
-        .h_full()
-        .padding(16.0)
+        .grow(1.0)
+        .min_h(0.0)
         .gap(12.0)
-        .on_press(|_: &mut State| {})
-        .child(
-            row()
-                .gap(10.0)
-                .center_y()
-                .child(title(super::locale::tr("Video"), 16.0))
-                .child(el().grow(1.0))
-                .child(icon_button(&DOWNLOAD, "Download video", move |s, tx| {
-                    save_file(s, tx, save.clone())
-                }))
-                .child(icon_button(
-                    &glyphs::CLOSE,
-                    "Close preview · Escape",
-                    |s, _| s.close_viewer(),
-                )),
-        )
         .child(display)
         .child(seek)
         .child(
@@ -849,65 +882,77 @@ fn video_viewer(s: &State, message: &Message) -> El {
                     },
                 ))
                 .child(volume_control(status.volume, status.muted)),
-        );
-    if let Some(error) = error {
-        let retry = message.clone();
-        content = content
-            .child(label(super::locale::tr(error), 12.0, INK).wrap())
-            .child(button("Retry video", move |s, _| {
-                s.open_image(retry.clone())
-            }));
-    }
-    let dimensions = status.dimensions.or_else(|| {
-        s.image_sizes
-            .get(&thumbnail_key(message))
-            .copied()
-            .or_else(|| {
-                s.images
-                    .get(&thumbnail_key(message))
-                    .and_then(|image| image.size())
-            })
-    });
-    viewer_shell(
-        s,
-        "video-viewer",
-        "Video preview",
-        content,
-        dimensions,
-        164.0 + if error.is_some() { 100.0 } else { 0.0 },
-    )
+        )
 }
 
-fn viewer_shell(
+pub(super) fn video_surface(
     s: &State,
-    key: &str,
-    name: &str,
-    content: El,
-    dimensions: Option<[u32; 2]>,
-    chrome: f32,
+    message: &Message,
+    status: &crate::playback::Status,
+    mut display: El,
 ) -> El {
-    let [x, y, width, height] = s.chat_bounds;
-    let max_width = (width - 64.0).max(240.0).min(1040.0);
-    let max_height = (height - 56.0).max(chrome + 100.0);
-    let [natural_w, natural_h] = dimensions
-        .filter(|[w, h]| *w > 0 && *h > 0)
-        .unwrap_or([640, 400]);
-    let scale = (max_width - 32.0).min(natural_w as f32) / natural_w as f32;
-    let scale = scale
-        .min((max_height - chrome) / natural_h as f32)
-        .max(0.01);
-    let card_width = (natural_w as f32 * scale + 32.0).max(280.0).min(max_width);
-    let card_height = natural_h as f32 * scale + chrome;
-    el().key(key)
+    if !status.has_frame
+        && let Some(poster) = asset_pixels(s, &thumbnail_key(message))
+    {
+        display = display.pixels_fit(poster, SurfaceFit::Fit);
+    }
+    if let Some(video) = &s.video {
+        display = display.child(video.view().key("video-frame").absolute(0.0, 0.0));
+    }
+    display
+}
+
+pub(super) fn viewer_notice(text: &str, retry: Option<(Message, &'static str)>) -> El {
+    let mut card = col()
+        .max_w(420.0)
+        .gap(10.0)
+        .padding(14.0)
+        .radius(10.0)
+        .fill(rune::Color::BLACK.alpha(0.82))
+        .child(label(super::locale::tr(text), 13.0, INK).wrap());
+    if let Some((message, action)) = retry {
+        card = card.child(button(action, move |s, _| s.open_image(message.clone())));
+    }
+    el().key("media-viewer-notice")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
+        .padding(16.0)
+        .center()
+        .child(card)
+}
+
+fn viewer_shell(s: &State, message: &Message, name: &str, content: El) -> El {
+    let [x, y, width, height] = s.chat_bounds;
+    // Reserve one rectangle before any bytes arrive. A loading hint, an
+    // error, or the actual image/video cannot change its dimensions.
+    let (natural_w, natural_h, chrome) = if message.kind == "sticker" {
+        (420.0, 420.0, 80.0)
+    } else {
+        (960.0, 720.0, 164.0)
+    };
+    let max_width = (width - 64.0).max(240.0).min(1040.0);
+    let max_height = (height - 56.0).max(chrome + 100.0);
+    let scale = (max_width - 32.0).min(natural_w) / natural_w;
+    let scale = scale.min((max_height - chrome) / natural_h).max(0.01);
+    let card_width = (natural_w * scale + 32.0).max(280.0).min(max_width);
+    let card_height = natural_h * scale + chrome;
+    el().key("media-viewer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .instant_changes()
+        .transition(rune::Transition::identity())
         .fill(rune::Color::BLACK.alpha(0.78))
         .role("dialog")
         .label(super::locale::tr(name))
         .on_press(|s: &mut State| s.close_viewer())
         .child(
-            glass(content)
+            // Keep the tint and border; live backdrop blur redraws the whole
+            // window on every video frame.
+            panel(content)
+                .key("media-viewer-card")
+                .fill(PANEL.alpha(1.0))
                 .absolute(
                     x + (width - card_width) / 2.0,
                     y + (height - card_height) / 2.0,

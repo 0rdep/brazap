@@ -1,7 +1,7 @@
-use super::{State, media, view::*};
+use super::{State, chat_actions::Change, media, view::*};
+use crate::chat::ChatAction;
 use rune::{Color, El, Icon, ScrollSpec, SurfaceFit, col, el, icon, row};
 use rune_kit::glyphs;
-use serde_json::json;
 
 const PIN: Icon = Icon {
     name: "pin-chat",
@@ -162,10 +162,17 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
         ),
     );
     let mut actions = row().w_full().gap(9.0);
+    let enabled = s.can_manage_chat(&chat.jid);
     for (glyph, action, active, name, undo) in [
-        (&MUTE, "mute", chat.muted, "Mute", "Unmute"),
-        (&PIN, "pin", chat.pinned, "Pin", "Unpin"),
-        (&ARCHIVE, "archive", chat.archived, "Archive", "Unarchive"),
+        (&MUTE, ChatAction::Mute, chat.muted, "Mute", "Unmute"),
+        (&PIN, ChatAction::Pin, chat.pinned, "Pin", "Unpin"),
+        (
+            &ARCHIVE,
+            ChatAction::Archive,
+            chat.archived,
+            "Archive",
+            "Unarchive",
+        ),
     ] {
         let jid = chat.jid.clone();
         actions = actions.child(
@@ -185,14 +192,9 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
                 })
                 .border(1.0, if active { MINT.alpha(0.28) } else { BORDER })
                 .hover(Color::WHITE.alpha(0.04))
-                .dim(if s.busy { 0.45 } else { 1.0 })
+                .dim(if enabled { 1.0 } else { 0.45 })
                 .on_press(move |s: &mut State| {
-                    if !s.busy {
-                        s.tool(
-                            "chat_action",
-                            json!({"chat":jid,"action":action,"enabled":!active}),
-                        );
-                    }
+                    s.manage_chat(&jid, Change::Setting(action, !active))
                 })
                 .child(icon(glyph, 16.0).color(if active { MINT } else { MUTED }))
                 .child(label(

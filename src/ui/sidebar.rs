@@ -20,6 +20,7 @@ const ARCHIVE: Icon = Icon {
 const FILTER: &str = "sidebar-chat-filter";
 const SEARCH_BUTTON: &str = "open-search";
 const SEARCH_INPUT: &str = "sidebar-search-input";
+const SEARCH_FIELD: &str = "sidebar-search-field";
 const CHEVRON_DOWN: Icon = Icon {
     name: "filter-chevron",
     view: 24.0,
@@ -63,7 +64,7 @@ pub(super) use crate::model::ChatKind;
 
 /// A sidebar screen: one kind of conversation, calls or status.
 #[derive(Clone, Copy, PartialEq)]
-enum Screen {
+pub(super) enum Screen {
     Chats(ChatKind),
     Calls,
     Status,
@@ -181,14 +182,12 @@ pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
 }
 
 /// Switch sections while retaining the selected conversation and its filter.
-fn show(s: &mut State, screen: Screen) {
+pub(super) fn show(s: &mut State, screen: Screen) {
     if !s.preferences.open && Screen::current(s) == screen {
         return;
     }
+    s.close_search();
     s.chat_filter_open = false;
-    if s.search.open {
-        s.close_search();
-    }
     s.close_story();
     s.preferences.open = false;
     s.attachments_open = false;
@@ -327,11 +326,10 @@ fn chat_filter(s: &State, size: f32, layer: &mut Vec<El>) -> El {
                 .child(icon(glyph, 14.0).color(MINT));
             let mut item = MenuItem::new(name.clone())
                 .checked(selected == screen)
-                .on_select_tx(move |s: &mut State, tx| {
+                .on_select_tx(move |s: &mut State, _| {
                     s.chat_filter_open = false;
                     if s.searching_chats() {
                         s.search_kind = kind;
-                        tx.focus(SEARCH_INPUT, true);
                     } else {
                         show(s, screen);
                     }
@@ -350,7 +348,6 @@ fn chat_filter(s: &State, size: f32, layer: &mut Vec<El>) -> El {
 }
 
 fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
-    use super::shortcuts;
     let compact = compact(s);
     let size = if compact { 30.0 } else { 32.0 };
     let primary = if s.section == Section::Messages && !s.preferences.open {
@@ -393,34 +390,25 @@ fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
                 .on_press(move |s: &mut State| show(s, screen)),
         );
     }
-    let search_name = search_label(s);
-    let search = toolbar_icon(
-        SEARCH_BUTTON,
-        &glyphs::SEARCH,
-        search_name,
-        s.search.open,
-        size,
+    bar.child(
+        toolbar_icon(
+            SEARCH_BUTTON,
+            &glyphs::SEARCH,
+            search_label(s),
+            s.search.open,
+            size,
+        )
+        .expanded(s.search.open)
+        .controls(SEARCH_FIELD)
+        .focusable(true)
+        .on_press_tx(|s: &mut State, tx| {
+            if s.search.open {
+                dismiss_search(s, tx);
+            } else {
+                s.open_search(tx);
+            }
+        }),
     )
-    .expanded(s.search.open)
-    .controls("sidebar-search-field")
-    .help(shortcuts::help_with_shortcut(
-        locale::tr(search_name),
-        shortcuts::SEARCH,
-    ))
-    .shortcut_hint(shortcuts::chord_label(shortcuts::SEARCH))
-    .on_press_tx(|s: &mut State, tx| {
-        if s.search.open {
-            dismiss_search(s, tx);
-        } else {
-            s.open_search(tx);
-        }
-    });
-    bar.child(shortcuts::with_hint(
-        search,
-        s,
-        shortcuts::SEARCH,
-        shortcuts::search_available(s),
-    ))
     .child(
         toolbar_icon(
             "settings",
@@ -429,10 +417,7 @@ fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
             s.preferences.open,
             size,
         )
-        .on_press(|s: &mut State| {
-            s.close_search();
-            s.open_preferences();
-        }),
+        .on_press(|s: &mut State| s.open_preferences()),
     )
 }
 
@@ -454,38 +439,18 @@ pub(super) fn dismiss_search(s: &mut State, tx: &mut Tx) {
 }
 
 fn search_field(s: &State, reduced_motion: bool) -> El {
-    let field = row()
-        .key("sidebar-search-field")
-        .w_full()
-        .gap(4.0)
-        .center_y()
-        .child(search_input(s).grow(1.0).min_w(0.0))
-        .child(
-            toolbar_icon("close-search", &glyphs::CLOSE, "Close search", false, 28.0)
-                .on_press_tx(dismiss_search),
-        );
-    if reduced_motion {
-        field.transition(Transition::identity())
-    } else {
-        field
-            .transition(Transition::opacity())
-            .transition_motion(Curve::tween(0.105, Easing::EASE_OUT), Anim::INSTANT)
-    }
-}
-
-fn search_input(s: &State) -> El {
-    TextInput::new(&s.search.edit)
+    let name = locale::tr(search_label(s));
+    let input = TextInput::new(&s.search.edit)
         .leading_icon(&glyphs::SEARCH)
-        .placeholder(locale::tr(search_label(s)))
+        .placeholder(name.clone())
         .width(None)
         .height(density(s, 38.0, 34.0))
         .on_edit(|s: &mut State| &mut s.search.edit)
         .on_key(|s: &mut State, event, tx| {
-            if event.key == rune::Key::Escape && s.search.open {
+            if event.key == rune::Key::Escape {
                 dismiss_search(s, tx);
                 return true;
             }
-            // Enter opens a typed number when no existing chat already matches it.
             if event.key == rune::Key::Enter
                 && let Some(target) = super::search::phone_target(s)
                 && super::search::chat_for_number(s, &target).is_none()
@@ -497,8 +462,27 @@ fn search_input(s: &State) -> El {
         })
         .build(kit())
         .key(SEARCH_INPUT)
+        .label(name)
         .hover(Color::TRANSPARENT)
-        .press(Color::TRANSPARENT)
+        .press(Color::TRANSPARENT);
+    let field = row()
+        .key(SEARCH_FIELD)
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(input.grow(1.0).min_w(0.0))
+        .child(
+            toolbar_icon("close-search", &glyphs::CLOSE, "Close search", false, 28.0)
+                .focusable(true)
+                .on_press_tx(dismiss_search),
+        );
+    if reduced_motion {
+        field.transition(Transition::identity())
+    } else {
+        field
+            .transition(Transition::opacity())
+            .transition_motion(Curve::tween(0.105, Easing::EASE_OUT), Anim::INSTANT)
+    }
 }
 
 fn list_pane(s: &State, reduced_motion: bool, layer: &mut Vec<El>) -> El {
@@ -534,7 +518,7 @@ fn list_pane(s: &State, reduced_motion: bool, layer: &mut Vec<El>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .px(if compact { 8.0 } else { inset })
-                .child(list_body(s, s.searching_chats())),
+                .child(list_body(s)),
         ),
     );
     if let Some(footer) = super::updates::footer(s, reduced_motion) {
@@ -617,7 +601,7 @@ fn connection_status(s: &State) -> Option<El> {
 }
 
 /// The chats, stories, calls or search results under the header.
-fn list_body(s: &State, searching: bool) -> El {
+fn list_body(s: &State) -> El {
     let mut panel = col().w_full().h_full().min_h(0.0).gap(12.0);
     if s.section == Section::Status {
         return panel.child(super::stories::list(s, s.search.edit.text.trim()));
@@ -634,13 +618,11 @@ fn list_body(s: &State, searching: bool) -> El {
             ),
         );
     }
-    if searching {
+    if s.searching_chats() {
         if s.search.edit.text.trim().is_empty() {
             return panel.child(
                 label(
-                    super::locale::tr(
-                        "Search chats, groups, communities, channels, lists and messages.",
-                    ),
+                    locale::tr("Search chats, groups, communities, channels, lists and messages."),
                     12.0,
                     MUTED,
                 )
@@ -890,7 +872,6 @@ fn archive_entry(s: &State) -> Option<El> {
     Some(entry)
 }
 
-#[derive(Clone)]
 enum SearchRow {
     Heading(&'static str),
     Number(crate::phone_links::PhoneTarget),
@@ -899,42 +880,55 @@ enum SearchRow {
 }
 
 fn search_results(s: &State) -> El {
-    let mut chats = super::search::matching_chats(s);
+    let mut chats = super::search::ranked_chats(&s.snapshot.chats, &s.search, s.search_kind);
     let mut rows = Vec::new();
     if let Some(target) = super::search::phone_target(s) {
         match super::search::chat_for_number(s, &target) {
-            Some(chat) => {
-                if !chats.iter().any(|c| c.jid == chat.jid) {
-                    chats.insert(0, chat);
-                }
-            }
+            Some(chat) if !chats.iter().any(|c| c.jid == chat.jid) => chats.insert(0, chat),
+            Some(_) => {}
             None => rows.push(SearchRow::Number(target)),
         }
     }
-    let empty = rows.is_empty() && chats.is_empty() && s.search.results.messages.is_empty();
-    // Chats whose names match come first, under their kind, then the messages.
     for screen in Screen::FILTERS {
         let Screen::Chats(kind) = screen else {
             continue;
         };
-        if kind == ChatKind::All {
-            continue;
-        }
-        let group: Vec<_> = chats
+        let mut group = chats
             .iter()
             .filter(|chat| ChatKind::of(chat) == kind)
-            .map(|chat| SearchRow::Chat((*chat).clone()))
-            .collect();
-        if !group.is_empty() {
+            .peekable();
+        if group.peek().is_some() {
             rows.push(SearchRow::Heading(screen.label().1));
-            rows.extend(group);
+            rows.extend(group.map(|chat| SearchRow::Chat((*chat).clone())));
         }
     }
-    if !s.search.results.messages.is_empty() {
+    let results = s.search.results_for_kind(s.search_kind);
+    if let Some(results) = results.filter(|results| !results.messages.is_empty()) {
         rows.push(SearchRow::Heading("Messages"));
-        rows.extend((0..s.search.results.messages.len()).map(SearchRow::Message));
+        rows.extend((0..results.messages.len()).map(SearchRow::Message));
     }
-    let rows = std::sync::Arc::new(rows);
+    let mut panel = col().key("search-results").grow(1.0).min_h(0.0).w_full();
+    if s.search.searching() {
+        panel = panel.child(label(locale::tr("Searching…"), 11.0, MUTED).padding(10.0));
+    } else if let Some(error) = &s.search.error {
+        panel = panel.child(label(locale::tr(error), 12.0, MUTED).wrap().padding(10.0));
+    } else if rows.is_empty() {
+        panel = panel
+            .child(label(locale::tr("No matching chats or messages"), 12.0, MUTED).padding(10.0));
+    }
+    if results.is_some_and(|results| results.next.is_some()) {
+        panel = panel.child(
+            label(
+                locale::tr("Showing the latest 100 matching messages"),
+                11.0,
+                MUTED,
+            )
+            .wrap()
+            .padding(10.0),
+        );
+    }
+
+    let rows = std::rc::Rc::new(rows);
     let keys = rows.clone();
     let list = col()
         .w_full()
@@ -942,7 +936,7 @@ fn search_results(s: &State) -> El {
         .instant_changes()
         .virtual_rows(
             rows.len(),
-            super::view::density(s, 78.0, 52.0),
+            density(s, 78.0, 52.0),
             move |s: &State, i| match &keys[i] {
                 SearchRow::Heading(name) => format!("search-heading-{name}").into(),
                 SearchRow::Number(target) => format!("search-number-{}", target.digits).into(),
@@ -953,44 +947,12 @@ fn search_results(s: &State) -> El {
                 }
             },
             move |s: &State, i| match &rows[i] {
-                SearchRow::Heading(name) => {
-                    label(super::locale::tr(name), 11.0, MINT).padding(10.0)
-                }
+                SearchRow::Heading(name) => label(locale::tr(name), 11.0, MINT).padding(10.0),
                 SearchRow::Number(target) => number_row(s, target),
                 SearchRow::Chat(chat) => chat_row(s, chat),
                 SearchRow::Message(index) => search_message_row(s, *index),
             },
         );
-    let mut panel = col().key("search-results").grow(1.0).min_h(0.0).w_full();
-    if s.search.searching() {
-        panel = panel.child(label(super::locale::tr("Searching…"), 11.0, MUTED).padding(10.0));
-    } else if let Some(error) = &s.search.error {
-        panel = panel.child(
-            label(super::locale::tr(error), 12.0, MUTED)
-                .wrap()
-                .padding(10.0),
-        );
-    } else if empty {
-        panel = panel.child(
-            label(
-                super::locale::tr("No matching chats or messages"),
-                12.0,
-                MUTED,
-            )
-            .padding(10.0),
-        );
-    }
-    if s.search.results.next.is_some() {
-        panel = panel.child(
-            label(
-                super::locale::tr("Showing the latest 100 matching messages"),
-                11.0,
-                MUTED,
-            )
-            .wrap()
-            .padding(10.0),
-        );
-    }
     panel.child(
         col()
             .key(format!("search-scroll-{}", s.search.edit.text.trim()))
@@ -1004,19 +966,17 @@ fn search_results(s: &State) -> El {
     )
 }
 
-/// Starts a chat with a number that has no chat yet, typed or pasted as a WhatsApp link.
 fn number_row(s: &State, target: &crate::phone_links::PhoneTarget) -> El {
-    let checking = s.busy;
     let available = s.snapshot.connection.phase == crate::model::Phase::Connected || s.config.demo;
-    let detail = if checking {
+    let detail = if s.busy {
         "Checking WhatsApp…"
-    } else if !available {
-        "Connect to WhatsApp to message this number"
-    } else {
+    } else if available {
         "Message this number"
+    } else {
+        "Connect to WhatsApp to message this number"
     };
-    let compact = super::view::compact(s);
-    let height = super::view::density(s, 76.0, 54.0);
+    let compact = compact(s);
+    let height = density(s, 76.0, 54.0);
     let mut row = row()
         .key(format!("number-row-{}", target.digits))
         .w_full()
@@ -1028,7 +988,7 @@ fn number_row(s: &State, target: &crate::phone_links::PhoneTarget) -> El {
         .center_y()
         .radius(if compact { 8.0 } else { 13.0 })
         .role("button")
-        .label(super::locale::format(
+        .label(locale::format(
             "Message {number}",
             &[("number", target.display.clone())],
         ))
@@ -1047,16 +1007,18 @@ fn number_row(s: &State, target: &crate::phone_links::PhoneTarget) -> El {
                 .child(title(&target.display, 13.0).truncate())
                 .child(
                     label(
-                        super::locale::tr(detail),
+                        locale::tr(detail),
                         11.0,
                         if available { MINT } else { MUTED },
                     )
                     .truncate(),
                 ),
         );
-    if available && !checking {
+    if available && !s.busy {
         row = row
             .hover(Color::WHITE.alpha(0.035))
+            .focusable(true)
+            .press_on_return()
             .on_press(|s: &mut State| s.open_number());
     }
     row
@@ -1259,12 +1221,12 @@ fn unread_badge(count: usize, muted: bool) -> El {
 
 fn calls(s: &State) -> El {
     let compact = super::view::compact(s);
-    let query = s.search.edit.text.trim().to_lowercase();
+    let query = super::search::fold(s.search.edit.text.trim());
     let calls: Vec<_> = s
         .snapshot
         .calls
         .iter()
-        .filter(|c| query.is_empty() || c.name.to_lowercase().contains(&query))
+        .filter(|call| query.is_empty() || super::search::fold(&call.name).contains(&query))
         .cloned()
         .collect();
     let count = calls.len();
@@ -1284,19 +1246,28 @@ fn calls(s: &State) -> El {
             )),
     );
     if count == 0 {
-        let mut empty = col().grow(1.0).w_full().center().gap(12.0);
-        if query.is_empty() {
-            empty = empty
+        if !query.is_empty() {
+            return body.child(
+                col()
+                    .grow(1.0)
+                    .w_full()
+                    .center()
+                    .child(title(locale::tr("No results"), 22.0)),
+            );
+        }
+        return body.child(
+            col()
+                .grow(1.0)
+                .w_full()
+                .center()
+                .gap(12.0)
                 .child(title(locale::tr("No calls to show"), 22.0))
                 .child(label(
                     locale::tr("Call history appears here when WhatsApp syncs it."),
                     13.0,
                     MUTED,
-                ));
-        } else {
-            empty = empty.child(title(locale::tr("No results"), 22.0));
-        }
-        return body.child(empty);
+                )),
+        );
     }
     let keys = calls.clone();
     let visible = calls.clone();

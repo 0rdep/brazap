@@ -332,12 +332,7 @@ impl Identities {
             (chat.name, chat.phone) = display_identity(&canonical, &chat.name, &phone);
             result.push(chat);
         }
-        result.sort_by(|a, b| {
-            b.pinned
-                .cmp(&a.pinned)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.jid.cmp(&b.jid))
-        });
+        result.sort_unstable_by(Chat::list_order);
         result
     }
 }

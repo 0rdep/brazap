@@ -187,6 +187,22 @@ Attachment paths refer to the computer running Brazap. For example, if Brazap ru
 
 The HTTP endpoint shares the desktop's SQLite archive and WhatsApp session. The desktop uses a separate authenticated IPC channel that stays available when MCP is off. Use chat identifiers returned by `list_chats`; sending tools deliver real WhatsApp messages.
 
+### React to incoming messages
+
+With an MCP Events client such as OpenCode, use **`message.received`** as an
+automation trigger. Its `chat` argument is the conversation JID from
+`list_chats`. Events include the message ID, chat, sender and timestamp. Call
+`read_messages` for the message content. The `actions` array on an interactive
+message lists its choices; `press_message_button` sends a quick reply or
+traditional list selection using the zero-based position in that array. That
+tool requires action permission.
+
+Brazap delivers events by push on the same local HTTP endpoint using MCP
+`2026-07-28`. After a reconnect the client can resume with its saved cursor,
+subject to its replay limit and Brazap's 24-hour retention. A new subscription
+begins with new arrivals. Archived history, offline WhatsApp replays, your own
+messages, and locked chats do not trigger the automation.
+
 ## Your data stays on this desktop
 
 - Session credentials, contacts, chat history and retained attachment bytes are stored in SQLite in the platform's application-data directory.
