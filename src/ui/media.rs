@@ -13,7 +13,23 @@ pub(super) fn avatar_key(jid: &str, version: i64) -> String {
     format!("avatar:{jid}:{version}")
 }
 pub(super) fn thumbnail_key(m: &Message) -> String {
-    format!("thumb:{}:{}:{}:{}", m.chat, m.sender, m.id, m.has_media)
+    let has_media = m.kind != "video" && m.has_media;
+    format!("thumb:{}:{}:{}:{has_media}", m.chat, m.sender, m.id)
+}
+pub(super) fn video_poster_key(m: &Message) -> String {
+    format!("video-poster:{}:{}:{}", m.chat, m.sender, m.id)
+}
+pub(super) fn display_thumbnail_key(s: &State, m: &Message) -> String {
+    if m.kind == "video" {
+        let key = video_poster_key(m);
+        if s.images
+            .get(&key)
+            .is_some_and(|image| image.error().is_none())
+        {
+            return key;
+        }
+    }
+    thumbnail_key(m)
 }
 /// The picker's copy of a sticker, which a sticker being sent shows until its own loads.
 fn sticker_key(m: &Message) -> Option<String> {
@@ -21,6 +37,14 @@ fn sticker_key(m: &Message) -> Option<String> {
         .then_some(m.sticker_hash.as_ref())
         .flatten()
         .map(|hash| format!("sticker:{hash}"))
+}
+
+pub(super) fn animated_thumbnail_key(s: &State, m: &Message) -> Option<String> {
+    let thumb = display_thumbnail_key(s, m);
+    if s.animations.contains(&thumb) {
+        return Some(thumb);
+    }
+    sticker_key(m).filter(|key| s.animations.contains(key))
 }
 
 pub(super) fn avatar(s: &State, jid: &str, name: &str, _version: i64, size: f32) -> El {
@@ -161,51 +185,42 @@ impl State {
     }
 }
 
-pub(super) fn thumbnail(s: &State, message: &Message) -> El {
-    let sticker = message.kind == "sticker";
+fn available_media_width(s: &State, message: &Message) -> f32 {
     let actions = if s.forwarding.is_some() { 37.0 } else { 113.0 };
     let avatar = if !message.from_me && message.chat.ends_with("@g.us") {
         39.0
     } else {
         0.0
     };
-    let available = (s.chat_bounds[2] - 48.0 - 26.0 - actions - avatar).max(96.0);
-    let max_width = available.min(if sticker { 192.0 } else { 280.0 });
-    let max_height = if sticker { 192.0 } else { 320.0 };
+    (s.chat_bounds[2] - 48.0 - 26.0 - actions - avatar).max(96.0)
+}
+
+pub(super) fn thumbnail(s: &State, message: &Message) -> El {
+    let available = available_media_width(s, message);
+    if message.kind == "sticker" {
+        return sticker_tile(s, message, available.min(192.0));
+    }
+    let max_width = available.min(280.0);
+    let max_height = 320.0_f32;
+    let thumb = display_thumbnail_key(s, message);
     let dimensions = s
         .image_sizes
-        .get(&thumbnail_key(message))
+        .get(&thumb)
         .copied()
-        .or_else(|| {
-            s.images
-                .get(&thumbnail_key(message))
-                .and_then(|image| image.size())
-        });
+        .or_else(|| s.images.get(&thumb).and_then(|image| image.size()));
     let (w, h) = match dimensions.filter(|[w, h]| *w > 0 && *h > 0) {
         Some([w, h]) => {
             let scale = (max_width / w as f32).min(max_height / h as f32).min(1.0);
             (w as f32 * scale, h as f32 * scale)
         }
-        None => (
-            max_width,
-            if sticker {
-                max_width
-            } else {
-                180.0_f32.min(max_height)
-            },
-        ),
+        None => (max_width, 180.0),
     };
-    with_sound_button(
-        s,
-        message,
-        tile(s, message, w, h, "chat").instant_changes(),
-        w,
-        h,
-    )
+    tile(s, message, w, h, "chat").instant_changes()
 }
 
-/// A sticker with sound gets a button to turn its sound on and off.
-fn with_sound_button(s: &State, message: &Message, tile: El, w: f32, h: f32) -> El {
+fn sticker_tile(s: &State, message: &Message, side: f32) -> El {
+    // Keep the layout independent of the size of the decoded preview.
+    let tile = tile(s, message, side, side, "chat").instant_changes();
     if !message.sticker_sound {
         return tile;
     }
@@ -216,11 +231,12 @@ fn with_sound_button(s: &State, message: &Message, tile: El, w: f32, h: f32) -> 
     } else {
         "Play sticker sound"
     };
+    let button = (side - 8.0).min(30.0);
     tile.child(
         el().key(format!("sticker-sound-{}-{}", message.sender, message.id))
-            .absolute(w - 34.0, h - 34.0)
-            .size(30.0, 30.0)
-            .radius(15.0)
+            .absolute(side - button - 4.0, side - button - 4.0)
+            .size(button, button)
+            .radius(button / 2.0)
             .center()
             .fill(rune::Color::BLACK.alpha(if on { 0.7 } else { 0.5 }))
             .border(1.0, MINT.alpha(if on { 0.6 } else { 0.0 }))
@@ -272,6 +288,22 @@ pub(super) fn sticker_row_range(s: &State, index: usize) -> Option<std::ops::Ran
     Some(start..(start + STICKERS_PER_ROW).min(last + 1))
 }
 
+/// All the items drawn by a visible sticker row need a thumbnail and playback.
+pub(super) fn include_grouped_stickers(
+    s: &State,
+    mut range: std::ops::Range<usize>,
+) -> std::ops::Range<usize> {
+    if !range.is_empty() {
+        if let Some(group) = sticker_row_range(s, range.start) {
+            range.start = group.start;
+        }
+        if let Some(group) = sticker_row_range(s, range.end - 1) {
+            range.end = group.end;
+        }
+    }
+    range
+}
+
 /// The stickers of a row, side by side; a single sticker keeps its usual size.
 pub(super) fn sticker_row(s: &State, message: &Message) -> El {
     let index = s
@@ -281,16 +313,12 @@ pub(super) fn sticker_row(s: &State, message: &Message) -> El {
     let range = index.and_then(|index| sticker_row_range(s, index));
     match range {
         Some(range) if range.len() > 1 => {
-            let side = 128.0;
-            let mut stickers = row().gap(6.0);
+            let gap = 6.0;
+            let gaps = (range.len() - 1) as f32 * gap;
+            let side = ((available_media_width(s, message) - gaps) / range.len() as f32).min(128.0);
+            let mut stickers = row().gap(gap);
             for item in &s.timeline[range] {
-                stickers = stickers.child(with_sound_button(
-                    s,
-                    item,
-                    tile(s, item, side, side, "chat").instant_changes(),
-                    side,
-                    side,
-                ));
+                stickers = stickers.child(sticker_tile(s, item, side));
             }
             stickers
         }
@@ -389,9 +417,10 @@ pub(super) fn album(s: &State, message: &Message) -> El {
 pub(super) fn tile(s: &State, message: &Message, w: f32, h: f32, scope: &str) -> El {
     let pending = s.media_send_pending(message);
     let fallback = sticker_key(message);
+    let thumb = display_thumbnail_key(s, message);
     let image = s
         .images
-        .get(&thumbnail_key(message))
+        .get(&thumb)
         .or_else(|| fallback.as_ref().and_then(|key| s.images.get(key)))
         .filter(|image| image.error().is_none());
     let key = format!("media-{scope}-{}-{}", message.sender, message.id);
@@ -428,13 +457,10 @@ pub(super) fn tile(s: &State, message: &Message, w: f32, h: f32, scope: &str) ->
     } else {
         SurfaceFit::Fit
     };
-    if let Some(pixels) = s.animations.pixels(&thumbnail_key(message)).or_else(|| {
-        s.images
-            .get(&thumbnail_key(message))
-            .is_none()
-            .then(|| fallback.as_ref().and_then(|key| s.animations.pixels(key)))
-            .flatten()
-    }) {
+    if let Some(pixels) = animated_thumbnail_key(s, message)
+        .as_deref()
+        .and_then(|key| s.animations.pixels(key))
+    {
         preview = preview.pixels_fit(pixels, fit);
     } else if let Some(image) = image {
         preview = preview.pixels_fit(image.pixels(), fit);
@@ -446,7 +472,7 @@ pub(super) fn tile(s: &State, message: &Message, w: f32, h: f32, scope: &str) ->
                 .child(icon(&MEDIA, 26.0).color(MINT))
                 .child(label(
                     super::locale::tr(
-                        &(if s.image_failures.contains_key(&thumbnail_key(message)) {
+                        &(if s.image_failures.contains_key(&thumb) {
                             "Preview unavailable"
                         } else if pending {
                             if message.status == "failed" {
@@ -892,7 +918,7 @@ pub(super) fn video_surface(
     mut display: El,
 ) -> El {
     if !status.has_frame
-        && let Some(poster) = asset_pixels(s, &thumbnail_key(message))
+        && let Some(poster) = asset_pixels(s, &display_thumbnail_key(s, message))
     {
         display = display.pixels_fit(poster, SurfaceFit::Fit);
     }

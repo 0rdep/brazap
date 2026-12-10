@@ -228,6 +228,15 @@ impl State {
         );
     }
 
+    pub(super) fn remove_picker_sticker(&mut self, hash: String) {
+        self.run_sticker_job(
+            "remove_sticker",
+            json!({"hash":hash}),
+            "Sticker removed from My stickers",
+            None,
+        );
+    }
+
     fn run_sticker_job(
         &mut self,
         tool: &'static str,
@@ -312,7 +321,7 @@ fn message_items(s: &State, m: &Message) -> El {
             },
         ));
     }
-    if matches!(m.kind.as_str(), "image" | "video") {
+    if m.kind == "image" || m.video_attachment() {
         let target = m.clone();
         body = body.child(item(
             "Create sticker",
@@ -325,7 +334,7 @@ fn message_items(s: &State, m: &Message) -> El {
         ));
     }
     // A video's sound can play with its sticker, as WhatsApp's stickers with sound do.
-    if m.kind == "video" {
+    if m.video_attachment() {
         let target = m.clone();
         body = body.child(item(
             "Create sticker with sound",

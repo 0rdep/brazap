@@ -844,11 +844,11 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
                     },
                 )
                 .on_visible_rows(|s: &mut State, range| {
-                    s.visible_media = s
-                        .timeline
+                    let start = range.start.saturating_sub(1).min(s.timeline.len());
+                    let end = (start + range.len() + 1).min(s.timeline.len());
+                    let visible = media::include_grouped_stickers(s, start..end);
+                    s.visible_media = s.timeline[visible]
                         .iter()
-                        .skip(range.start.saturating_sub(1))
-                        .take(range.len() + 1)
                         .map(|m| (m.sender.clone(), m.id.clone()))
                         .collect();
                     s.request_chat_media();
@@ -1453,7 +1453,7 @@ fn message_bubble(s: &State, message: &Message) -> El {
             original.filter(|m| matches!(m.kind.as_str(), "image" | "video" | "sticker"))
             && let Some(image) = s
                 .images
-                .get(&media::thumbnail_key(original))
+                .get(&media::display_thumbnail_key(s, original))
                 .filter(|image| image.error().is_none())
         {
             card = card.child(

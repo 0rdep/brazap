@@ -3,7 +3,6 @@ use crate::{assets::AssetRequest, model::Message, stickers::Sticker};
 use rune::{Color, El, Icon, Image, ScrollSpec, TextEdit, col, el, icon, row};
 use rune_kit::{Placement, TextInput, glyphs};
 use serde::Deserialize;
-use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -16,9 +15,9 @@ const SMILE: Icon = Icon {
     body: r#"<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M8 14c2 3 6 3 8 0M8 9h.1M16 9h.1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>"#,
 };
 const SYNC: Icon = Icon {
-    name: "sync-stickers",
+    name: "sticker-refresh",
     view: 24.0,
-    body: r#"<path d="M20 7v5h-5M4 17v-5h5M6 7a7 7 0 0 1 12-2l2 3M4 16l2 3a7 7 0 0 0 12-2" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    body: r#"<path d="M3 12a9 9 0 0 1 9-9c2.5 0 4.9 1 6.7 2.7L21 8M21 3v5h-5M21 12a9 9 0 0 1-9 9c-2.5 0-4.9-1-6.7-2.7L3 16M8 16H3v5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 const GROUPS: [&str; 9] = [
     "Smileys & Emotion",
@@ -61,6 +60,16 @@ pub(super) enum Tab {
     Emoji,
     Stickers,
 }
+
+const STICKER_COLUMNS: usize = 4;
+const FIRST_STICKER_ROWS: Range<usize> = 0..3;
+
+#[derive(Deserialize)]
+pub(super) struct Catalog {
+    stickers: Vec<Sticker>,
+    recent_emojis: Vec<String>,
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
@@ -71,10 +80,15 @@ pub(super) struct Panel {
     category: usize,
     filter: usize,
     stickers: Vec<Sticker>,
+    sticker_indices: Vec<usize>,
+    sticker_version: u64,
+    sticker_rows: Range<usize>,
     recent: Vec<String>,
-    pub loading: bool,
-    synced: bool,
-    pub error: Option<String>,
+    loading: bool,
+    catalog_loaded: bool,
+    syncing: bool,
+    refresh_after_load: bool,
+    error: Option<String>,
     target: Option<Message>,
     pub images: HashMap<usize, Image>,
     pub animation_keys: Vec<String>,
@@ -102,9 +116,10 @@ impl Panel {
             .map(|(i, _)| i)
             .collect()
     }
-    fn sticker_indices(&self) -> Vec<usize> {
+    fn filter_stickers(&mut self) {
         let query = self.query.text.trim().to_lowercase();
-        self.stickers
+        self.sticker_indices = self
+            .stickers
             .iter()
             .enumerate()
             .filter(|(_, s)| {
@@ -116,7 +131,12 @@ impl Panel {
                         || s.emojis.contains(&query))
             })
             .map(|(i, _)| i)
-            .collect()
+            .collect();
+        self.sticker_version = self.sticker_version.wrapping_add(1);
+    }
+
+    fn showing_stickers(&self) -> bool {
+        self.open && self.tab == Tab::Stickers
     }
 }
 impl State {
@@ -131,49 +151,108 @@ impl State {
         if self.picker.recent.is_empty() && self.picker.category == 9 {
             self.picker.category = 0;
         }
-        self.load_picker_catalog(tab == Tab::Stickers && !self.picker.synced);
-        self.warm_picker(0..12);
+        // Startup and app-state events keep the catalog in SQLite. A full
+        // network sync is available separately, even if a local read is running.
+        self.load_picker_catalog(false);
+        self.picker.rendered_query.clear();
+        self.warm_picker_from_top();
     }
-    pub(super) fn load_picker_catalog(&mut self, sync: bool) {
-        if self.picker.loading {
+    fn load_picker_catalog(&mut self, sync: bool) {
+        let busy = if sync {
+            &mut self.picker.syncing
+        } else {
+            &mut self.picker.loading
+        };
+        if *busy {
             return;
         }
-        self.picker.loading = true;
-        self.picker.error = None;
-        let _ = self.tx.send(Command::Stickers(sync));
-    }
-    pub(super) fn receive_stickers(&mut self, sync: bool, result: Result<Value, String>) {
-        self.picker.loading = false;
-        match result {
-            Ok(value) => {
-                self.picker.stickers =
-                    serde_json::from_value(value["stickers"].clone()).unwrap_or_default();
-                self.picker.recent =
-                    serde_json::from_value(value["recent_emojis"].clone()).unwrap_or_default();
-                self.picker.synced |= sync;
-                self.warm_picker(0..12);
-            }
-            Err(error) => self.picker.error = Some(error),
+        if self.tx.send(Command::Stickers(sync)).is_ok() {
+            *busy = true;
+            self.picker.error = None;
         }
     }
+
+    pub(super) fn refresh_open_stickers(&mut self) {
+        if self.picker.showing_stickers() {
+            if self.picker.loading {
+                self.picker.refresh_after_load = true;
+            } else {
+                self.load_picker_catalog(false);
+            }
+        }
+    }
+
+    pub(super) fn receive_stickers(&mut self, sync: bool, result: Result<Catalog, String>) -> bool {
+        if sync {
+            self.picker.syncing = false;
+            match result {
+                Ok(_) => self.refresh_open_stickers(),
+                Err(error) => self.picker.error = Some(error),
+            }
+            return self.picker.showing_stickers();
+        }
+        self.picker.loading = false;
+        let mut changed = self.picker.showing_stickers() && !self.picker.catalog_loaded;
+        match result {
+            Ok(catalog) => {
+                self.picker.catalog_loaded = true;
+                if self.picker.stickers != catalog.stickers {
+                    self.picker.stickers = catalog.stickers;
+                    self.picker.filter_stickers();
+                    if self.picker.showing_stickers() {
+                        self.warm_picker(self.picker.sticker_rows.clone());
+                        changed = true;
+                    }
+                }
+                if self.picker.recent != catalog.recent_emojis {
+                    self.picker.recent = catalog.recent_emojis;
+                    let showing_emoji = self.picker.open && self.picker.tab == Tab::Emoji;
+                    changed |= showing_emoji;
+                    if showing_emoji && self.picker.category == 9 {
+                        self.warm_picker(0..12);
+                    }
+                }
+            }
+            Err(error) => {
+                changed |= self.picker.error.as_ref() != Some(&error);
+                self.picker.error = Some(error);
+            }
+        }
+        if std::mem::take(&mut self.picker.refresh_after_load) {
+            self.refresh_open_stickers();
+        }
+        changed
+    }
+
+    fn warm_picker_from_top(&mut self) {
+        if self.picker.tab == Tab::Stickers {
+            self.picker.filter_stickers();
+            self.warm_picker(FIRST_STICKER_ROWS);
+        } else {
+            self.warm_picker(0..12);
+        }
+    }
+
     pub(super) fn warm_picker(&mut self, range: Range<usize>) -> bool {
         if !self.picker.open {
             return false;
         }
         if self.picker.tab == Tab::Stickers {
-            let items: Vec<_> = self
-                .picker
-                .sticker_indices()
-                .into_iter()
-                .skip(range.start * 4)
-                .take((range.len() + 2) * 4)
-                .map(|i| self.picker.stickers[i].hash.clone())
-                .collect();
-            self.picker.animation_keys =
-                items.iter().map(|hash| format!("sticker:{hash}")).collect();
-            for hash in items {
-                self.request_asset(format!("sticker:{hash}"), AssetRequest::Sticker { hash });
+            let visible_end = range.end * STICKER_COLUMNS;
+            let end = ((range.end + 1) * STICKER_COLUMNS).min(self.picker.sticker_indices.len());
+            let start = (range.start * STICKER_COLUMNS).min(end);
+            let mut animation_keys = Vec::new();
+            for offset in start..end {
+                let index = self.picker.sticker_indices[offset];
+                let hash = self.picker.stickers[index].hash.clone();
+                let key = format!("sticker:{hash}");
+                if offset < visible_end {
+                    animation_keys.push(key.clone());
+                }
+                self.request_asset(key, AssetRequest::Sticker { hash });
             }
+            self.picker.sticker_rows = range;
+            self.picker.animation_keys = animation_keys;
             self.update_animations();
             return false;
         }
@@ -203,7 +282,7 @@ impl State {
             return false;
         }
         self.picker.rendered_query = self.picker.query.text.clone();
-        self.warm_picker(0..12);
+        self.warm_picker_from_top();
         tx.scroll_to_y("emoji-grid", 0.0);
         tx.scroll_to_y("sticker-grid", 0.0);
         tx.instant();
@@ -427,17 +506,26 @@ fn view(s: &State) -> El {
                 .role("button")
                 .on_press_tx(move |s: &mut State, tx| {
                     s.picker.filter = i;
-                    s.warm_picker(0..12);
+                    s.warm_picker_from_top();
                     tx.scroll_to_y("sticker-grid", 0.0);
                     tx.instant();
                 }),
             );
         }
-        filters = filters.child(icon_button(&SYNC, "Sync stickers", |s, _| {
-            s.load_picker_catalog(true)
-        }));
+        filters = filters.child(
+            icon_button(
+                &SYNC,
+                if s.picker.syncing {
+                    "Syncing stickers…"
+                } else {
+                    "Sync stickers"
+                },
+                |s, _| s.load_picker_catalog(true),
+            )
+            .key("sticker-sync"),
+        );
         body = body.child(filters);
-        let count = s.picker.sticker_indices().len();
+        let count = s.picker.sticker_indices.len();
         body = body.child(
             col()
                 .key("sticker-grid")
@@ -451,15 +539,22 @@ fn view(s: &State) -> El {
                         .w_full()
                         .growth(rune::GrowthSpec::default())
                         .virtual_rows(
-                            count.div_ceil(4),
+                            count.div_ceil(STICKER_COLUMNS),
                             84.0,
-                            |_: &State, i| format!("sticker-row-{i}").into(),
+                            |s: &State, i| {
+                                let index = s.picker.sticker_indices[i * STICKER_COLUMNS];
+                                s.picker.stickers[index].hash.as_str().into()
+                            },
                             |s: &State, r| {
-                                let indices = s.picker.sticker_indices();
                                 let mut line = row().gap(4.0).h(84.0);
-                                for i in indices.into_iter().skip(r * 4).take(4) {
+                                let indices = &s.picker.sticker_indices;
+                                let start = (r * STICKER_COLUMNS).min(indices.len());
+                                let end = (start + STICKER_COLUMNS).min(indices.len());
+                                for &i in &indices[start..end] {
                                     let sticker = &s.picker.stickers[i];
                                     let hash = sticker.hash.clone();
+                                    let key = format!("sticker:{hash}");
+                                    let remove_hash = hash.clone();
                                     let description = if sticker.label.is_empty() {
                                         "Send sticker"
                                     } else {
@@ -470,6 +565,7 @@ fn view(s: &State) -> El {
                                         .center()
                                         .radius(10.0)
                                         .hover(MINT.alpha(0.10))
+                                        .hover_group_focus()
                                         .role("button")
                                         .label(description)
                                         .help(description)
@@ -481,34 +577,49 @@ fn view(s: &State) -> El {
                                             }
                                         });
                                     cell = cell.child(
-                                        if let Some(pixels) = s
-                                            .animations
-                                            .pixels(&format!("sticker:{}", sticker.hash))
-                                        {
+                                        if let Some(pixels) = s.animations.pixels(&key) {
                                             el().size(72.0, 72.0)
                                                 .pixels_fit(pixels, rune::SurfaceFit::Fit)
-                                        } else if let Some(image) =
-                                            s.images.get(&format!("sticker:{}", sticker.hash))
-                                        {
+                                        } else if let Some(image) = s.images.get(&key) {
                                             el().size(72.0, 72.0)
                                                 .pixels_fit(image.pixels(), rune::SurfaceFit::Fit)
                                         } else {
                                             icon(&super::view::STICKER, 24.0).color(MUTED)
                                         },
                                     );
+                                    cell = cell.child(
+                                        el().key(format!("remove-{key}"))
+                                            .pin(None, Some(2.0), Some(2.0), None)
+                                            .size(24.0, 24.0)
+                                            .center()
+                                            .radius(7.0)
+                                            .fill(Color::BLACK.alpha(0.72))
+                                            .hover(Color::BLACK.alpha(0.90))
+                                            .group_opacity(0.0, 1.0)
+                                            .role("button")
+                                            .label(super::locale::tr("Remove from My stickers"))
+                                            .help(super::locale::tr("Remove from My stickers"))
+                                            .on_press(move |s: &mut State| {
+                                                s.remove_picker_sticker(remove_hash.clone())
+                                            })
+                                            .child(icon(&glyphs::CLOSE, 13.0).color(INK)),
+                                    );
                                     line = line.child(cell);
                                 }
                                 line
                             },
                         )
+                        .virtual_rows_version(s.picker.sticker_version)
                         .on_visible_rows(|s: &mut State, range| s.warm_picker(range)),
                 ),
         );
         if count == 0 {
             body = body.child(
                 label(
-                    super::locale::tr(if s.picker.loading {
+                    super::locale::tr(if s.picker.syncing {
                         "Syncing stickers…"
+                    } else if s.picker.loading && !s.picker.catalog_loaded {
+                        "Loading…"
                     } else {
                         "No stickers here yet. Try Favorites or All."
                     }),

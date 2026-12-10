@@ -500,6 +500,19 @@ impl Message {
             "image" | "video" | "audio" | "file" | "sticker"
         )
     }
+    pub fn video_attachment(&self) -> bool {
+        self.kind == "video"
+            || (self.kind == "file"
+                && (self
+                    .mime
+                    .as_deref()
+                    .is_some_and(|mime| mime.starts_with("video/"))
+                    || self.file_name.as_deref().is_some_and(|name| {
+                        mime_guess::from_path(name)
+                            .first()
+                            .is_some_and(|mime| mime.type_() == "video")
+                    })))
+    }
     /// Whether the message can be forwarded: never view-once media.
     pub fn forwardable(&self) -> bool {
         self.actionable() && self.kind != "view_once"

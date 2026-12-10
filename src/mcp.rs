@@ -99,8 +99,8 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 
 pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
     match name {
-        "sticker_catalog" => Ok(json!({
-            "stickers": service.sticker_catalog(args["sync"].as_bool().unwrap_or(false)).await?,
+        "sticker_catalog" | "sync_stickers" => Ok(json!({
+            "stickers": service.sticker_catalog(name == "sync_stickers").await?,
             "recent_emojis": service.archive.preference("recent_emojis".into()).await?.and_then(|value|serde_json::from_str::<Vec<String>>(&value).ok()).unwrap_or_default()
         })),
         "send_sticker" => Ok(
@@ -520,7 +520,7 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
             Ok(json!({"saved":true}))
         }
         "favorite_sticker" => {
-            service
+            let sync_pending = service
                 .set_sticker_favorite(
                     text_arg(&args, "chat")?.into(),
                     text_arg(&args, "sender")?.into(),
@@ -528,11 +528,17 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                     args["favorite"].as_bool().unwrap_or(true),
                 )
                 .await?;
-            Ok(json!({"updated":true}))
+            Ok(json!({"updated":true,"sync_pending":sync_pending}))
+        }
+        "remove_sticker" => {
+            let sync_pending = service
+                .remove_sticker(text_arg(&args, "hash")?.into())
+                .await?;
+            Ok(json!({"removed":true,"sync_pending":sync_pending}))
         }
         #[cfg(feature = "desktop")]
         "create_sticker" => {
-            service
+            let sync_pending = service
                 .create_sticker(
                     text_arg(&args, "chat")?.into(),
                     text_arg(&args, "sender")?.into(),
@@ -540,7 +546,7 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                     args.get("sound").and_then(Value::as_bool).unwrap_or(false),
                 )
                 .await?;
-            Ok(json!({"created":true}))
+            Ok(json!({"created":true,"sync_pending":sync_pending}))
         }
         #[cfg(feature = "desktop")]
         "save_gif" => {
@@ -795,6 +801,13 @@ pub(crate) fn tools() -> Value {
             true,
         ),
         (
+            "sync_stickers",
+            "Attempt to sync favorite and recent stickers with WhatsApp and return the locally available sticker catalog.",
+            json!({}),
+            vec![],
+            false,
+        ),
+        (
             "send_sticker",
             "Send a sticker from your WhatsApp sticker catalog.",
             json!({"chat":{"type":"string"},"hash":{"type":"string"},"reply_to":{"type":"object","description":"The message this answers, as read_messages returns it","properties":{"timestamp":{"type":"integer"},"id":{"type":"string"},"sender":{"type":"string"}},"required":["timestamp","id","sender"]}}),
@@ -810,18 +823,27 @@ pub(crate) fn tools() -> Value {
         ),
         (
             "favorite_sticker",
-            "Add the sticker in a message to My stickers (favorite: true, the default) or remove it (favorite: false). Syncs to the phone and linked devices.",
+            "Add the sticker in a message to My stickers (favorite: true, the default) or remove it (favorite: false). The result reports sync_pending when the change is saved locally and still needs to sync to linked devices.",
             json!({"chat":{"type":"string"},"sender":{"type":"string"},"id":{"type":"string"},"favorite":{"type":"boolean"}}),
             vec!["chat", "sender", "id"],
             false,
         ),
         (
+            "remove_sticker",
+            "Remove a sticker from the Brazap picker by its catalog hash and unfavorite it on linked devices. Keeps the messages that contain it. The result reports sync_pending when the favorite change still needs to sync.",
+            json!({"hash":{"type":"string"}}),
+            vec!["hash"],
+            false,
+        ),
+        #[cfg(feature = "desktop")]
+        (
             "create_sticker",
-            "Make a sticker from the photo, video or GIF in a message (videos become animated stickers of up to 8 seconds) and add it to My stickers. With sound, a video's sound plays with the sticker.",
+            "Make a sticker from a photo, video, GIF, or video sent as a file, and add it to My stickers. Uses up to 10 seconds of video, optionally with sound. The result reports sync_pending when the sticker is saved locally and still needs to sync to linked devices.",
             json!({"chat":{"type":"string"},"sender":{"type":"string"},"id":{"type":"string"},"sound":{"type":"boolean"}}),
             vec!["chat", "sender", "id"],
             false,
         ),
+        #[cfg(feature = "desktop")]
         (
             "save_gif",
             "Save the GIF or animated sticker in a message to a local path as a .gif file.",

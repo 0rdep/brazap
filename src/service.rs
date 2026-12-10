@@ -100,6 +100,7 @@ pub struct Service {
     pub(crate) mcp_events_changed: Notify,
     pub(crate) updates: RwLock<crate::updates::UpdateState>,
     pub(crate) update_lock: Mutex<()>,
+    pub(crate) sticker_sync_lock: Mutex<()>,
     pub(crate) update_channel_changed: Arc<Notify>,
     pub(crate) avatar_warming: AtomicBool,
     pub(crate) notifications_ready: AtomicBool,
@@ -158,6 +159,7 @@ impl Service {
             == Some("1")
         {
             archive.clear_read_sync().await?;
+            archive.clear_sticker_sync().await?;
             archive.database.reset_device(archive.account).await?;
             archive
                 .set_preference("session_reset_pending".into(), "0".into())
@@ -193,6 +195,7 @@ impl Service {
             mcp_events_changed: Notify::new(),
             updates: RwLock::new(updates),
             update_lock: Mutex::new(()),
+            sticker_sync_lock: Mutex::new(()),
             update_channel_changed: Default::default(),
             avatar_warming: AtomicBool::new(false),
             notifications_ready: AtomicBool::new(false),
@@ -635,8 +638,11 @@ impl Service {
     }
 
     async fn reset_unlinked_session(&self) -> Result<()> {
+        self.connection.write().await.has_session = false;
         self.archive.clear_read_sync().await?;
         self.chat_locks_ready.store(false, Ordering::Release);
+        let _sticker_sync = self.sticker_sync_lock.lock().await;
+        self.archive.clear_sticker_sync().await?;
         // Call only before starting a client, or after its store_release fence.
         self.archive.preserve_identity_links().await?;
         self.archive
@@ -828,6 +834,8 @@ impl Service {
                             }
                         }
                         service.flush_read_sync().await;
+                        let stickers = service.clone();
+                        tokio::spawn(async move { stickers.flush_sticker_sync().await });
                         if let Err(error) = service.refresh_chat_names().await {
                             log::debug!("Chat names refresh: {error}");
                         }
@@ -2593,7 +2601,10 @@ impl InboundDurabilityHook for Persistence {
         {
             return Ok(());
         }
-        service.apply_recovered_chat_locks(mutations).await
+        service.apply_recovered_chat_locks(mutations).await?;
+        drop(current);
+        tokio::spawn(async move { service.flush_sticker_sync().await });
+        Ok(())
     }
 }
 

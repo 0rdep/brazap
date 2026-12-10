@@ -72,5 +72,9 @@ not add tests unless explicitly requested, as required by `AGENTS.md`.
 `whatsapp-rust.patch` exposes an awaited callback for a full app-state
 snapshot recovered from the primary phone. Brazap uses it to commit recovered
 chat locks before declaring their state ready and resuming MCP event delivery.
+It also backports upstream's audio-sticker classification so the encrypted
+message is sent with the sticker media type.
+The pinned descriptor also retains `StickerAction.audio` (field 14 from
+Baileys `3d3ee45`), so synced favorites can keep the separate audio reference.
 `scripts/cargo` prepares the revision pinned in `Cargo.toml` in
 `.build-deps/whatsapp-rust`; the upstream reference checkout is untouched.
