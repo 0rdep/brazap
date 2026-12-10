@@ -50,15 +50,15 @@ pub(crate) struct Player {
 }
 
 impl Player {
-    pub fn new(file: tempfile::TempPath, waker: Waker) -> Self {
+    pub fn new(file: Arc<tempfile::TempPath>, waker: Waker) -> Self {
         Self::spawn(file, waker, false)
     }
 
     pub fn new_audio(file: tempfile::TempPath, waker: Waker) -> Self {
-        Self::spawn(file, waker, true)
+        Self::spawn(Arc::new(file), waker, true)
     }
 
-    fn spawn(file: tempfile::TempPath, waker: Waker, audio: bool) -> Self {
+    fn spawn(file: Arc<tempfile::TempPath>, waker: Waker, audio: bool) -> Self {
         let surface = NativeSurface::new();
         surface.set_waker(waker.clone());
         let status = Arc::new(Mutex::new(Status {

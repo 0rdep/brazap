@@ -143,6 +143,9 @@ impl Archive {
 
 impl Service {
     pub async fn asset(&self, request: AssetRequest) -> Result<Option<Asset>> {
+        if let AssetRequest::Sticker { hash } = &request {
+            self.archive.allow_sticker(hash).await?;
+        }
         if let AssetRequest::Thumbnail { chat, sender, .. }
         | AssetRequest::Image { chat, sender, .. }
         | AssetRequest::LinkPreview { chat, sender, .. } = &request
@@ -487,11 +490,6 @@ impl Service {
                                 .await?
                             {
                                 crate::playback::poster(bytes).await?
-                            } else if let Some(bytes) = self
-                                .media_for_preview(chat, sender, id, proto.clone(), &base)
-                                .await
-                            {
-                                crate::playback::poster(bytes).await?
                             } else {
                                 return Ok(None);
                             }
@@ -524,7 +522,8 @@ impl Service {
                                 .as_option()
                                 .and_then(|m| m.png_thumbnail.clone())
                         });
-                    if let Some(bytes) = thumbnail.filter(|b| !b.is_empty()) {
+                    let mut thumbnail = thumbnail.filter(|b| !b.is_empty());
+                    if !animated_sticker && let Some(bytes) = thumbnail.take() {
                         Some(resize(bytes, 360).await?)
                     } else if let Some(bytes) = self
                         .media_for_preview(chat, sender, id, proto.clone(), &base)
@@ -535,6 +534,9 @@ impl Service {
                         } else {
                             resize(bytes, 360).await?
                         })
+                    } else if let Some(bytes) = thumbnail {
+                        retry = true;
+                        Some(resize(bytes, 360).await?)
                     } else {
                         return Ok(None);
                     }
@@ -609,14 +611,12 @@ impl Service {
     ) -> Option<Vec<u8>> {
         let (kind, length) = if let Some(m) = base.image_message.as_option() {
             ("image", m.file_length)
-        } else if let Some(m) = base.video_message.as_option() {
-            ("video", m.file_length)
         } else if base.sticker_message.is_set() {
             ("sticker", None)
         } else {
             return None;
         };
-        let limit: u64 = if kind == "video" { 32 } else { 24 } * 1024 * 1024;
+        let limit: u64 = 24 * 1024 * 1024;
         if length.is_some_and(|length| length > limit) {
             return None;
         }

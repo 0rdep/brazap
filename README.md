@@ -154,6 +154,8 @@ The Windows setup, the macOS app and the AppImage update themselves (see **Updat
 
 This is an early desktop release. Windows and Linux downloads are unsigned; `checksums.sha256` lists the SHA-256 digest of every download. Voice/video playback and OS integration vary by platform. One-to-one voice and video calls are supported; see [calling details](docs/CALLING.md).
 
+For faster sticker conversion and support for more video formats, install [FFmpeg](https://ffmpeg.org/download.html). Brazap looks beside its executable and on `PATH` (including Homebrew's usual install directories on macOS). Conversion runs locally, uses at most the first ten seconds, crops stable paired black bars, and can also start from a video sent as a document. The built-in decoder can still convert H.264 MP4s without FFmpeg.
+
 ## Connect your AI agent
 
 The MCP server is **off by default**, including for existing installations. Nothing MCP-related runs until you enable it:
@@ -180,6 +182,7 @@ Attachment paths refer to the computer running Brazap. For example, if Brazap ru
 | `get_current_call` | `start_call`, `answer_call`, `end_call`, `mute_call`, `camera_call` |
 | `list_statuses`, `next_audio` | `view_status`, `reply_status`, `transcribe_audio` |
 | `business_profile` | `send_sticker`, `save_attachment`, `edit_message` |
+| | `create_sticker`, `favorite_sticker`, `remove_sticker`, `sync_stickers` |
 
 `send_album` sends 2 to 100 photos and videos as one album, like the desktop does when you attach several. WhatsApp has no caption for an album itself: each item may carry its own, and the album's caption usually goes on the first.
 

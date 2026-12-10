@@ -1,10 +1,14 @@
 //! Animated WebP stickers share one sleeping decoder worker and reuse pixel slots.
-use image::{AnimationDecoder, ImageDecoder, codecs::webp::WebPDecoder};
+use libwebp_sys::{
+    WebPAnimDecoder, WebPAnimDecoderDelete, WebPAnimDecoderGetInfo, WebPAnimDecoderGetNext,
+    WebPAnimDecoderHasMoreFrames, WebPAnimDecoderNew, WebPAnimDecoderReset, WebPAnimInfo, WebPData,
+    WebPGetInfo,
+};
 use rune::Pixels;
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    io::Cursor,
+    ptr::{self, NonNull},
     sync::{
         Arc, OnceLock,
         atomic::{AtomicU64, AtomicUsize, Ordering},
@@ -14,8 +18,8 @@ use std::{
 };
 
 const MAX_ITEMS: usize = 32;
-const MAX_BYTES: usize = 16 * 1024 * 1024;
-const MAX_ACTIVE: usize = 8;
+const MAX_BYTES: usize = 32 * 1024 * 1024;
+const DISPLAY_SIDE: u32 = 512;
 #[derive(Default)]
 struct Stats {
     frames: AtomicU64,
@@ -27,7 +31,11 @@ pub(super) fn report() -> Value {
     let Some(stats) = STATS.get() else {
         return json!({});
     };
-    json!({"frames":stats.frames.load(Ordering::Relaxed),"active":stats.active.load(Ordering::Relaxed),"estimated_bytes":stats.bytes.load(Ordering::Relaxed),"active_limit":MAX_ACTIVE})
+    json!({
+        "frames": stats.frames.load(Ordering::Relaxed),
+        "active": stats.active.load(Ordering::Relaxed),
+        "estimated_bytes": stats.bytes.load(Ordering::Relaxed)
+    })
 }
 
 // VP8X bit 1 is the animation flag (image-webp's extended-header parser).
@@ -35,7 +43,7 @@ pub(super) fn is_animated(bytes: &[u8]) -> bool {
     crate::assets::animated_webp(bytes)
 }
 enum Command {
-    Load(String, Arc<[u8]>, Pixels, u32),
+    Load(String, Arc<[u8]>, Pixels, (u32, u32)),
     Active(Vec<String>),
     Remove(String),
     /// Show the animation from its first frame again.
@@ -44,7 +52,7 @@ enum Command {
 }
 struct Handle {
     pixels: Pixels,
-    len: usize,
+    retained_bytes: usize,
 }
 pub(super) struct Player {
     tx: mpsc::Sender<Command>,
@@ -94,32 +102,31 @@ impl Player {
         if bytes.len() > 8 * 1024 * 1024 || !is_animated(&bytes) {
             return false;
         }
-        let Ok(decoder) = WebPDecoder::new(Cursor::new(bytes.as_ref())) else {
-            return false;
-        };
-        let (w, h) = decoder.dimensions();
-        if w == 0 || h == 0 || w > 1024 || h > 1024 {
+        let (mut w, mut h) = (0, 0);
+        // SAFETY: the slice remains valid for the call and both outputs are writable.
+        let valid = unsafe { WebPGetInfo(bytes.as_ptr(), bytes.len(), &mut w, &mut h) };
+        if valid == 0 || !(1..=1024).contains(&w) || !(1..=1024).contains(&h) {
             return false;
         }
-        let side = if key.starts_with("sticker:") {
-            128
-        } else if key.starts_with("image:") {
-            512
-        } else {
-            256
-        };
+        let (w, h) = (w as u32, h as u32);
         let pixels = Pixels::new();
         self.handles.insert(
             key.clone(),
             Handle {
                 pixels: pixels.clone(),
-                len: bytes.len(),
+                retained_bytes: bytes.len()
+                    + (w.min(DISPLAY_SIDE) * h.min(DISPLAY_SIDE) * 4) as usize,
             },
         );
         self.order.push_back(key.clone());
-        let _ = self.tx.send(Command::Load(key, bytes.into(), pixels, side));
+        let _ = self.tx.send(Command::Load(key, bytes, pixels, (w, h)));
         while self.handles.len() > MAX_ITEMS
-            || self.handles.values().map(|h| h.len).sum::<usize>() > MAX_BYTES
+            || self
+                .handles
+                .values()
+                .map(|h| h.retained_bytes)
+                .sum::<usize>()
+                > MAX_BYTES
         {
             let index = self
                 .order
@@ -135,11 +142,12 @@ impl Player {
         true
     }
     pub(super) fn activate(&mut self, keys: Vec<String>) {
+        // The view chooses visible animations. Keep the cache bounded, but do not
+        // leave later chat rows frozen just because earlier rows fill the viewport.
         let mut seen = HashSet::new();
         let keys: Vec<_> = keys
             .into_iter()
             .filter(|k| self.handles.contains_key(k) && seen.insert(k.clone()))
-            .take(MAX_ACTIVE)
             .collect();
         if keys != self.active {
             self.active = keys.clone();
@@ -155,55 +163,109 @@ impl Player {
         let _ = self.tx.send(Command::Active(Vec::new()));
     }
 }
+
+/// The native decoder borrows the encoded bytes and owns the reconstructed canvas.
+/// Only the animation worker creates and accesses it.
+struct Decoder {
+    handle: NonNull<WebPAnimDecoder>,
+    _data: Arc<[u8]>,
+    frame_len: usize,
+    timestamp: i32,
+}
+
+impl Decoder {
+    fn new(bytes: Arc<[u8]>, size: (u32, u32)) -> Option<Self> {
+        let input = WebPData {
+            bytes: bytes.as_ptr(),
+            size: bytes.len(),
+        };
+        // SAFETY: libwebp's demuxer borrows the bitstream, which the returned
+        // decoder keeps alive. Null options select straight-alpha RGBA output.
+        let handle = NonNull::new(unsafe { WebPAnimDecoderNew(&input, ptr::null()) })?;
+        let decoder = Self {
+            handle,
+            _data: bytes,
+            frame_len: (size.0 * size.1 * 4) as usize,
+            timestamp: 0,
+        };
+        let mut info = std::mem::MaybeUninit::<WebPAnimInfo>::uninit();
+        // SAFETY: handle is live and libwebp initializes the info on success.
+        let info = unsafe {
+            if WebPAnimDecoderGetInfo(handle.as_ptr(), info.as_mut_ptr()) == 0 {
+                return None;
+            }
+            info.assume_init()
+        };
+        ((info.canvas_width, info.canvas_height) == size).then_some(decoder)
+    }
+
+    fn next_frame(&mut self) -> Option<(&[u8], Duration)> {
+        let (mut rgba, mut timestamp) = (ptr::null_mut(), 0);
+        // SAFETY: all calls use our live decoder. GetNext returns a complete
+        // RGBA canvas valid until another mutable operation on this decoder.
+        unsafe {
+            if WebPAnimDecoderHasMoreFrames(self.handle.as_ptr()) == 0 {
+                WebPAnimDecoderReset(self.handle.as_ptr());
+                self.timestamp = 0;
+            }
+            if WebPAnimDecoderGetNext(self.handle.as_ptr(), &mut rgba, &mut timestamp) == 0
+                || rgba.is_null()
+            {
+                return None;
+            }
+            let delay_ms = timestamp.saturating_sub(self.timestamp).clamp(20, 10_000);
+            self.timestamp = timestamp;
+            Some((
+                std::slice::from_raw_parts(rgba, self.frame_len),
+                Duration::from_millis(delay_ms as u64),
+            ))
+        }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        // SAFETY: this handle is uniquely owned and the bitstream is still alive.
+        unsafe { WebPAnimDecoderDelete(self.handle.as_ptr()) };
+    }
+}
+
 struct Entry {
     bytes: Arc<[u8]>,
     pixels: Pixels,
-    frames: Option<image::Frames<'static>>,
+    frames: Option<Decoder>,
     next: Instant,
-    width: u32,
-    height: u32,
-    side: u32,
+    size: (u32, u32),
     active: bool,
     failed: bool,
 }
 impl Entry {
-    fn decoder(&self) -> Option<image::Frames<'static>> {
-        WebPDecoder::new(Cursor::new(self.bytes.clone()))
-            .ok()
-            .map(AnimationDecoder::into_frames)
-    }
     fn frame(&mut self, stats: &Stats) {
         if self.failed {
             return;
         }
+        let started = Instant::now();
         if self.frames.is_none() {
-            self.frames = self.decoder();
+            self.frames = Decoder::new(self.bytes.clone(), self.size);
         }
-        let mut frame = self.frames.as_mut().and_then(Iterator::next);
-        if frame.is_none() {
-            self.frames = self.decoder();
-            frame = self.frames.as_mut().and_then(Iterator::next);
+        let Some((rgba, delay)) = self.frames.as_mut().and_then(Decoder::next_frame) else {
+            self.failed = true;
+            self.frames = None;
+            return;
+        };
+        // Stay on the WebP's clock instead of adding decode time to every frame.
+        self.next = (self.next + delay).max(started);
+        let (w, h) = self.size;
+        if w.max(h) <= DISPLAY_SIDE {
+            // Rune already fits the texture to the tile. Normal sticker canvases
+            // don't need to be resized on the CPU for every animation frame.
+            self.pixels.set(w, h, rgba.to_vec());
+        } else if let Some(image) = image::RgbaImage::from_raw(w, h, rgba.to_vec()) {
+            let preview = image::imageops::thumbnail(&image, DISPLAY_SIDE, DISPLAY_SIDE);
+            self.pixels
+                .set(preview.width(), preview.height(), preview.into_raw());
         }
-        match frame {
-            Some(Ok(frame)) => {
-                let (numerator, denominator) = frame.delay().numer_denom_ms();
-                let delay = (numerator as f64 / denominator.max(1) as f64).clamp(33.0, 10_000.0);
-                self.next = Instant::now() + Duration::from_secs_f64(delay / 1000.0);
-                let rgba = frame.into_buffer();
-                let rgba = if rgba.width() > self.side || rgba.height() > self.side {
-                    image::imageops::thumbnail(&rgba, self.side, self.side)
-                } else {
-                    rgba
-                };
-                let (w, h) = rgba.dimensions();
-                self.pixels.set(w, h, rgba.into_raw());
-                stats.frames.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {
-                self.failed = true;
-                self.frames = None;
-            }
-        }
+        stats.frames.fetch_add(1, Ordering::Relaxed);
         if !self.active {
             self.frames = None;
         }
@@ -248,7 +310,11 @@ fn worker(rx: mpsc::Receiver<Command>, stats: Arc<Stats>) {
             Some(Command::Active(keys)) => {
                 active = keys.into_iter().collect();
                 for (key, entry) in &mut entries {
-                    entry.active = active.contains(key);
+                    let is_active = active.contains(key);
+                    if entry.active == is_active {
+                        continue;
+                    }
+                    entry.active = is_active;
                     if !entry.active {
                         entry.frames = None;
                     } else {
@@ -256,19 +322,13 @@ fn worker(rx: mpsc::Receiver<Command>, stats: Arc<Stats>) {
                     }
                 }
             }
-            Some(Command::Load(key, bytes, pixels, side)) => {
-                let Ok(decoder) = WebPDecoder::new(Cursor::new(bytes.clone())) else {
-                    continue;
-                };
-                let (width, height) = decoder.dimensions();
+            Some(Command::Load(key, bytes, pixels, size)) => {
                 let mut entry = Entry {
                     bytes,
                     pixels,
-                    frames: Some(decoder.into_frames()),
+                    frames: None,
                     next: Instant::now(),
-                    width,
-                    height,
-                    side,
+                    size,
                     active: active.contains(&key),
                     failed: false,
                 };
@@ -295,7 +355,7 @@ fn worker(rx: mpsc::Receiver<Command>, stats: Arc<Stats>) {
                     e.bytes.len()
                         + w as usize * h as usize * 4
                         + if e.frames.is_some() {
-                            e.width as usize * e.height as usize * 8
+                            e.size.0 as usize * e.size.1 as usize * 8
                         } else {
                             0
                         }
@@ -325,7 +385,13 @@ impl super::State {
                 .key(),
             ]
         } else if self.picker.open {
-            self.picker.animation_keys.clone()
+            self.picker
+                .animation_keys
+                .iter()
+                .filter(|key| self.animations.contains(key))
+                .take(4)
+                .cloned()
+                .collect()
         } else if self.details {
             self.gallery
                 .iter()
@@ -342,7 +408,7 @@ impl super::State {
                             .iter()
                             .any(|(sender, id)| *sender == m.sender && *id == m.id)
                 })
-                .map(super::media::thumbnail_key)
+                .filter_map(|m| super::media::animated_thumbnail_key(self, m))
                 .collect()
         };
         self.animations.activate(keys);

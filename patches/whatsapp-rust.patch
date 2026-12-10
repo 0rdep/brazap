@@ -40,3 +40,34 @@ index 0564c82..c8b7fd7 100644
  }
  
  /// Optional capture of history-sync bytes before attempting their receipt.
+diff --git a/wacore/src/send/classify.rs b/wacore/src/send/classify.rs
+--- a/wacore/src/send/classify.rs
++++ b/wacore/src/send/classify.rs
+@@ -38,6 +38,7 @@ macro_rules! for_each_classified_fp_wrapper {
+         $callback!(question_reply_message);
+         $callback!(spoiler_message);
+         $callback!(lottie_sticker_message);
++        $callback!(audio_sticker_message);
+         $callback!(limit_sharing_message);
+         $callback!(newsletter_admin_profile_message);
+         $callback!(newsletter_admin_profile_message_v2);
+diff --git a/waproto/build.rs b/waproto/build.rs
+--- a/waproto/build.rs
++++ b/waproto/build.rs
+@@ -84,6 +84,16 @@ const LOCAL_FIELDS: &[LocalField] = &[
+         kind: field_descriptor_proto::Type::TYPE_MESSAGE,
+         type_name: Some(".whatsapp.Message.FutureProofMessage"),
+     },
++    LocalField {
++        // StickerAction.audio from the newer Baileys schema (3d3ee45).
++        // StickerAudio's fields use the same wire tags as this AudioMessage
++        // subset. The sender copies only the fields in StickerAudio.
++        message: "SyncActionValue.StickerAction",
++        name: "audio",
++        number: 14,
++        kind: field_descriptor_proto::Type::TYPE_MESSAGE,
++        type_name: Some(".whatsapp.Message.AudioMessage"),
++    },
+ ];
+ 
+ fn main() -> std::io::Result<()> {

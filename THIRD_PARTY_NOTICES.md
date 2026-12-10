@@ -1080,6 +1080,9 @@ animated WebP stickers with webp-animation 0.9.0 (https://github.com/blaind/webp
 and libwebp-sys2 0.1.11 (https://github.com/qnighy/libwebp-sys2-rs), which bundles Google's
 libwebp (https://chromium.googlesource.com/webm/libwebp).
 
+Sticker frame resizing uses fast_image_resize 6.2.0 (https://github.com/Cykooz/fast_image_resize)
+under its Apache License 2.0 option; the license text is reproduced above.
+
 ### mp4 (MIT)
 
 ```text

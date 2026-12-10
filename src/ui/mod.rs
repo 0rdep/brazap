@@ -101,7 +101,7 @@ enum Command {
     Business(String),
     Prefetch(String, Vec<(String, String)>),
     Asset(String, AssetRequest),
-    Video(u64, Message),
+    Video(u64, Message, bool),
     Audio(u64, Message),
     /// Voice messages on screen to transcribe: generation (shared, so a newer
     /// request stops older polling), chat, messages, messages to retry and
@@ -165,7 +165,7 @@ enum Event {
     Update(Result<crate::updates::UpdateState, String>),
     Search(search::Request, Result<SearchResults, String>),
     Members(String, Result<Vec<crate::model::Member>, String>),
-    Stickers(bool, Result<Value, String>),
+    Stickers(bool, Result<picker::Catalog, String>),
     Jump(Message, u64, Result<MessagePage, String>),
     Gallery(String, String, Result<MediaPage, String>),
     Business(
@@ -173,7 +173,8 @@ enum Event {
         Result<Option<crate::model::BusinessProfile>, String>,
     ),
     Asset(String, Result<Option<Vec<u8>>, String>),
-    Video(u64, Result<tempfile::TempPath, String>),
+    Video(u64, Result<Arc<tempfile::TempPath>, String>),
+    VideoPoster(String, image::RgbaImage),
     Audio(u64, Result<tempfile::TempPath, String>),
     Transcripts(String, Vec<crate::transcription::Item>),
     AttachmentPrepared(u64, u64, Result<attachments::Prepared, String>),
@@ -772,6 +773,7 @@ async fn worker(
     let attachment_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let avatar_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let media_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    let sticker_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let mut assets = tokio::task::JoinSet::new();
     let mut interval = tokio::time::interval(Duration::from_millis(700));
     // Resuming after sleep must not replay every missed polling tick.
@@ -830,7 +832,13 @@ async fn worker(
                     Some(Command::Sticker(name,args,done))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let result=remote.call(name,args).await.map(|_|done).map_err(|e|format!("{e:#}"));
+                            let result=remote.call(name,args).await.map(|result|{
+                                if result["sync_pending"].as_bool()==Some(true) {
+                                    "My stickers updated on this device. WhatsApp sync is pending."
+                                } else {
+                                    done
+                                }
+                            }).map_err(|e|format!("{e:#}"));
                             emit(&events,&wake,Event::StickerDone(result));
                         });continue;
                     }
@@ -960,13 +968,23 @@ async fn worker(
                     }
                     Some(Command::Stickers(sync))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
-                        assets.spawn(async move {let result=remote.call("sticker_catalog",json!({"sync":sync})).await.map_err(|e|format!("{e:#}"));emit(&events,&wake,Event::Stickers(sync,result));});continue;
+                        assets.spawn(async move {
+                            let name=if sync {"sync_stickers"} else {"sticker_catalog"};
+                            let result=remote.call(name,json!({})).await
+                                .and_then(|value| Ok(serde_json::from_value(value)?))
+                                .map_err(|e|format!("{e:#}"));
+                            emit(&events,&wake,Event::Stickers(sync,result));
+                        });continue;
                     }
                     Some(Command::RememberEmoji(emoji))=>{
                         let remote=remote.clone();assets.spawn(async move {let _=remote.call("remember_emoji",json!({"emoji":emoji})).await;});continue;
                     }
                     Some(Command::Asset(key,request))=>{
-                        let slots=if matches!(&request,AssetRequest::Avatar{..}|AssetRequest::Profile{..}) {avatar_slots.clone()} else {media_slots.clone()};
+                        let slots=match &request {
+                            AssetRequest::Avatar{..}|AssetRequest::Profile{..}=>avatar_slots.clone(),
+                            AssetRequest::Sticker{..}=>sticker_slots.clone(),
+                            _=>media_slots.clone(),
+                        };
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
                             let _permit=slots.acquire_owned().await;
@@ -975,15 +993,21 @@ async fn worker(
                         });
                         continue;
                     },
-                    Some(Command::Video(generation,message))=>{
+                    Some(Command::Video(generation,message,need_poster))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
                             let result=async {
                                 let file=tempfile::Builder::new().prefix("brazap-video-").suffix(".mp4").tempfile()?.into_temp_path();
                                 remote.call("save_attachment",json!({"chat":message.chat,"sender":message.sender,"id":message.id,"path":file.to_string_lossy()})).await?;
-                                Ok::<_,anyhow::Error>(file)
+                                Ok::<_,anyhow::Error>(Arc::new(file))
                             }.await.map_err(|e|format!("{e:#}"));
-                            emit(&events,&wake,Event::Video(generation,result));
+                            emit(&events,&wake,Event::Video(generation,result.clone()));
+                            if need_poster && let Ok(file)=result {
+                                match crate::playback::loaded_video_poster(file).await {
+                                    Ok(frame)=>emit(&events,&wake,Event::VideoPoster(media::video_poster_key(&message),frame)),
+                                    Err(error)=>log::debug!("Could not read first video frame: {error:#}"),
+                                }
+                            }
                         });continue;
                     }
                     Some(Command::Audio(generation,message))=>{
@@ -1381,7 +1405,10 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             Event::StickerDone(result) => {
                 state.sticker_jobs = state.sticker_jobs.saturating_sub(1);
                 match result {
-                    Ok(done) => state.notice = Some((done.into(), None)),
+                    Ok(done) => {
+                        state.notice = Some((done.into(), None));
+                        state.refresh_open_stickers();
+                    }
                     Err(error) => {
                         state.notice = None;
                         state.error = Some(error);
@@ -1559,8 +1586,7 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                 }
             }
             Event::Stickers(sync, result) => {
-                state.receive_stickers(sync, result);
-                changed = true;
+                changed |= state.receive_stickers(sync, result);
             }
             Event::Search(request, result) => {
                 let result = result.map(|mut results| {
@@ -1699,6 +1725,18 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                         }
                         Err(error) => state.video_error = Some(error),
                     }
+                    changed = true;
+                }
+            }
+            Event::VideoPoster(key, frame) => {
+                if let Some(cache) = &state.image_cache {
+                    let (width, height) = frame.dimensions();
+                    let image = cache.rgba(width, height, frame.into_raw());
+                    state.images.insert(key.clone(), image);
+                    state.image_sizes.insert(key.clone(), [width, height]);
+                    state.image_order.retain(|k| k != &key);
+                    state.image_order.push_back(key);
+                    state.trim_images();
                     changed = true;
                 }
             }
@@ -2249,9 +2287,7 @@ fn receive_snapshot(
         if state.snapshot.revision != revision {
             state.snapshot.revision = revision;
             // The sticker catalog is not part of the snapshot; keep refreshing it.
-            if state.picker.open && !state.picker.loading {
-                state.load_picker_catalog(false);
-            }
+            state.refresh_open_stickers();
         }
         return call_changed || recovered || reconciled;
     }
@@ -2350,8 +2386,8 @@ fn receive_snapshot(
         if state.section == Section::Status {
             state.request_status_avatars();
         }
-        if refreshed && state.picker.open && !state.picker.loading {
-            state.load_picker_catalog(false);
+        if refreshed {
+            state.refresh_open_stickers();
         }
         state.request_chat_media();
         if initial_messages {
@@ -3529,6 +3565,9 @@ impl State {
             return;
         }
         if matches!(m.kind.as_str(), "image" | "video" | "sticker") {
+            if m.kind == "video" && self.images.contains_key(&media::video_poster_key(m)) {
+                return;
+            }
             if m.kind != "video"
                 && !m.has_media
                 && self
@@ -3604,19 +3643,26 @@ impl State {
 
     fn trim_images(&mut self) {
         // Bound decoded RGBA/mip data as well as entry count; originals stay in SQLite.
-        let mut bytes: u64 = self
-            .images
-            .values()
-            .filter_map(|i| i.size())
-            .map(|[w, h]| u64::from(w) * u64::from(h) * 16 / 3)
-            .sum();
+        let mut bytes = 0;
+        let mut largest_poster = 0;
+        for (key, image) in &self.images {
+            if let Some([width, height]) = image.size() {
+                let size = u64::from(width) * u64::from(height) * 16 / 3;
+                bytes += size;
+                if key.starts_with("video-poster:") {
+                    largest_poster = largest_poster.max(size);
+                }
+            }
+        }
+        // Keep room for one native-resolution poster alongside the ordinary thumbnail cache.
+        let budget = 32 * 1024 * 1024 + largest_poster;
         let viewer = self.viewer.as_ref().map(|message| {
             (
-                media::thumbnail_key(message),
+                media::display_thumbnail_key(self, message),
                 media::image_request(message).key(),
             )
         });
-        while self.image_order.len() > 96 || bytes > 32 * 1024 * 1024 {
+        while self.image_order.len() > 96 || bytes > budget {
             let Some(index) = self.image_order.iter().position(|key| {
                 viewer
                     .as_ref()
@@ -3680,9 +3726,12 @@ impl State {
         self.media_menu = None;
         self.request_thumbnail(&message);
         if message.kind == "video" {
-            let _ = self
-                .tx
-                .send(Command::Video(self.viewer_generation, message.clone()));
+            let need_poster = !self.images.contains_key(&media::video_poster_key(&message));
+            let _ = self.tx.send(Command::Video(
+                self.viewer_generation,
+                message.clone(),
+                need_poster,
+            ));
             self.viewer = Some(message);
             return;
         }
