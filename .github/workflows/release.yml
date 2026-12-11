@@ -8,6 +8,10 @@ on:
     paths:
       - Cargo.toml
       - Cargo.lock
+      - build.rs
+      - rust-toolchain.toml
+      - .cargo/config.toml
+      - assets/macos/Info.plist
       - patches/**
       - packaging/**
       - scripts/**
@@ -51,7 +55,8 @@ jobs:
             asset: brazap-macos-x86_64
             arch: x86_64
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    # Cold Intel builds can take over an hour before packaging and notarization.
+    timeout-minutes: ${{ matrix.arch && 180 || 60 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -117,9 +122,11 @@ jobs:
           USE_SCCACHE: ${{ steps.install-sccache.outcome == 'success' }}
           SCCACHE_DIR: ${{ runner.temp }}/sccache
           SCCACHE_CACHE_SIZE: 2G
+          SCCACHE_IDLE_TIMEOUT: '0'
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then
-            export MACOSX_DEPLOYMENT_TARGET=11.0
+            MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw assets/macos/Info.plist)
+            export MACOSX_DEPLOYMENT_TARGET
           fi
           if [[ "$USE_SCCACHE" == true ]]; then
             export RUSTC_WRAPPER=sccache
@@ -171,7 +178,15 @@ jobs:
         run: |
           binary='target/${{ matrix.target }}/release/${{ matrix.binary }}'
           [[ "$(lipo -archs "$binary")" == '${{ matrix.arch == 'aarch64' && 'arm64' || matrix.arch }}' ]]
-          xcrun vtool -show-build "$binary"
+          build_info=$(xcrun vtool -show-build "$binary")
+          printf '%s\n' "$build_info"
+          minos=$(awk '$1 == "minos" { print $2 }' <<< "$build_info")
+          expected=$(plutil -extract LSMinimumSystemVersion raw assets/macos/Info.plist)
+          if [[ "$minos" != "$expected" && "$minos" != "$expected.0" ]]; then
+            printf 'Expected macOS deployment target %s, got %s\n' "$expected" "$minos" >&2
+            exit 1
+          fi
+          "$binary" --version
           ./scripts/package-macos "$binary" '${{ matrix.arch }}' release
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
