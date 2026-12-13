@@ -301,10 +301,14 @@ fn retranscribe(s: &State, message: &Message) -> Option<El> {
 }
 
 /// Which model produced a transcript, for its caption's tooltip.
-fn produced_by(transcript: &crate::transcription::Transcript) -> Option<String> {
+fn produced_by(s: &State, transcript: &crate::transcription::Transcript) -> Option<String> {
     let model = crate::transcription::SpeechModel::by_name(&transcript.model)?;
     Some(super::locale::format(
-        "Transcribed on this computer with {model}",
+        if s.config.connect.is_some() {
+            "Transcribed on the server with {model}"
+        } else {
+            "Transcribed on this computer with {model}"
+        },
         &[("model", model.title.to_owned())],
     ))
 }
@@ -379,7 +383,7 @@ fn transcript(s: &State, message: &Message, width: f32) -> Option<El> {
             .center_y()
             .max_w(width)
             .child(note(super::locale::tr("No speech detected")).shrink());
-        if let Some(help) = produced_by(t) {
+        if let Some(help) = produced_by(s, t) {
             line = line.help(help);
         }
         if let Some(button) = retranscribe(s, message) {
@@ -404,7 +408,7 @@ fn transcript(s: &State, message: &Message, width: f32) -> Option<El> {
             .center_y()
             .child(icon(&TRANSCRIPT, 12.0).color(MINT.alpha(0.8)))
             .child(label(super::locale::tr("Transcript"), 10.0, MUTED));
-        if let Some(help) = produced_by(t) {
+        if let Some(help) = produced_by(s, t) {
             caption = caption.help(help);
         }
         let mut header = row().gap(8.0).center_y().child(caption);

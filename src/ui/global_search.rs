@@ -166,16 +166,16 @@ impl Destination {
         })
     }
 
-    fn open(self, s: &mut State) {
+    fn open(self, s: &mut State, tx: &mut Tx) {
         use sidebar::Screen;
         match self {
             Self::Messages => {
                 let kind = s.chat_kind;
-                sidebar::show(s, Screen::Chats(kind));
+                sidebar::show(s, Screen::Chats(kind), tx);
             }
-            Self::Calls => sidebar::show(s, Screen::Calls),
-            Self::Status => sidebar::show(s, Screen::Status),
-            Self::Settings => s.open_preferences(),
+            Self::Calls => sidebar::show(s, Screen::Calls, tx),
+            Self::Status => sidebar::show(s, Screen::Status, tx),
+            Self::Settings => s.open_preferences(tx),
         }
     }
 }
@@ -377,6 +377,7 @@ fn hits(s: &State) -> Vec<Hit<'_>> {
     rows.extend(
         Page::ALL
             .into_iter()
+            .filter(|page| *page != Page::Devices || s.config.connect.is_some())
             .filter(|&page| settings || settings_match(page, &query))
             .map(Hit::Setting),
     );
@@ -395,7 +396,7 @@ fn choose(s: &mut State, key: &str, action: Option<Action>, tx: &mut Tx) {
         Some(Hit::Destination(destination)) => {
             let destination = *destination;
             close(s);
-            destination.open(s);
+            destination.open(s, tx);
         }
         Some(Hit::Chat(chat)) => {
             let jid = chat.jid.clone();
@@ -455,7 +456,7 @@ fn choose(s: &mut State, key: &str, action: Option<Action>, tx: &mut Tx) {
         Some(Hit::Setting(page)) => {
             let page = *page;
             close(s);
-            s.open_preferences();
+            s.open_preferences(tx);
             s.preferences_page(page);
         }
         None => {}

@@ -552,6 +552,9 @@ impl Service {
     }
 
     pub async fn check_updates(&self, download: bool) -> Result<UpdateState> {
+        if self.config.server {
+            return Ok(self.updates.read().await.clone());
+        }
         if self.config.demo && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check") {
             return Ok(self.updates.read().await.clone());
         }

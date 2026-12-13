@@ -1,0 +1,278 @@
+# Brazap on a server
+
+One owner, one WhatsApp profile, multiple trusted computers. The normal
+`brazap` command starts locally by default. Choose WSS over private or public DNS,
+or use SSH without setting up a TLS proxy.
+
+```text
+Owner desktop  ── WSS /v1/sync or SSH ─────── authenticated local IPC ─┐
+                                                                     ├─ Service ─ WhatsApp
+MCP agent      ── HTTPS or SSH ────── 127.0.0.1:3789/mcp + OAuth ────┘     └─ SQLite
+```
+
+## 1. VPS (Linux)
+
+Choose **one** installation method: [Docker Compose](DOCKER.md) or
+[systemd](SYSTEMD.md). Both guides include startup, backups and upgrades.
+Skip to [desktop setup](#2-desktop-over-wss-private-or-public-dns) if installed.
+
+Use a dedicated, unprivileged account for the service and owner SSH login.
+The VPS is a linked WhatsApp device: it holds session keys, chat history,
+retained media and transcripts. Choose a trusted host and encrypted storage.
+Use the same Brazap revision on both machines.
+
+With the [build prerequisites](DEVELOPMENT.md) and the pinned Rust toolchain,
+run from this source tree:
+
+```sh
+./scripts/cargo build --locked --release --no-default-features --features media,transcription
+sudo install -m755 target/release/brazap /usr/local/bin/brazap
+```
+
+`media` includes sticker conversion without Rune, camera or audio devices.
+Omit `,transcription` to skip the speech engine on a small server. FFmpeg
+on the server is optional. Install the user service **as the service user**:
+
+```sh
+install -Dm644 packaging/linux/brazap-server.service ~/.config/systemd/user/brazap-server.service
+sudo loginctl enable-linger "$USER"
+systemctl --user daemon-reload
+systemctl --user enable --now brazap-server
+systemctl --user status brazap-server
+journalctl --user -u brazap-server -n 50
+```
+
+An administrator can run `loginctl enable-linger USER` for an account without
+sudo. Linger starts the user service at boot and keeps it running after logout.
+Use the same default profile for the systemd unit and noninteractive SSH login.
+If you override `BRAZAP_DATA_DIR`, both must use the same **absolute** private
+directory. A `--data-dir` on the desktop only selects local client data.
+The unit follows the saved MCP setting (off initially).
+
+To try fictional data first, run `brazap --server --demo` in the foreground
+instead of starting the unit, and add `--demo` to the desktop commands.
+It uses a separate demo subdirectory. Stop it before starting the real unit.
+
+## 2. Desktop over WSS (private or public DNS)
+
+For the basic systemd unit only, run `systemctl --user edit brazap-server` and add
+the following if not already configured. Docker Compose enables port 3790 by default.
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/local/bin/brazap --server --sync-port 3790
+```
+
+Restart with `systemctl --user restart brazap-server`. Port 3790 is a plaintext
+WebSocket **loopback** target for the reverse proxy only. Use a trusted proxy
+on the same host; TLS terminates there and it can see device credentials.
+Do not log request bodies or authorization headers.
+
+- **Tailscale:** enable MagicDNS and HTTPS for the tailnet. Run
+  `tailscale serve --bg http://127.0.0.1:3790` and use the exact hostname
+  printed by `tailscale serve status`, e.g. `brazap.example.ts.net`. Use
+  tailnet grants to limit access. Do not enable Funnel for a private service.
+- **Public DNS:** point `brazap.example.org` at the VPS and configure Caddy
+  as below. Only the TLS proxy is reachable from the Internet. Limit upgrade
+  rates, concurrent connections and OAuth registrations at the network edge.
+  Preserve the original Host, allow WebSocket upgrades, disable buffering of
+  event streams and use idle timeouts over 60 seconds. Remove the second
+  `handle` block if using only desktop sync.
+
+```caddyfile
+brazap.example.org {
+    handle /v1/sync {
+        reverse_proxy 127.0.0.1:3790
+    }
+    handle {
+        reverse_proxy 127.0.0.1:3789
+    }
+}
+```
+
+For custom private DNS use a matching TLS certificate. To trust an internal CA,
+set `BRAZAP_SYNC_CA` on the desktop to a PEM file containing its root certificate.
+Plain `ws://`, untrusted certificates and mismatched DNS names are rejected.
+
+### First device and subsequent devices
+
+The desktop starts in **Local** mode. Click **Connect to server** on the
+linking screen or **Settings → Connection mode → Remote server**, enter
+the hostname (e.g. `brazap.example.ts.net`) and click **Apply and restart**.
+The hostname is interpreted as WSS. The choice belongs to this computer,
+not to the WhatsApp account. Switching modes does not copy or unlink a profile.
+Choose **Local** to switch back. The connection selector also works on the
+offline screen. `brazap --local` and `brazap --connect HOST` override the
+saved choice for one launch; plain CLI host aliases use SSH, `wss://` uses TLS.
+The demo selection is stored separately. Server and administration commands
+ignore the saved selection.
+
+1. As the service user on the VPS run `brazap --invite`. This prints a random
+   single-use invitation valid for five minutes. A new invitation or restarting
+   the server invalidates the old one. Keep the code out of URLs and shell arguments.
+2. Run `brazap --connect wss://brazap.example.org` on the desktop. Verify
+   the hostname and paste the invitation. This authorizes the computer to
+   administer Brazap. WhatsApp linking via QR/phone is separate and is only
+   required if the server has no linked WhatsApp session.
+3. For another computer, generate an invitation in **Settings → Sync devices**
+   on an authorized desktop. Alternatively, copy the new computer's device code
+   into that page, approve it and click Connect on the new computer with the
+   invitation field empty. Compare the entire device code via a trusted channel.
+4. Reuse the same hostname and client profile. The computer stores `sync.key`
+   in its private client directory. Only device fingerprints persist in server
+   SQLite. **Each device has full owner access**, including authorizing other
+   devices. Revoke a lost computer from another desktop or the VPS. Revocation
+   closes active WSS connections and cancels pending invitations; it cannot
+   erase previously downloaded content or undo operations already submitted.
+   SSH owner access must be revoked separately through sshd.
+
+CLI equivalents (add `--demo` to **every** command for a demo profile):
+
+```sh
+# Trusted desktop; omit --connect on the VPS
+brazap --connect wss://brazap.example.org --invite
+brazap --connect wss://brazap.example.org --devices
+brazap --connect wss://brazap.example.org --approve DEVICE_CODE
+brazap --connect wss://brazap.example.org --revoke DEVICE_CODE
+# New desktop: show the public device code OR read an invitation from stdin
+brazap --connect wss://brazap.example.org --device-code
+brazap --connect wss://brazap.example.org --pair
+```
+
+### Alternative: desktop over SSH
+
+Configure an SSH alias in `~/.ssh/config` on the owner's computer:
+
+```sshconfig
+Host brazap-vps
+    HostName vps.example.org
+    User brazap
+    IdentityFile ~/.ssh/brazap_owner
+    IdentitiesOnly yes
+```
+
+Verify the server host key on first login. Load your key in the SSH agent if it
+has a passphrase. Noninteractive shells must find `brazap` and print no banners
+to stdout. Check the connection before opening the desktop:
+
+```sh
+ssh brazap-vps brazap --version
+brazap --connect brazap-vps --diagnostics
+brazap --connect brazap-vps
+```
+
+Scan the QR in the window using **WhatsApp → Linked devices**, or use phone
+linking. Closing the window only closes the SSH channels. If the VPS goes
+offline the desktop retries reads, never starts a second WhatsApp session and
+does not automatically replay an ambiguous send. Check the conversation before
+resending after a network interruption.
+
+## 3. MCP on another machine
+
+### HTTPS with OAuth
+
+To use MCP directly over DNS, route `/mcp`, `/oauth/*` and `/.well-known/*`
+to the MCP listener using a trusted TLS proxy, e.g. the Caddyfile above.
+Add `Environment=BRAZAP_MCP_ORIGIN=https://brazap.example.org` to the
+server unit under `[Service]`, restart and enable MCP in Settings.
+For a private tailnet, run the proxy only on the tailnet interface with a
+matching certificate, or use the SSH tunnel below. The single-target Tailscale
+Serve example above only routes desktop sync.
+
+Use `https://brazap.example.org/mcp` in the agent. The configured origin fixes
+the Host, OAuth issuer and token resource. Moving to a different origin requires
+reauthorization. OAuth callbacks currently require a loopback URI on the agent's
+computer. Use a client with PKCE S256 and a browser there. Compare the approval
+code in the browser with the request in Brazap before granting read or actions.
+Agents never need a desktop invitation. Leave the origin unset for SSH access.
+
+### SSH tunnel (default MCP origin)
+
+Enable **Settings → MCP** in the connected desktop. An agent on the VPS can
+use `http://127.0.0.1:3789/mcp` directly. For any other machine, run the
+following there, independently of the desktop:
+
+```sh
+ssh -NT -a -x -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 \
+  -o ServerAliveCountMax=3 -L 127.0.0.1:3789:127.0.0.1:3789 brazap-mcp
+```
+
+Configure `brazap-mcp` as a separate SSH alias with a **forward-only** key.
+For example, on the VPS add this line to the dedicated tunnel user's
+`~/.ssh/authorized_keys`, replacing the key material:
+
+```text
+restrict,port-forwarding,permitopen="127.0.0.1:3789",command="/bin/false" ssh-ed25519 AAAA... agent
+```
+
+For a dedicated tunnel user also set `AllowTcpForwarding local` and
+`AllowStreamLocalForwarding no` in its `Match User` block in sshd_config.
+Do not give agents the owner's SSH login: that grants desktop administration
+including pairing, approval and logout. Verify the host key before unattended
+use. A Linux agent can install `packaging/linux/brazap-mcp-tunnel.service`
+as a user unit using the same steps as above (substitute `brazap-mcp-tunnel`
+for `brazap-server`). The key must be available to the user service at boot.
+
+Configure Streamable HTTP + OAuth with **`http://127.0.0.1:3789/mcp`**.
+Keep the same port for OAuth discovery, issuer and resource validation.
+Run the browser and client where the loopback tunnel is available. A local
+Brazap MCP listener cannot share that port. To use a different port, set
+`Environment=BRAZAP_MCP_PORT=13789` under `[Service]` on the VPS, reload
+systemd and restart Brazap. Replace 3789 throughout the tunnel command,
+SSH key restrictions, tunnel unit and MCP URL. Approve the new client in the
+owner's desktop. Read and actions are separate grants. Once authorized, an
+agent with token refresh can operate while the desktop is closed. Expired or
+revoked credentials require authorization again. A cloud agent that cannot
+reach this loopback URL needs a tunnel-capable host or connector.
+
+## Operations and migration
+
+- Fresh pairing creates a new archive; WhatsApp history sync may be incomplete.
+  To keep an existing archive, **stop** the original desktop and service first,
+  back up the profile, and transfer `brazap.db` and any matching `-wal` and
+  `-shm` files together over SSH into the stopped server's private directory
+  (normally `~/.local/share/brazap` on Linux). Retain the original as an
+  offline backup. Do not run two copies of the linked session. Never copy
+  `instance.json`, locks, staged updates or logs. Review saved MCP grants
+  and settings on migration; `BRAZAP_MCP=0` overrides them while auditing.
+- Stop the user service before a filesystem backup, restore or binary upgrade.
+  Replace the executable and restart the service. Update the desktop separately.
+  The server does not stage desktop updates. Keep free space for SQLite,
+  the model, and temporary transfers. Check **Settings → Storage**.
+- If a tunnel fails, check `systemctl --user status`, then SSH diagnostics.
+  `curl -i http://127.0.0.1:3789/mcp` without a token should not return chat
+  data. Do not expose IPC, `instance.json` or the OAuth listener publicly.
+
+## Architecture review
+
+| Boundary | Decision |
+| --- | --- |
+| Session and persistence | `Service::open/run` and `Archive::open` remain the only owners. `service.lock` excludes a second server. The SDK backend, durability hooks, outbox and locked-chat checks stay on the VPS. |
+| Desktop RPC | `ipc::Remote` selects local IPC or a bounded pool of SSH or WSS channels. Protocol version 2 checks server and demo identity. The local IPC token stays on the VPS. |
+| Sync | A revision subscription coalesces bursts for 65 ms and renews after 25 s. A 10 s heartbeat skips unchanged archive reads, with a 60 s reconciliation. The dedicated sync channel sends changed fields and reuses list rows by index, compressing frames ≥1 KiB. Reconnection starts a fresh baseline. Actual changes still rebuild a snapshot on the VPS. |
+| Files | The desktop sends a basename and streams file bytes independently of JSON frames. Private temporary staging is removed on completion; downloads replace the chosen local file only after all bytes arrive. MCP tools accepting filesystem paths are unavailable in server mode. |
+| Permissions | Desktop owner RPC is separate from the OAuth MCP surface. A tunnel gives network reachability, not a grant. MCP discovery and calls use the same scoped tool filter. |
+| Desktop hardware | Playback, recording and file pickers stay local. Calls using microphone/camera and native incoming notifications are not relayed. Settings, retention and transcription belong to the server. |
+
+Focus and read leases expire per connection after 25 seconds. The WhatsApp
+account still shares a single contact presence subscription and activation
+target. This is not a multi-user deployment.
+
+## Rollout checklist
+
+1. **Rehearse with `--demo`.** Check that diagnostics reports the server PID,
+   the desktop displays fictional chats, and the client profile contains no
+   `brazap.db`. Restart the service and confirm the history is still there.
+2. **Cut over once.** Stop the local owner, preserve an offline backup, then
+   migrate or pair as described above. Verify recent and older messages,
+   saved stickers and locked-chat visibility before enabling agents.
+3. **Enable unattended access.** Start with a read-only grant. Close the
+   desktop and check `get_status` from the agent, then reboot the VPS and
+   confirm service startup, tunnel recovery and OAuth client reconnection.
+   Grant actions only to agents that need them.
+4. **Rollback.** Stop the VPS service and tunnel first. If using the migrated
+   session, bring the latest stopped database back to the original machine
+   before launching locally. An old backup lacks subsequent messages and
+   protocol state. A newly paired VPS is a separate linked device and can
+   be unlinked from the phone.

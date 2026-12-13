@@ -381,7 +381,11 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     super::locale::configure(&s.preferences.value.appearance);
     let connected = s.authenticated;
     let mut layer = Vec::new();
-    let content = if connected {
+    let content = if s.connection.open {
+        super::preferences::connection_view(s)
+    } else if let Some(id) = &s.sync_id {
+        super::preferences::link_device(s, id)
+    } else if connected {
         sidebar::layout(s, cx, &mut layer)
     } else if super::startup::loading(s) {
         super::startup::view(s, cx.is_reduced_motion())
@@ -414,6 +418,9 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             },
         );
     root = root.child(content);
+    if !connected && !s.connection.open {
+        root = root.child(super::preferences::connection_button(s));
+    }
     if let Some((notice, _)) = s.notice.as_ref().filter(|_| s.error.is_none()) {
         let mut toast = row()
             .key("notice-banner")
@@ -742,7 +749,7 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
             }
             names
         });
-    let header = if jid.ends_with("@g.us") {
+    let header = if jid.ends_with("@g.us") || s.config.connect.is_some() {
         header
     } else {
         header
@@ -771,13 +778,15 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
         .on_at_bottom(|s: &mut State, at| s.detached = !at)
         // The selection preview follows the pointer over the list, and only lights after
         // it moved with Shift held, so typing capitals with the pointer elsewhere stays still.
-        .on_pointer_move(|s: &mut State, _| {
+        .on_pointer_move_local(|s: &mut State, _, tx| {
             let shifted = super::actions::shift_only(s.held_mods);
             if !s.messages_hovered || (shifted && !s.pointer_since_shift) {
                 s.messages_hovered = true;
                 if shifted {
                     s.pointer_since_shift = true;
                 }
+            } else {
+                tx.live_only();
             }
         })
         .on_hover_change(|s: &mut State, inside, _| {
@@ -843,15 +852,15 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
                         }
                     },
                 )
+                .virtual_rows_version(s.timeline_version)
                 .on_visible_rows(|s: &mut State, range| {
                     let start = range.start.saturating_sub(1).min(s.timeline.len());
                     let end = (start + range.len() + 1).min(s.timeline.len());
-                    let visible = media::include_grouped_stickers(s, start..end);
-                    s.visible_media = s.timeline[visible]
-                        .iter()
-                        .map(|m| (m.sender.clone(), m.id.clone()))
-                        .collect();
-                    s.request_chat_media();
+                    s.visible_timeline = (
+                        s.timeline_version,
+                        media::include_grouped_stickers(s, start..end),
+                    );
+                    s.request_visible_chat_media();
                     s.request_transcripts(Vec::new(), false);
                     if s.detached
                         && !s.loading_chat

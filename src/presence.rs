@@ -26,6 +26,20 @@ pub(crate) struct Watch {
 }
 
 impl Watch {
+    pub(crate) fn activity_timeout(&self) -> Duration {
+        self.activity.map_or(ACTIVITY_TTL, |(_, at)| {
+            ACTIVITY_TTL.saturating_sub(at.elapsed())
+        })
+    }
+
+    pub(crate) fn expire_activity(&mut self) -> bool {
+        if self.activity_timeout().is_zero() {
+            self.activity = None;
+            true
+        } else {
+            false
+        }
+    }
     fn matches(&self, jid: &whatsapp_rust::Jid) -> bool {
         let jid = jid.to_non_ad().to_string();
         self.chat

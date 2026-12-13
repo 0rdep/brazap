@@ -666,6 +666,9 @@ pub struct Snapshot {
     pub chats: Vec<Chat>,
     pub messages: Vec<Message>,
     pub selected_chat: Option<String>,
+    /// Revisions are process-local; an SSH desktop can outlive the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_instance: Option<String>,
     pub revision: u64,
     #[serde(default)]
     pub calls: Vec<Call>,

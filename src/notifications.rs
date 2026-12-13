@@ -18,6 +18,8 @@ use crate::{
 /// UI ownership is a lease: a headless service must not consume a deep link.
 #[derive(Default)]
 pub(crate) struct Desktop {
+    active: std::collections::HashMap<String, (Instant, Option<String>)>,
+    expiring: bool,
     seen: Option<Instant>,
     pid: u32,
     chat: Option<String>,
@@ -63,14 +65,50 @@ pub fn chat_from_link(link: &str) -> Result<String> {
 }
 
 impl Service {
+    /// A network loss or a closed SSH client must not leave the VPS
+    /// suppressing notifications on the phone indefinitely.
+    fn expire_desktop_presence(self: &std::sync::Arc<Self>) {
+        let weak = std::sync::Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(service) = weak.upgrade() else { break };
+                let mut desktop = service.desktop.lock().await;
+                desktop
+                    .active
+                    .retain(|_, (seen, _)| seen.elapsed() < service.desktop_lease());
+                let next = desktop
+                    .active
+                    .values()
+                    .map(|(seen, _)| *seen + service.desktop_lease())
+                    .min();
+                if let Some(next) = next {
+                    drop(desktop);
+                    drop(service);
+                    tokio::time::sleep_until(next.into()).await;
+                } else {
+                    desktop.expiring = false;
+                    drop(desktop);
+                    service.sync_presence(false).await;
+                    service.watch_presence(None).await;
+                    break;
+                }
+            }
+        });
+    }
+
+    fn desktop_lease(&self) -> Duration {
+        Duration::from_secs(if self.config.server { 25 } else { 5 })
+    }
+
     pub async fn activate_desktop(&self, chat: Option<String>) -> Result<Value> {
         let chat = chat.map(|chat| activation_target(&chat)).transpose()?;
         let mut desktop = self.desktop.lock().await;
         let available = desktop
             .seen
-            .is_some_and(|seen| seen.elapsed() < Duration::from_secs(5));
+            .is_some_and(|seen| seen.elapsed() < self.desktop_lease());
         if available {
             desktop.activation = Some(chat);
+            self.changed();
         }
         Ok(json!({"accepted": available, "pid": desktop.pid}))
     }
@@ -80,18 +118,46 @@ impl Service {
         pid: u32,
         chat: Option<String>,
         focused: bool,
+        session: Option<&str>,
     ) -> Value {
         let mut desktop = self.desktop.lock().await;
         desktop.seen = Some(Instant::now());
         desktop.pid = pid;
-        desktop.chat = chat.clone();
+        let visible = focused.then(|| chat.clone()).flatten();
+        let mut active = focused;
+        let mut check_read = focused;
+        if self.config.server {
+            let id = session.unwrap_or("local");
+            if focused {
+                let prior = desktop
+                    .active
+                    .insert(id.to_owned(), (Instant::now(), visible.clone()));
+                check_read = prior.is_none_or(|(_, old)| old != visible);
+                if !desktop.expiring {
+                    desktop.expiring = true;
+                    self.expire_desktop_presence();
+                }
+            } else {
+                desktop.active.remove(id);
+            }
+            active = !desktop.active.is_empty();
+        }
+        desktop.chat = visible;
         let activation = desktop.activation.take();
         drop(desktop);
         #[cfg(all(target_os = "windows", feature = "desktop"))]
-        let focused = focused && crate::windows_integration::is_foreground(pid);
-        self.sync_presence(focused).await;
-        self.watch_presence(chat.clone()).await;
-        if let Some(chat) = chat {
+        let active =
+            active && (self.config.server || crate::windows_integration::is_foreground(pid));
+        self.sync_presence(active).await;
+        if !self.config.server || focused || !active {
+            self.watch_presence(if self.config.server && !focused {
+                None
+            } else {
+                chat.clone()
+            })
+            .await;
+        }
+        if check_read && let Some(chat) = chat {
             // Both checks resolve the chat's aliases; load them once per poll.
             let unread_on_screen = self
                 .archive
@@ -153,11 +219,31 @@ impl Service {
     }
 
     pub(crate) async fn desktop_viewing(&self, chat: &str) -> bool {
+        if self.config.server {
+            let chats: Vec<_> = self
+                .desktop
+                .lock()
+                .await
+                .active
+                .values()
+                .filter(|(seen, _)| seen.elapsed() < self.desktop_lease())
+                .filter_map(|(_, chat)| chat.clone())
+                .collect();
+            if chats.is_empty() {
+                return false;
+            }
+            let Ok(ids) = self.archive.identities().await else {
+                return false;
+            };
+            return chats
+                .iter()
+                .any(|active| ids.canonical(active) == ids.canonical(chat));
+        }
         let (active, pid) = {
             let desktop = self.desktop.lock().await;
             if desktop
                 .seen
-                .is_none_or(|seen| seen.elapsed() >= Duration::from_secs(5))
+                .is_none_or(|seen| seen.elapsed() >= self.desktop_lease())
             {
                 return false;
             }

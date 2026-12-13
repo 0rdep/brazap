@@ -48,10 +48,8 @@ impl Archive {
         chat: String,
         cursor: crate::model::MessageCursor,
     ) -> Result<Option<Message>> {
-        self.allow_chat(&chat).await?;
-        anyhow::ensure!(chat != CHAT, "Use the status viewer for status updates");
+        let identities = self.chat_history_identities(&chat).await?;
         let account = self.account as i64;
-        let identities = self.identities().await?;
         let aliases = identities.aliases_json(&chat);
         let row: Option<crate::storage::MessageRow> = self.sql().read(move |conn| {
             diesel::sql_query(format!("{} WHERE m.account=? AND m.chat IN (SELECT value FROM json_each(?)) AND json_extract(m.payload,'$.kind')='audio' AND (m.timestamp,m.id,m.sender)>(?,?,?) AND NOT EXISTS(SELECT 1 FROM brazap_deletions d WHERE d.account=m.account AND d.chat=m.chat AND d.id=m.id) ORDER BY m.timestamp,m.id,m.sender LIMIT 1",crate::storage::MESSAGE_SELECT))

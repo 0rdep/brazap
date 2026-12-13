@@ -1,0 +1,9 @@
+services:
+  brazap:
+    command: ["--server", "--demo", "--sync-port", "3791"]
+    environment:
+      BRAZAP_MCP: "0"
+      BRAZAP_MCP_PORT: "3792"
+    healthcheck:
+      test: ["CMD-SHELL", "brazap --demo --devices >/dev/null"]
+      start_interval: 3s

@@ -1,0 +1,139 @@
+//! Owner-only protocol over WSS or OpenSSH. The server's instance token stays
+//! on the server. One request per channel at a time; file bodies follow the
+//! JSON header as exactly `length` bytes, outside the JSON frame limit.
+use super::{BRIDGE_VERSION, Remote, read_message, write_message};
+use crate::config::Config;
+use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
+use std::path::Path;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+mod delta;
+
+#[cfg(feature = "desktop")]
+mod client;
+#[cfg(feature = "desktop")]
+pub(super) use client::Client;
+
+#[derive(PartialEq)]
+enum Transfer {
+    Upload,
+    Download,
+    None,
+}
+
+fn transfer(method: &str, params: &Value) -> Result<Transfer> {
+    if method != "brazap/call" {
+        return Ok(Transfer::None);
+    }
+    match params["name"].as_str() {
+        Some("send_attachment" | "send_voice") => Ok(Transfer::Upload),
+        Some("save_attachment" | "save_sticker_sound" | "save_gif" | "save_profile_image") => {
+            Ok(Transfer::Download)
+        }
+        // Desktop albums already use start_album + individual uploads.
+        Some("send_album") => anyhow::bail!("Use individual album uploads over SSH"),
+        _ => Ok(Transfer::None),
+    }
+}
+
+async fn copy_exact(
+    input: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+    length: u64,
+) -> Result<()> {
+    let copied = tokio::io::copy(&mut input.take(length), output).await?;
+    ensure!(copied == length, "Incomplete Brazap transfer");
+    output.flush().await?;
+    Ok(())
+}
+
+/// Launched by sshd as the service user. No network listener, database or
+/// WhatsApp client here. Refuse a normal desktop's local service.
+pub async fn serve_stdio(config: &Config) -> Result<()> {
+    ensure!(config.connect.is_none(), "Cannot chain SSH bridges");
+    let remote = Remote::load(config)?;
+    serve(config, remote, tokio::io::stdin(), tokio::io::stdout()).await
+}
+
+pub(super) async fn serve(
+    config: &Config,
+    remote: Remote,
+    input: impl AsyncRead + Unpin,
+    mut output: impl AsyncWrite + Unpin,
+) -> Result<()> {
+    let info = remote.request("brazap/server", json!({})).await?;
+    ensure!(
+        info["server"] == true && info["protocol"] == BRIDGE_VERSION && info["demo"] == config.demo,
+        "Start a matching Brazap --server first"
+    );
+    let mut input = BufReader::new(input);
+    write_message(&mut output, &info).await?;
+    let mut baseline = delta::Baseline::default();
+    let session = uuid::Uuid::new_v4().to_string();
+    while let Some(header) = read_message(&mut input).await? {
+        let method = header["method"].as_str().context("Missing method")?;
+        ensure!(
+            method.starts_with("brazap/") || method == "ping",
+            "Expected desktop RPC"
+        );
+        let mut params = header["params"].clone();
+        if method == "brazap/sync" {
+            baseline.prepare(&mut params);
+            params["session"] = json!(session);
+        }
+        let direction = transfer(method, &params)?;
+        // Keep the private directory alive until the service has opened the
+        // upload or the download has been flushed. No client directory crosses SSH.
+        let staging;
+        let mut download = None;
+        if direction != Transfer::None {
+            staging = tempfile::Builder::new()
+                .prefix("brazap-transfer-")
+                .tempdir_in(&config.data_dir)?;
+            let name = if direction == Transfer::Upload {
+                header["filename"].as_str().context("Missing upload name")?
+            } else {
+                "download"
+            };
+            ensure!(
+                Path::new(name).file_name().and_then(|v| v.to_str()) == Some(name)
+                    && !name.contains(['/', '\\', '\0']),
+                "Invalid file name"
+            );
+            let path = staging.path().join(name);
+            params["arguments"]["path"] = json!(path);
+            if direction == Transfer::Upload {
+                let length = header["length"].as_u64().context("Missing upload size")?;
+                let mut file = tokio::fs::File::create_new(&path).await?;
+                copy_exact(&mut input, &mut file, length).await?;
+            } else {
+                download = Some(path);
+            }
+        }
+        let result = match remote.request_wait(method, params, None).await {
+            Ok(result) => result,
+            Err(error) => {
+                write_message(&mut output, &json!({"error": format!("{error:#}")})).await?;
+                // A restart invalidates the IPC address and token. A fresh
+                // channel will discover the new owner; never replay a send.
+                if remote.request("ping", json!({})).await.is_err() {
+                    break;
+                }
+                continue;
+            }
+        };
+        if let Some(path) = download {
+            let mut file = tokio::fs::File::open(path).await?;
+            let length = file.metadata().await?.len();
+            write_message(&mut output, &json!({"result":result,"length":length})).await?;
+            copy_exact(&mut file, &mut output, length).await?;
+        } else if method == "brazap/sync" {
+            baseline
+                .send(&mut output, header["params"]["chat"].clone(), result)
+                .await?;
+        } else {
+            write_message(&mut output, &json!({"result":result})).await?;
+        }
+    }
+    Ok(())
+}

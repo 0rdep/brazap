@@ -399,7 +399,7 @@ fn message_items(s: &State, m: &Message) -> El {
         },
     ));
     let forward = m.clone();
-    body.child(item(
+    body = body.child(item(
         "Forward message",
         m.forwardable(),
         false,
@@ -408,10 +408,20 @@ fn message_items(s: &State, m: &Message) -> El {
             s.close_viewer();
             s.begin_selection(forward.clone());
         },
-    ))
+    ));
+    if m.forwardable() && s.forwarding.is_none() {
+        let target = m.clone();
+        body = body.child(item("Delete message…", true, true, move |s, _| {
+            s.close_context_menu();
+            s.close_viewer();
+            s.begin_message_deletion(target.clone());
+        }));
+    }
+    body
 }
 
 pub(super) fn menu(s: &State) -> Vec<El> {
+    const POINTER_ANCHOR: &str = "context-menu-pointer";
     let (body, point, anchor) = if let Some(open) = &s.context_menu {
         (
             match &open.target {
@@ -420,35 +430,35 @@ pub(super) fn menu(s: &State) -> Vec<El> {
                 Target::Message(m) => message_items(s, m),
             },
             Some(open.point),
-            None,
+            POINTER_ANCHOR.to_owned(),
         )
     } else if let Some((key, m)) = &s.media_menu {
-        (message_items(s, m), None, Some(format!("options-{key}")))
+        (message_items(s, m), None, format!("options-{key}"))
     } else {
         return Vec::new();
     };
-    let popup = if let Some([x, y]) = point {
-        let height = 300.0;
-        glass(body).absolute(
-            x.clamp(8.0, (s.viewport[0] - 242.0).max(8.0)),
-            y.clamp(8.0, (s.viewport[1] - height).max(8.0)),
-        )
-    } else {
-        rune_kit::popover::anchored(
-            kit(),
-            rune_kit::popover::raised(kit(), body, 12.0),
-            anchor.as_deref().unwrap(),
-            rune_kit::Placement::BottomEnd,
-            6.0,
-        )
-    };
-    vec![
+    let mut layer = vec![
         el().absolute(0.0, 0.0)
             .w_full()
             .h_full()
             .on_press(|s: &mut State| s.close_context_menu()),
-        popup.key("context-menu").role("menu"),
-    ]
+    ];
+    let (surface, placement, gap) = if let Some([x, y]) = point {
+        layer.push(el().key(POINTER_ANCHOR).absolute(x, y).w(1.0).h(1.0));
+        (glass(body), rune_kit::Placement::BottomStart, 0.0)
+    } else {
+        (
+            rune_kit::popover::raised(kit(), body, 12.0),
+            rune_kit::Placement::BottomEnd,
+            6.0,
+        )
+    };
+    layer.push(
+        rune_kit::popover::anchored(kit(), surface, &anchor, placement, gap)
+            .key("context-menu")
+            .role("menu"),
+    );
+    layer
 }
 
 pub(super) fn confirmation(s: &State) -> Option<El> {

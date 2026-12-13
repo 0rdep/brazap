@@ -1,0 +1,15 @@
+[Unit]
+Description=Brazap WhatsApp service
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/brazap --server
+Restart=always
+RestartSec=5s
+TimeoutStopSec=90s
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=default.target

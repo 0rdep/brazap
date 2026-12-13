@@ -332,6 +332,14 @@ impl State {
         }
     }
 
+    pub(super) fn begin_message_deletion(&mut self, message: Message) {
+        if self.forwarding.is_some() {
+            return;
+        }
+        self.begin_selection(message);
+        self.open_delete_menu();
+    }
+
     fn open_delete_menu(&mut self) {
         if let Some(flow) = &mut self.forwarding
             && !flow.selected.is_empty()

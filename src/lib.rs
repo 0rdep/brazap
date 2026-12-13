@@ -23,7 +23,7 @@ pub mod logging;
 pub mod mcp;
 pub(crate) mod mcp_events;
 pub mod mcp_http;
-#[cfg(feature = "desktop")]
+#[cfg(feature = "media")]
 pub mod media_convert;
 pub(crate) mod media_recovery;
 pub(crate) mod members;

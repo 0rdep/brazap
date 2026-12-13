@@ -69,11 +69,30 @@ impl Archive {
     }
 
     pub(crate) async fn allow_chat(&self, chat: &str) -> Result<()> {
+        self.unlocked_chat_identities(chat).await?;
+        Ok(())
+    }
+    pub(crate) async fn chat_history_identities(
+        &self,
+        chat: &str,
+    ) -> Result<std::sync::Arc<crate::identity::Identities>> {
+        let identities = self.unlocked_chat_identities(chat).await?;
         ensure!(
-            !self.identities().await?.is_locked(chat),
+            identities.canonical(chat) != crate::stories::CHAT,
+            "Use the status viewer or list_statuses for status updates"
+        );
+        Ok(identities)
+    }
+    async fn unlocked_chat_identities(
+        &self,
+        chat: &str,
+    ) -> Result<std::sync::Arc<crate::identity::Identities>> {
+        let identities = self.identities().await?;
+        ensure!(
+            !identities.is_locked(chat),
             "This conversation is locked on WhatsApp and is excluded from Brazap."
         );
-        Ok(())
+        Ok(identities)
     }
     pub(crate) async fn history_is_complete(&self, chat: &str) -> Result<bool> {
         let aliases = self.chat_aliases(chat).await?;

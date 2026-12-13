@@ -1,0 +1,31 @@
+services:
+  brazap:
+    build:
+      context: .
+      args:
+        FEATURES: ${BRAZAP_FEATURES:-media,transcription}
+    # Linux: keep all three listeners on the VPS loopback. A host TLS proxy
+    # can reach them without publishing unauthenticated container ports.
+    network_mode: host
+    restart: unless-stopped
+    stop_grace_period: 90s
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:mode=1777
+    environment:
+      - BRAZAP_MCP
+      - BRAZAP_MCP_ORIGIN
+      - BRAZAP_MCP_PORT
+    volumes:
+      - profile:/data
+    healthcheck:
+      test: ["CMD-SHELL", "brazap --devices >/dev/null"]
+      interval: 2m
+      timeout: 15s
+      start_period: 45s
+      retries: 3
+volumes:
+  profile:

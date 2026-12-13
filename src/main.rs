@@ -28,6 +28,13 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        println!("  --local                    Open the local desktop, ignoring the saved server");
+        println!(
+            "  --server --sync-port PORT   Listen for a TLS proxy on loopback\n  --connect wss://HOST        Use a paired server\n  --pair                      Read a one-time invitation from stdin\n  --invite                    Generate a five-minute invitation\n  --device-code               Show this client's approval code\n  --approve CODE              Trust another device\n  --devices / --revoke CODE   List / disconnect trusted devices"
+        );
+        println!(
+            "Remote operation:\n  brazap --server            Own a persistent WhatsApp profile on the server\n  brazap --connect SSH_HOST  Open the desktop over authenticated OpenSSH\n  brazap --bridge            Serve one SSH stdio channel for --connect\n"
+        );
         println!(
             "Brazap — native WhatsApp client\n\nUsage:\n  brazap             Open the desktop app\n  brazap --headless  Run the shared WhatsApp service without a window\n  brazap --diagnostics  Report memory/cache diagnostics from the running app\n\n  brazap --demo      Explore fictional data without a WhatsApp account\n  brazap --version   Print the installed version\n\nSet BRAZAP_DATA_DIR to select a different SQLite data directory.\nMCP over HTTP is off by default. Enable it in Settings → MCP or set BRAZAP_MCP=1\n(BRAZAP_MCP=0 forces it off). Connect your client to http://127.0.0.1:3789/mcp."
         );
@@ -38,7 +45,77 @@ fn run() -> Result<()> {
             "The stdio bridge was removed. Enable MCP in Brazap and configure your client with the HTTP URL from Settings → MCP."
         );
     }
+    let server = args.iter().any(|a| a == "--server");
+    let sync_port = args
+        .iter()
+        .position(|a| a == "--sync-port")
+        .map(|i| {
+            anyhow::ensure!(server, "--sync-port requires --server");
+            Ok::<_, anyhow::Error>(
+                args.get(i + 1)
+                    .context("Missing sync port")?
+                    .parse::<std::num::NonZeroU16>()?
+                    .get(),
+            )
+        })
+        .transpose()?;
+    anyhow::ensure!(
+        !args.iter().any(|a| a.starts_with("--connect=")),
+        "Use --connect HOST"
+    );
+    let bridge = args.iter().any(|a| a == "--bridge");
+    let connect = args.iter().position(|a| a == "--connect");
+    let local = args.iter().any(|a| a == "--local");
+    let headless = args.iter().any(|a| a == "--headless");
+    anyhow::ensure!(
+        [
+            server,
+            bridge,
+            connect.is_some(),
+            local,
+            headless,
+            args.iter().any(|a| a == "--headless-memory")
+        ]
+        .into_iter()
+        .filter(|v| *v)
+        .count()
+            <= 1,
+        "Choose just one Brazap operating mode"
+    );
     let mut config = brazap::config::Config::load()?;
+    config.server = server;
+    if server && let Some(origin) = std::env::var_os("BRAZAP_MCP_ORIGIN") {
+        let origin = origin
+            .to_str()
+            .context("Invalid MCP origin")?
+            .trim_end_matches('/');
+        let host = origin
+            .strip_prefix("https://")
+            .context("BRAZAP_MCP_ORIGIN requires https://HOST")?;
+        anyhow::ensure!(
+            !host.contains('@') && host.parse::<axum::http::uri::Authority>().is_ok(),
+            "Use https://HOST[:PORT] without a path"
+        );
+        config.mcp_origin = Some(origin.to_ascii_lowercase());
+    }
+    if let Some(index) = connect {
+        let host = args
+            .get(index + 1)
+            .context("--connect needs an SSH host alias")?;
+        if host.starts_with("wss://") || host.starts_with("https://") {
+            config.connect = Some(brazap::config::Config::wss_address(host)?);
+        } else {
+            anyhow::ensure!(
+                !host.is_empty()
+                    && !host.starts_with('-')
+                    && host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"._-@:".contains(&b)),
+                "Use wss://HOST or an SSH alias"
+            );
+            config.connect = Some(host.clone());
+        }
+    }
     if let Some(index) = args.iter().position(|arg| arg == "--data-dir") {
         config.data_dir = args
             .get(index + 1)
@@ -46,15 +123,76 @@ fn run() -> Result<()> {
             .into();
         std::fs::create_dir_all(&config.data_dir)?;
     }
-    if args.iter().any(|arg| arg == "--demo") {
-        if !args.iter().any(|arg| arg == "--data-dir") {
-            config.data_dir = config.data_dir.join("demo");
-        }
-        config.demo = true;
-    } else if config.data_dir.join(".brazap-demo").exists() {
-        config.demo = true;
+    config.demo =
+        args.iter().any(|a| a == "--demo") || config.data_dir.join(".brazap-demo").exists();
+    config.desktop_route = config.data_dir.join(if config.demo {
+        "desktop-mode-demo.json"
+    } else {
+        "desktop-mode.json"
+    });
+    let actions: Vec<_> = args
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| {
+            matches!(
+                a.as_str(),
+                "--invite" | "--pair" | "--device-code" | "--approve" | "--devices" | "--revoke"
+            )
+        })
+        .collect();
+    // Only a normal desktop launch follows the UI preference. A daemon,
+    // bridge, local diagnostics or invitation command must never be redirected.
+    if cfg!(feature = "desktop")
+        && !local
+        && connect.is_none()
+        && !server
+        && !bridge
+        && !headless
+        && actions.is_empty()
+        && !args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--diagnostics" | "--headless-memory" | "--notification-preview" | "--open-chat"
+            )
+        })
+    {
+        config.connect = config
+            .saved_server()
+            .context("Could not load desktop mode; use --local to open the local profile")?;
+    }
+    if let Some(host) = &config.connect {
+        config.data_dir = config
+            .data_dir
+            .join("clients")
+            .join(blake3::hash(host.as_bytes()).to_hex().as_str());
+    }
+    if config.demo
+        && (config.connect.is_some()
+            || (!args.iter().any(|a| a == "--data-dir") && args.iter().any(|a| a == "--demo")))
+    {
+        config.data_dir = config.data_dir.join("demo");
     }
     std::fs::create_dir_all(&config.data_dir)?;
+    if let Some(&(index, action)) = actions.first() {
+        anyhow::ensure!(
+            actions.len() == 1 && !server && !bridge && !headless,
+            "Choose one device management command"
+        );
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(brazap::ipc::devices::command(
+                &config,
+                &action[2..],
+                args.get(index + 1).map(String::as_str),
+            ));
+    }
+    if bridge {
+        return tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(brazap::ipc::serve_stdio(&config));
+    }
     brazap::logging::initialize(&config)?;
     if args.iter().any(|arg| arg == "--diagnostics") {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -87,7 +225,7 @@ fn run() -> Result<()> {
             Ok(())
         });
     }
-    if args.iter().any(|arg| arg == "--headless") {
+    if headless || server {
         #[cfg(all(target_os = "windows", feature = "desktop"))]
         if !config.demo {
             brazap::windows_integration::initialize(&config);
@@ -97,20 +235,22 @@ fn run() -> Result<()> {
             .build()?;
         return runtime.block_on(async {
             let instance = brazap::ipc::start_or_connect(config).await?;
+            if let Some(port)=sync_port{
+                brazap::ipc::listen(instance.owned.clone().context("Missing server")?,instance.remote.clone(),port).await?;
+                eprintln!("Brazap sync proxy target: 127.0.0.1:{port}/v1/sync");
+            }
             let mcp = instance
                 .remote
                 .request("brazap/mcp/status", serde_json::json!({}))
                 .await?;
             if mcp["enabled"].as_bool() == Some(true) {
-                eprintln!("MCP enabled. Connect at http://127.0.0.1:3789/mcp and approve new clients in the Brazap window.");
+                eprintln!("MCP enabled. Connect at {} and approve new clients in the Brazap window.", mcp["address"].as_str().unwrap_or("Settings → MCP"));
             } else {
                 eprintln!(
                     "Brazap service ready. The MCP server is off; restart with BRAZAP_MCP=1 or turn it on in Settings → MCP to connect an MCP client."
                 );
             }
-            tokio::signal::ctrl_c()
-                .await
-                .context("Could not listen for shutdown")?;
+            shutdown_signal().await?;
             if let Some(service) = instance.owned {
                 service.shutdown().await;
             }
@@ -152,7 +292,9 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
-        if let Some(_service_lease) = brazap::ipc::idle_service_lease(&config)? {
+        if config.connect.is_none()
+            && let Some(_service_lease) = brazap::ipc::idle_service_lease(&config)?
+        {
             match brazap::updates::install_pending(&config) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}
@@ -174,4 +316,19 @@ fn run() -> Result<()> {
             "This build has no desktop UI. Use --headless or rebuild with default features."
         )
     }
+}
+
+async fn shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate())?;
+        tokio::select! {
+            _ = terminate.recv() => {},
+            result = tokio::signal::ctrl_c() => result?,
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await?;
+    Ok(())
 }

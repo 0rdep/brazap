@@ -5,6 +5,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -88,11 +89,13 @@ fn fail_history_sync(state: &mut Connection) {
 }
 
 pub struct Service {
+    pub(crate) devices: crate::ipc::devices::Devices,
     pub(crate) live_calls: crate::calling::Calls,
     pub(crate) read_slots: Semaphore,
     pub(crate) read_jobs: std::sync::Mutex<std::collections::HashSet<(String, i64)>>,
     pub(crate) outbox_locks:
         Mutex<std::collections::HashMap<(String, String), std::sync::Weak<Mutex<()>>>>,
+    pub(crate) message_delete_lock: Mutex<()>,
     pub(crate) send_order: crate::outbox::SendOrder,
     pub archive: Archive,
     pub(crate) config: Config,
@@ -115,7 +118,8 @@ pub struct Service {
     pub(crate) logout_request: Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>,
     pub(crate) connection: RwLock<Connection>,
     pub(crate) client: RwLock<Option<Arc<Client>>>,
-    revision: Arc<AtomicU64>,
+    revision: tokio::sync::watch::Sender<u64>,
+    server_instance: Option<String>,
     pub(crate) restart: Notify,
     phone: Mutex<Option<String>>,
     media_slots: Arc<Semaphore>,
@@ -134,6 +138,10 @@ pub struct Service {
 
 impl Service {
     pub async fn open(config: &Config) -> Result<Arc<Self>> {
+        ensure!(
+            config.connect.is_none(),
+            "An SSH client cannot own a WhatsApp profile"
+        );
         if config.demo {
             crate::demo::prepare(config)?;
         }
@@ -176,19 +184,24 @@ impl Service {
                 .await?
                 .is_some_and(|device| device.pn.is_some() && device.account.is_some());
         let channel = settings.update_channel;
-        let updates = if config.demo
-            && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check")
-        {
+        let updates = if config.server {
+            crate::updates::UpdateState {
+                channel,
+                ..Default::default()
+            }
+        } else if config.demo && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check") {
             crate::demo::updates(channel)
         } else {
             let config = config.clone();
             tokio::task::spawn_blocking(move || crate::updates::restored(&config, channel)).await?
         };
         Ok(Arc::new(Self {
+            devices: crate::ipc::devices::Devices::load(&archive, config.server).await?,
             live_calls: Default::default(),
             read_slots: Semaphore::new(2),
             read_jobs: Default::default(),
             outbox_locks: Mutex::new(Default::default()),
+            message_delete_lock: Mutex::new(()),
             send_order: Default::default(),
             config: config.clone(),
             settings: RwLock::new(settings),
@@ -216,7 +229,8 @@ impl Service {
                 }
             }),
             client: RwLock::new(None),
-            revision: Arc::new(AtomicU64::new(0)),
+            revision: tokio::sync::watch::channel(0).0,
+            server_instance: config.server.then(|| uuid::Uuid::new_v4().to_string()),
             restart: Notify::new(),
             phone: Mutex::new(None),
             media_slots: Arc::new(Semaphore::new(2)),
@@ -233,16 +247,44 @@ impl Service {
     }
 
     pub(crate) fn changed(&self) {
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        self.revision.send_modify(|v| *v = v.wrapping_add(1));
     }
 
     pub(crate) fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Relaxed)
+        *self.revision.borrow()
     }
 
     /// For progress reported from blocking work that cannot hold the service.
-    pub(crate) fn revision_handle(&self) -> Arc<AtomicU64> {
+    pub(crate) fn revision_handle(&self) -> tokio::sync::watch::Sender<u64> {
         self.revision.clone()
+    }
+
+    /// Subscribe before comparing so a commit during a snapshot or reconnect
+    /// cannot be lost. Coalesce bursts of history/receipt events into one read.
+    pub(crate) async fn watch_revision(&self, cursor: &serde_json::Value) -> serde_json::Value {
+        let mut rx = self.revision.subscribe();
+        if cursor["instance"].as_str() == self.server_instance.as_deref()
+            && cursor["revision"].as_u64() == Some(*rx.borrow_and_update())
+        {
+            let timeout = self
+                .presence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .activity_timeout();
+            if tokio::time::timeout(timeout, rx.changed()).await.is_err()
+                && self
+                    .presence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expire_activity()
+            {
+                self.changed();
+            }
+        }
+        if cursor["revision"].as_u64() != Some(self.revision()) {
+            tokio::time::sleep(Duration::from_millis(65)).await;
+        }
+        serde_json::json!({"instance":self.server_instance,"revision":self.revision()})
     }
 
     /// A background history chunk failed before it could be archived. Clear
@@ -262,7 +304,9 @@ impl Service {
     }
 
     pub async fn run(self: Arc<Self>) {
-        if !self.config.demo || std::env::var("BRAZAP_DEMO_UPDATE").as_deref() == Ok("check") {
+        if !self.config.server
+            && (!self.config.demo || std::env::var("BRAZAP_DEMO_UPDATE").as_deref() == Ok("check"))
+        {
             self.spawn_update_checker();
         }
         self.spawn_transcriber();
@@ -666,7 +710,9 @@ impl Service {
         // Presence and typing arrive constantly in busy groups. Only the private chat on
         // screen is followed; the desktop's next poll shows it without a reload.
         if matches!(&*event, Event::Presence(_) | Event::ChatPresence(_)) {
-            self.note_presence(&event);
+            if self.note_presence(&event) {
+                self.changed();
+            }
             return Ok(());
         }
         // Thousands of these replay from app state on each start, each resolving the chat's
@@ -1601,7 +1647,8 @@ impl Service {
             chats,
             messages,
             selected_chat,
-            revision: self.revision.load(Ordering::Relaxed),
+            server_instance: self.server_instance.clone(),
+            revision: self.revision(),
             calls: self.archive.calls().await?,
             live_call: self.live_call().await,
             current_chat,
@@ -2563,7 +2610,7 @@ impl Service {
 #[derive(Clone)]
 struct Persistence {
     archive: Archive,
-    revision: Arc<AtomicU64>,
+    revision: tokio::sync::watch::Sender<u64>,
     service: Weak<Service>,
 }
 
@@ -2577,7 +2624,7 @@ impl InboundDurabilityHook for Persistence {
                 .store_messages(project_inbound(batch), true)
                 .await?;
         }
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        self.revision.send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
 
@@ -2687,7 +2734,7 @@ impl HistorySyncDurabilityHook for Persistence {
                 history.progress.or(metadata.progress),
             )
             .await?;
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        self.revision.send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
 }

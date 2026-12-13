@@ -11,6 +11,10 @@
 /instance.json
 /service.lock
 /desktop.lock
+/desktop-mode*.json
+/clients/
+sync.key
+/.env
 /.brazap-demo
 /cache/
 /logs/

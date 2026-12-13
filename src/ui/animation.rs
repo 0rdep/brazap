@@ -399,15 +399,9 @@ impl super::State {
                 .map(super::media::thumbnail_key)
                 .collect()
         } else {
-            self.timeline
+            self.visible_messages()
                 .iter()
-                .filter(|m| {
-                    m.kind == "sticker"
-                        && self
-                            .visible_media
-                            .iter()
-                            .any(|(sender, id)| *sender == m.sender && *id == m.id)
-                })
+                .filter(|m| m.kind == "sticker")
                 .filter_map(|m| super::media::animated_thumbnail_key(self, m))
                 .collect()
         };

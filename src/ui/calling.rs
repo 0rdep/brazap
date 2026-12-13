@@ -80,6 +80,10 @@ impl State {
         self.call_action("start_call", json!({"chat":chat,"video":video}));
     }
     pub(super) fn call_action(&mut self, action: &'static str, args: Value) {
+        if self.config.connect.is_some() && matches!(action, "start_call" | "answer_call") {
+            self.error = Some("Voice and video calls are unavailable in remote mode.".into());
+            return;
+        }
         if self.call.pending && !matches!(action, "end_call" | "dismiss_call") {
             return;
         }

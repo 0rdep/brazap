@@ -128,16 +128,16 @@ pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
     } else {
         sidebar.child(panel(contents).clip_rounded(22.0))
     };
-    let main = if s.preferences.open {
-        super::preferences::view(s)
+    let (screen, main) = if s.preferences.open {
+        ("settings-screen", super::preferences::view(s))
     } else if s.section == Section::Calls {
-        calls(s)
+        ("calls-screen", calls(s))
     } else if s.section == Section::Status {
-        super::stories::feed(s)
+        ("status-screen", super::stories::feed(s))
     } else {
         match &s.selected {
-            Some(jid) => conversation(s, jid, layer),
-            None => empty_chat(),
+            Some(jid) => ("conversation-screen", conversation(s, jid, layer)),
+            None => ("empty-chat-screen", empty_chat()),
         }
     };
     let mut body = row()
@@ -170,22 +170,23 @@ pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
                 .child(el().w(2.0).h(46.0).radius(1.0).fill(BORDER)),
         );
     }
-    body.child(if compact {
-        main.fill(PANEL)
-            .key("main-panel")
-            .grow(1.0)
-            .min_w(0.0)
-            .h_full()
+    // Keep the pane's surface stable but give each screen its own tree. Rune
+    // must not reconcile Settings controls with bubbles at the same positions.
+    let pane = col().key("main-panel").grow(1.0).min_w(0.0).h_full();
+    let pane = if compact {
+        pane.fill(PANEL)
     } else {
-        panel(main).key("main-panel").grow(1.0).min_w(0.0).h_full()
-    })
+        panel(pane)
+    };
+    body.child(pane.child(main.key(screen).transition(Transition::identity())))
 }
 
 /// Switch sections while retaining the selected conversation and its filter.
-pub(super) fn show(s: &mut State, screen: Screen) {
+pub(super) fn show(s: &mut State, screen: Screen, tx: &mut Tx) {
     if !s.preferences.open && Screen::current(s) == screen {
         return;
     }
+    tx.instant();
     s.close_search();
     s.chat_filter_open = false;
     s.close_story();
@@ -326,12 +327,12 @@ fn chat_filter(s: &State, size: f32, layer: &mut Vec<El>) -> El {
                 .child(icon(glyph, 14.0).color(MINT));
             let mut item = MenuItem::new(name.clone())
                 .checked(selected == screen)
-                .on_select_tx(move |s: &mut State, _| {
+                .on_select_tx(move |s: &mut State, tx| {
                     s.chat_filter_open = false;
                     if s.searching_chats() {
                         s.search_kind = kind;
                     } else {
-                        show(s, screen);
+                        show(s, screen, tx);
                     }
                 });
             let unread = screen.unread_chats(s);
@@ -369,7 +370,7 @@ fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
         .help(name.clone())
         .on_press_tx(|s: &mut State, tx| {
             let screen = Screen::Chats(s.chat_kind);
-            show(s, screen);
+            show(s, screen, tx);
             tx.focus(FILTER, true);
         })
         .child(icon(&BACK, 14.0).color(MUTED).a11y_hidden())
@@ -387,7 +388,7 @@ fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
         bar = bar.child(
             toolbar_icon(name, glyph, name, selected, size)
                 .checked(selected)
-                .on_press(move |s: &mut State| show(s, screen)),
+                .on_press_tx(move |s: &mut State, tx| show(s, screen, tx)),
         );
     }
     bar.child(
@@ -417,7 +418,7 @@ fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
             s.preferences.open,
             size,
         )
-        .on_press(|s: &mut State| s.open_preferences()),
+        .on_press_tx(|s: &mut State, tx| s.open_preferences(tx)),
     )
 }
 

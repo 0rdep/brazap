@@ -1,6 +1,6 @@
 use super::{Command, State, view::*};
 use crate::settings::Settings;
-use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row};
+use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, icon, row};
 use rune_kit::{Switch, glyphs};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -35,11 +35,13 @@ pub(super) enum Page {
     Storage,
     Shortcuts,
     Mcp,
+    Connection,
+    Devices,
     Debug,
     About,
 }
 impl Page {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Appearance,
         Self::Notifications,
         Self::Privacy,
@@ -47,6 +49,8 @@ impl Page {
         Self::Storage,
         Self::Shortcuts,
         Self::Mcp,
+        Self::Connection,
+        Self::Devices,
         Self::Debug,
         Self::About,
     ];
@@ -60,6 +64,8 @@ impl Page {
             Self::Storage => "Storage",
             Self::Shortcuts => "Shortcuts",
             Self::Mcp => "MCP",
+            Self::Connection => "Connection mode",
+            Self::Devices => "Sync devices",
             Self::Debug => "Debug",
             Self::About => "About",
         }
@@ -85,10 +91,17 @@ pub(super) struct Panel {
     pub speech_delete: Option<&'static str>,
     /// `BRAZAP_MCP` override reported by the running service.
     pub mcp_override: Option<bool>,
+    devices: Vec<String>,
+    current_device: Option<String>,
+    invitation: Option<(String, std::time::Instant)>,
+    device_pending: bool,
     about_width: f32,
 }
 impl State {
-    pub(super) fn open_preferences(&mut self) {
+    pub(super) fn open_preferences(&mut self, tx: &mut Tx) {
+        if !self.preferences.open {
+            tx.instant();
+        }
         self.close_search();
         self.preferences.open = true;
         self.chat_filter_open = false;
@@ -104,6 +117,12 @@ impl State {
         self.contact = None;
         self.stop_voice();
         self.request_preference("get", json!({}));
+        if self.preferences.page == Page::Connection {
+            self.connection = ConnectionPanel::new(&self.config);
+        }
+        if self.preferences.page == Page::Devices {
+            self.preferences_page(Page::Devices);
+        }
     }
     fn request_preference(&self, action: &'static str, args: Value) {
         let _ = self.tx.send(Command::Preferences(action, args));
@@ -125,7 +144,7 @@ impl State {
         self.authenticated = false;
         self.selected = None;
         self.forwarding = None;
-        self.timeline.clear();
+        self.clear_timeline();
         self.loading_chat = false;
         self.history_generation = self.history_generation.wrapping_add(1);
         self.history_focus = false;
@@ -178,7 +197,15 @@ impl State {
         self.request_preference("save", json!(self.preferences.value));
     }
     pub(super) fn preferences_page(&mut self, page: Page) {
+        if page == Page::Connection {
+            self.connection = ConnectionPanel::new(&self.config);
+        }
         self.preferences.page = page;
+        self.preferences.invitation = None;
+        self.sync_edit = rune::TextEdit::new("");
+        if page == Page::Devices {
+            self.request_preference("devices", json!({"action":"devices"}));
+        }
         self.preferences.speech_delete = None;
         self.preferences.error = None;
         if page == Page::Privacy {
@@ -194,6 +221,28 @@ impl State {
         }
     }
     pub(super) fn receive_preferences(&mut self, action: &str, result: Result<Value, String>) {
+        if matches!(action, "devices" | "invite" | "revoke" | "approve") {
+            self.preferences.device_pending = false;
+            if !self.preferences.open || self.preferences.page != Page::Devices {
+                return;
+            }
+            self.preferences.error = None;
+            match result {
+                Err(error) => self.preferences.error = Some(error),
+                Ok(data) if action == "devices" => {
+                    self.preferences.current_device = data["current"].as_str().map(str::to_owned);
+                    self.preferences.devices =
+                        serde_json::from_value(data["devices"].clone()).unwrap_or_default()
+                }
+                Ok(data) if action == "invite" => {
+                    self.preferences.invitation = data["code"]
+                        .as_str()
+                        .map(|v| (v.into(), std::time::Instant::now()))
+                }
+                Ok(_) => self.preferences_page(Page::Devices),
+            }
+            return;
+        }
         if action == "logout" {
             self.preferences.logging_out = false;
             if let Err(error) = result {
@@ -323,6 +372,219 @@ fn transcription_status(s: &State) -> Option<String> {
         ),
         _ => return None,
     })
+}
+
+pub(super) struct ConnectionPanel {
+    pub open: bool,
+    remote: bool,
+    address: rune::TextEdit,
+    error: Option<&'static str>,
+}
+
+impl ConnectionPanel {
+    pub(super) fn new(config: &crate::config::Config) -> Self {
+        let server = config
+            .connect
+            .as_deref()
+            .filter(|host| host.starts_with("wss://"));
+        Self {
+            remote: config.connect.is_some(),
+            address: rune::TextEdit::new(server.unwrap_or_default()),
+            open: false,
+            error: None,
+        }
+    }
+}
+
+pub(super) fn connection_button(s: &State) -> El {
+    let name = if s.config.connect.is_some() {
+        "Connection mode"
+    } else {
+        "Connect to server"
+    };
+    choice(name, false, |s| {
+        s.connection = ConnectionPanel::new(&s.config);
+        s.connection.open = true;
+        s.connection.remote = s.config.connect.is_none();
+    })
+    .pin(None, Some(18.0), Some(20.0), None)
+}
+
+pub(super) fn connection_view(s: &State) -> El {
+    let p = &s.connection;
+    let mut body = col()
+        .gap(16.0)
+        .child(section(
+            "Connection mode",
+            "Local is the default. Switching restarts Brazap and keeps each profile separate.",
+        ))
+        .child(
+            row()
+                .gap(10.0)
+                .child(choice("Local", !p.remote, |s| {
+                    s.connection.remote = false;
+                    s.connection.error = None;
+                }))
+                .child(choice("Remote server", p.remote, |s| {
+                    s.connection.remote = true;
+                    s.connection.error = None;
+                })),
+        );
+    if p.remote {
+        body=body.child(label(super::locale::tr("Enter the server hostname or WSS address. New devices need an invitation or approval."),12.0,MUTED).wrap())
+            .child(rune_kit::TextInput::new(&p.address)
+                .width(None).placeholder("wss://brazap.example.org")
+                .on_edit(|s:&mut State|&mut s.connection.address)
+                .on_change(|s:&mut State,_|s.connection.error=None).build(kit()));
+    } else {
+        body = body.child(
+            label(
+                super::locale::tr("Run WhatsApp and store your history on this computer."),
+                12.0,
+                MUTED,
+            )
+            .wrap(),
+        );
+    }
+    if let Some(error) = p.error {
+        body = body.child(label(super::locale::tr(error), 12.0, DANGER).wrap());
+    }
+    let mut controls = row()
+        .gap(12.0)
+        .center_y()
+        .child(button("Apply and restart", |s, tx| {
+            let p = &mut s.connection;
+            let host = if p.remote {
+                let text = &p.address.text;
+                let Ok(host) = crate::config::Config::wss_address(text) else {
+                    p.error = Some("Enter a valid server address.");
+                    return;
+                };
+                Some(host)
+            } else {
+                None
+            };
+            match s.config.switch_desktop(host.as_deref()) {
+                Ok(true) => tx.quit(),
+                Ok(false) => {
+                    p.open = false;
+                    s.notice = Some(("Settings saved".into(), None));
+                }
+                Err(e) => {
+                    log::warn!("Could not switch desktop profile: {e}");
+                    p.error = Some("Could not switch connection mode.");
+                }
+            }
+        }));
+    if p.open {
+        controls = controls.child(choice("Cancel", false, |s| s.connection.open = false));
+    }
+    let panel = card(body.child(controls));
+    if p.open {
+        col()
+            .w_full()
+            .h_full()
+            .center()
+            .child(col().w(460.0).child(panel))
+    } else {
+        panel
+    }
+}
+
+fn code_input(s: &State, placeholder: &str) -> El {
+    rune_kit::TextInput::new(&s.sync_edit)
+        .width(None)
+        .placeholder(super::locale::tr(placeholder))
+        .on_edit(|s: &mut State| &mut s.sync_edit)
+        .build(kit())
+}
+
+fn copy_code(code: &str) -> El {
+    let copy = code.to_owned();
+    row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(label(code, 13.0, MINT).grow(1.0).min_w(0.0).wrap_anywhere())
+        .child(icon_button(&glyphs::COPY, "Copy", move |_, tx| {
+            tx.copy_rich(rune::ClipboardContent::new(copy.clone()))
+        }))
+}
+
+pub(super) fn link_device(s: &State, id: &str) -> El {
+    let mut panel=col().w(440.0).gap(16.0).padding(24.0).radius(20.0).fill(PANEL).border(1.0,BORDER)
+        .child(title(super::locale::tr("Sync devices"),22.0))
+        .child(label(s.config.connect.as_deref().unwrap_or_default(),13.0,MINT).wrap_anywhere())
+        .child(label(super::locale::tr("Enter an invitation from the server or a linked device."),13.0,INK).wrap())
+        .child(code_input(s,"Invitation code"))
+        .child(label(super::locale::tr("Or approve this device code in Settings → Sync devices, then connect without an invitation."),12.0,MUTED).wrap())
+        .child(copy_code(id));
+    if let Some(error) = &s.startup_error {
+        panel = panel.child(label(super::locale::tr(error), 12.0, DANGER).wrap());
+    }
+    col().w_full().h_full().center().child(
+        panel.child(
+            button("Connect to server", |s, _| {
+                s.linking = true;
+                let _ =
+                    s.tx.send(Command::LinkDevice(s.sync_edit.text.trim().to_owned()));
+            })
+            .disabled(s.linking),
+        ),
+    )
+}
+
+fn devices(s: &State, body: El) -> El {
+    let p = &s.preferences;
+    let mut invite = col()
+        .gap(12.0)
+        .child(
+            label(
+                super::locale::tr(
+                    "Invitations work once for five minutes. A new code replaces the previous one.",
+                ),
+                12.0,
+                MUTED,
+            )
+            .wrap(),
+        )
+        .child(
+            button("Generate invitation", |s, _| {
+                s.preferences.device_pending = true;
+                s.request_preference("invite", json!({"action":"invite"}));
+            })
+            .disabled(p.device_pending),
+        );
+    if let Some((code, at)) = &p.invitation
+        && at.elapsed().as_secs() < 300
+    {
+        invite = invite.child(copy_code(code));
+    }
+    let mut body=body.child(section("Sync devices","Linked devices have full access to this server, including messages and device management."))
+        .child(card(invite))
+        .child(card(col().gap(12.0).child(code_input(s,"Device code")).child(button("Approve device",|s,_|{
+            s.preferences.device_pending=true;
+            s.request_preference("approve",json!({"action":"approve","id":s.sync_edit.text.trim()}));
+        }).disabled(p.device_pending || s.sync_edit.text.trim().len()!=64))));
+    for id in &p.devices {
+        let target = id.clone();
+        body = body.child(card(
+            row()
+                .center_y()
+                .gap(12.0)
+                .child(label(id, 12.0, INK).min_w(0.0).grow(1.0).wrap_anywhere())
+                .child(if p.current_device.as_ref() == Some(id) {
+                    label(super::locale::tr("This device"), 12.0, MINT)
+                } else {
+                    button("Revoke", move |s, _| {
+                        s.preferences.device_pending = true;
+                        s.request_preference("revoke", json!({"action":"revoke","id":target}));
+                    })
+                    .disabled(p.device_pending)
+                }),
+        ));
+    }
+    body
 }
 
 fn section(name: &str, description: &str) -> El {
@@ -629,6 +891,9 @@ pub(super) fn view(s: &State) -> El {
     // The pages scroll on a short window; Log out stays pinned under them.
     let mut pages = col().w_full().gap(8.0);
     for page in Page::ALL {
+        if page == Page::Devices && s.config.connect.is_none() {
+            continue;
+        }
         pages = pages.child(
             label(
                 super::locale::tr(page.name()),
@@ -906,7 +1171,11 @@ pub(super) fn view(s: &State) -> El {
             body = body
                 .child(section(
                     "Transcription",
-                    "Voice messages are converted to text on this computer. Audio never leaves your device.",
+                    if s.config.connect.is_some() {
+                        "Your Brazap server transcribes voice messages and stores the transcripts."
+                    } else {
+                        "Voice messages are converted to text on this computer. Audio never leaves your device."
+                    },
                 ))
                 .child(toggle(
                     s,
@@ -921,7 +1190,11 @@ pub(super) fn view(s: &State) -> El {
                     .child(title(super::locale::tr("Speech model"), 13.0))
                     .child(
                         label(
-                            super::locale::tr("Larger models understand more but transcribe more slowly. A model you choose downloads first; the current one keeps working until it is ready. Only the model in use is kept on this computer."),
+                            super::locale::tr(if s.config.connect.is_some() {
+                                "Only the selected model is kept on the server."
+                            } else {
+                                "Larger models understand more but transcribe more slowly. A model you choose downloads first; the current one keeps working until it is ready. Only the model in use is kept on this computer."
+                            }),
                             11.0,
                             MUTED,
                         )
@@ -948,7 +1221,11 @@ pub(super) fn view(s: &State) -> El {
         Page::Storage => {
             body = body.child(section(
                 "Storage",
-                "Choose how long downloaded media stays on this device after you last opened it.",
+                if s.config.connect.is_some() {
+                    "Choose how long downloaded media stays on the server after you last opened it."
+                } else {
+                    "Choose how long downloaded media stays on this device after you last opened it."
+                },
             ));
             let retention = &p.storage.retention;
             for (name, days) in [
@@ -1007,6 +1284,8 @@ pub(super) fn view(s: &State) -> El {
         Page::Mcp => {
             body = super::mcp::view(s, body);
         }
+        Page::Devices => body = devices(s, body),
+        Page::Connection => body = body.child(connection_view(s)),
         Page::Debug => {
             body = body
                 .child(section(
@@ -1095,8 +1374,9 @@ pub(super) fn view(s: &State) -> El {
                 .center_y()
                 .child(title(super::locale::tr("Settings"), 19.0))
                 .child(el().grow(1.0))
-                .child(icon_button(&glyphs::CLOSE, "Close settings", |s, _| {
-                    s.preferences.open = false
+                .child(icon_button(&glyphs::CLOSE, "Close settings", |s, tx| {
+                    s.preferences.open = false;
+                    tx.instant();
                 })),
         )
         .child(
@@ -1144,7 +1424,9 @@ pub(super) fn confirmation(s: &State) -> Option<El> {
         ))
         .child(
             label(
-                super::locale::tr(if logout {
+                super::locale::tr(if logout && s.config.connect.is_some() {
+                    "Unlink the server from WhatsApp. Your saved history stays on the server."
+                } else if logout {
                     "Unlink this device from WhatsApp. Your saved history stays on this computer."
                 } else {
                     "Remove cached avatars and previews? They will download again when needed."

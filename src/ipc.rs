@@ -15,6 +15,13 @@ use tokio::{
 
 use crate::{config::Config, mcp, model::Snapshot, service::Service};
 
+mod bridge;
+pub mod devices;
+mod socket;
+pub use bridge::serve_stdio;
+pub use socket::listen;
+pub(crate) const BRIDGE_VERSION: u32 = 2;
+
 const MAX_FRAME: u64 = 32 * 1024 * 1024;
 
 fn lock_is_held(error: &std::io::Error) -> bool {
@@ -65,9 +72,19 @@ pub async fn activate_existing(config: &Config, chat: Option<&str>) -> Result<Va
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub struct Remote {
+struct Local {
     address: std::net::SocketAddr,
     token: String,
+}
+
+#[derive(Clone)]
+pub struct Remote(Transport);
+
+#[derive(Clone)]
+enum Transport {
+    Local(Local),
+    #[cfg(feature = "desktop")]
+    Network(Arc<bridge::Client>),
 }
 
 pub struct Instance {
@@ -77,7 +94,17 @@ pub struct Instance {
 
 impl Remote {
     pub fn load(config: &Config) -> Result<Self> {
-        let remote: Self = serde_json::from_slice(
+        #[cfg(feature = "desktop")]
+        if let Some(host) = &config.connect {
+            return Ok(Self(Transport::Network(Arc::new(bridge::Client::new(
+                host, config,
+            )?))));
+        }
+        ensure!(
+            config.connect.is_none(),
+            "Remote clients require a desktop build"
+        );
+        let remote: Local = serde_json::from_slice(
             &std::fs::read(config.data_dir.join("instance.json")).context(
                 "Open Brazap, or run `brazap --headless`, before connecting an MCP client",
             )?,
@@ -86,7 +113,7 @@ impl Remote {
             remote.address.ip().is_loopback(),
             "Refusing a non-local service address"
         );
-        Ok(remote)
+        Ok(Self(Transport::Local(remote)))
     }
 
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
@@ -95,6 +122,21 @@ impl Remote {
     }
 
     async fn request_wait(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+    ) -> Result<Value> {
+        match &self.0 {
+            Transport::Local(local) => local.request(method, params, timeout).await,
+            #[cfg(feature = "desktop")]
+            Transport::Network(client) => client.request(method, params, timeout).await,
+        }
+    }
+}
+
+impl Local {
+    async fn request(
         &self,
         method: &str,
         params: Value,
@@ -127,7 +169,9 @@ impl Remote {
         }
         response.get("result").cloned().context("Missing result")
     }
+}
 
+impl Remote {
     pub async fn snapshot(&self, chat: Option<&str>) -> Result<Snapshot> {
         Ok(serde_json::from_value(
             self.request("brazap/snapshot", json!({"chat":chat}))
@@ -167,6 +211,13 @@ pub(crate) async fn open_or_connect(
     config: Config,
     ready: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<Instance> {
+    // This branch must precede the service lease, even if the VPS is unreachable.
+    if config.connect.is_some() {
+        return Ok(Instance {
+            remote: Remote::load(&config)?,
+            owned: None,
+        });
+    }
     let lock_path = config.data_dir.join("service.lock");
     let file = OpenOptions::new()
         .read(true)
@@ -178,7 +229,7 @@ pub(crate) async fn open_or_connect(
         Ok(()) => {
             let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
             let service = Service::open(&config).await?;
-            let remote = Remote {
+            let remote = Local {
                 address: listener.local_addr()?,
                 token: uuid::Uuid::new_v4().to_string(),
             };
@@ -209,11 +260,12 @@ pub(crate) async fn open_or_connect(
             });
             tokio::spawn(serve(listener, service.clone(), remote.token.clone(), file));
             Ok(Instance {
-                remote,
+                remote: Remote(Transport::Local(remote)),
                 owned: Some(service),
             })
         }
         Err(error) if lock_is_held(&error) => {
+            ensure!(!config.server, "A service already owns this server profile");
             for _ in 0..50 {
                 if let Ok(remote) = Remote::load(&config)
                     && remote.request("ping", json!({})).await.is_ok()

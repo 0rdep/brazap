@@ -156,6 +156,23 @@ This is an early desktop release. Windows and Linux downloads are unsigned; `che
 
 For faster sticker conversion and support for more video formats, install [FFmpeg](https://ffmpeg.org/download.html). Brazap looks beside its executable and on `PATH` (including Homebrew's usual install directories on macOS). Conversion runs locally, uses at most the first ten seconds, crops stable paired black bars, and can also start from a video sent as a document. The built-in decoder can still convert H.264 MP4s without FFmpeg.
 
+## Run on a VPS
+
+**Local is the default.** Choose **Connect to server** on the linking screen
+or **Settings → Connection mode** in the app. Enter the server hostname,
+apply and restart. The desktop remembers your choice. `brazap --local`
+opens the local profile even if the saved server is offline.
+
+Deployment guides: [Docker Compose](docs/DOCKER.md) ·
+[systemd](docs/SYSTEMD.md) · [TLS, Tailscale and pairing](docs/SERVER.md).
+
+Use `brazap --server --sync-port 3790` behind a TLS proxy, then run
+`brazap --invite` on the server and `brazap --connect wss://brazap.example.org`
+on your desktop. Link more devices in Settings → Sync devices. Alternatively
+use `brazap --connect my-vps` over SSH. The server stays online when you close
+the desktop. See [server setup](docs/SERVER.md) for private DNS, Tailscale,
+public HTTPS, OAuth, systemd and migration.
+
 ## Connect your AI agent
 
 The MCP server is **off by default**, including for existing installations. Nothing MCP-related runs until you enable it:
@@ -169,7 +186,7 @@ Keep Brazap running and add **`http://127.0.0.1:3789/mcp`** to a client that sup
 opencode mcp add brazap --global --url http://127.0.0.1:3789/mcp
 ```
 
-Start the client's authorization flow (in OpenCode, open `/mcps`, select **brazap** and sign in). Open the Brazap window for the same profile and approve or deny the request. Read access is the default; explicitly enable actions to allow sending messages or saving files. **Settings → MCP** lists authorized clients, indicates which have an active session, and lets you revoke access. Leave the authorization page open until it redirects back to the client.
+Start the client's authorization flow (in OpenCode, open `/mcps`, select **brazap** and sign in). Open the Brazap window for the same profile and approve or deny the request. Read access is the default; explicitly enable **Allow actions** to grant operations such as sending or deleting messages, saving files, or changing WhatsApp settings. **Settings → MCP** lists authorized clients, indicates which have an active session, and lets you revoke access. Leave the authorization page open until it redirects back to the client.
 
 With Brazap on Windows and the agent in WSL2, the same URL works with **mirrored networking** (`wslinfo --networking-mode`). In WSL2's default NAT mode, `127.0.0.1` inside Linux refers to Linux. Use mirrored networking rather than exposing the WhatsApp endpoint to your LAN.
 
@@ -177,12 +194,14 @@ Attachment paths refer to the computer running Brazap. For example, if Brazap ru
 
 | Read and discover | Send and act |
 | --- | --- |
-| `get_status`, `list_chats`, `list_calls` | `send_message`, `react_message` |
-| `search`, `read_messages`, `sticker_catalog` | `forward_messages`, `send_attachment`, `send_album` |
-| `get_current_call` | `start_call`, `answer_call`, `end_call`, `mute_call`, `camera_call` |
-| `list_statuses`, `next_audio` | `view_status`, `reply_status`, `transcribe_audio` |
-| `business_profile` | `send_sticker`, `save_attachment`, `edit_message` |
-| | `create_sticker`, `favorite_sticker`, `remove_sticker`, `sync_stickers` |
+| `get_status`, `list_chats`, `group_members`, `business_profile` | `reconnect`, `open_chat`, `chat_action`, `mark_read`, `mark_unread`, `delete_chat` |
+| `search`, `read_messages`, `message_window`, `newer_messages`, `chat_media` | `older_messages`, `send_message`, `edit_message`, `react_message`, `press_message_button`, `forward_messages`, `delete_messages` |
+| `get_privacy`, `sticker_catalog`, `next_audio` | `set_privacy`, `set_typing`, `sync_stickers`, `favorite_sticker`, `create_sticker`, `remove_sticker`, `transcribe_audio` |
+| `list_statuses` | `view_status`, `reply_status` |
+| `list_calls`, `get_current_call` | `start_call`, `answer_call`, `end_call`, `dismiss_call`, `mute_call`, `camera_call` |
+| | `send_sticker`, `send_voice`, `send_attachment`, `send_album`, `save_attachment`, `save_profile_image`, `save_sticker_sound`, `save_gif` |
+
+`delete_messages` takes the conversation JID, one to 50 message targets (`timestamp`, `id` and `sender` from `read_messages`), and an explicit scope. Use `"scope": "me"` to remove the messages for your account and linked devices, or `"scope": "everyone"` to revoke eligible messages you sent. Check the returned `deleted` and `failed` lists before retrying.
 
 `send_album` sends 2 to 100 photos and videos as one album, like the desktop does when you attach several. WhatsApp has no caption for an album itself: each item may carry its own, and the album's caption usually goes on the first.
 

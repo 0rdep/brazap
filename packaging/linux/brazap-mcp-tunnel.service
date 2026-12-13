@@ -1,0 +1,12 @@
+[Unit]
+Description=Private SSH tunnel to the Brazap MCP endpoint
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/ssh -NT -a -x -oBatchMode=yes -oStrictHostKeyChecking=yes -oExitOnForwardFailure=yes -oServerAliveInterval=20 -oServerAliveCountMax=3 -L 127.0.0.1:3789:127.0.0.1:3789 brazap-mcp
+Restart=always
+RestartSec=10s
+
+[Install]
+WantedBy=default.target

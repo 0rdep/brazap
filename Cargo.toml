@@ -1,6 +1,6 @@
 [package]
 name = "brazap"
-version = "0.1.36-dev.1"
+version = "0.1.37-dev.1"
 edition = "2024"
 rust-version = "1.99.1"
 description = "A native WhatsApp desktop client with a local MCP interface"
@@ -12,7 +12,8 @@ memory-profiling = []
 # Local speech-to-text for voice messages (transcribe.cpp on ggml: Whisper and
 # Parakeet from GGUF files).
 transcription = ["dep:transcribe-cpp", "dep:transcribe-cpp-sys", "dep:symphonia", "dep:opuscule"]
-desktop = ["dep:rune", "dep:rune-kit", "dep:qrcode", "dep:windows", "dep:windows-core", "dep:symphonia", "dep:opuscule", "dep:cpal", "dep:opus", "dep:ogg", "dep:nokhwa", "dep:openh264", "dep:mp4", "dep:webp-animation", "dep:libwebp-sys2", "dep:fast_image_resize", "dep:ringbuf", "tokio/process"]
+media = ["dep:symphonia", "dep:opus", "dep:ogg", "dep:openh264", "dep:mp4", "dep:webp-animation", "dep:libwebp-sys2", "dep:fast_image_resize", "tokio/process"]
+desktop = ["media", "dep:rune", "dep:rune-kit", "dep:qrcode", "dep:windows", "dep:windows-core", "dep:opuscule", "dep:cpal", "dep:nokhwa", "dep:ringbuf"]
 
 [dependencies]
 anyhow = "1"
@@ -27,7 +28,10 @@ directories = "6"
 env_logger = "0.11"
 fast_image_resize = { version = "6.2", features = ["image", "only_u8x4"], optional = true }
 fs2 = "0.4"
-futures-util = { version = "0.3", default-features = false }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio-websockets = { version = "0.13.3", features = ["client", "server", "ring", "rustls-bring-your-own-connector"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "1"
 flate2 = "1"
 log = "0.4"
 procwatch = { git = "https://github.com/anomalyco/rune", rev = "698d8f1e058b4158dadcfe0a8534d49352c43f28", features = ["release-gauges"] }

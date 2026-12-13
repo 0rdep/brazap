@@ -927,7 +927,7 @@ impl Service {
                         && download.progress != percent
                     {
                         download.progress = percent;
-                        revision.fetch_add(1, Ordering::Relaxed);
+                        revision.send_modify(|v| *v = v.wrapping_add(1));
                     }
                 })
             })

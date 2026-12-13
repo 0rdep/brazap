@@ -49,10 +49,9 @@ impl Archive {
         limit: usize,
         cursor: Option<MessageCursor>,
     ) -> Result<MessagePage> {
-        self.allow_chat(&chat).await?;
+        let identities = self.chat_history_identities(&chat).await?;
         let account = self.account as i64;
         let limit = limit.clamp(1, 500);
-        let identities = self.identities().await?;
         let aliases = identities.aliases_json(&chat);
         let sources = identities.aliases(&chat);
         let scope = identities.timeline_scope(&chat);
@@ -96,10 +95,9 @@ impl Archive {
         limit: usize,
         cursor: MessageCursor,
     ) -> Result<MessagePage> {
-        self.allow_chat(&chat).await?;
+        let identities = self.chat_history_identities(&chat).await?;
         let account = self.account as i64;
         let limit = limit.clamp(1, 500);
-        let identities = self.identities().await?;
         let aliases = identities.aliases_json(&chat);
         let sources = identities.aliases(&chat);
         let scope = identities.timeline_scope(&chat);
@@ -138,9 +136,8 @@ impl Archive {
         id: String,
         sender: String,
     ) -> Result<MessagePage> {
-        self.allow_chat(&chat).await?;
+        let identities = self.chat_history_identities(&chat).await?;
         let account = self.account as i64;
-        let identities = self.identities().await?;
         let aliases = identities.aliases_json(&chat);
         let authors = identities.aliases_json(&sender);
         let scope = identities.message_scope(&chat);

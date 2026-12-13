@@ -34,6 +34,8 @@ const FLOAT: Easing = Easing::Piecewise(&[
 
 pub(super) fn loading(s: &State) -> bool {
     !s.authenticated
+        && !s.connection.open
+        && s.sync_id.is_none()
         && ((s.startup_error.is_some() && s.qr.is_none())
             || s.snapshot.connection.initial_sync
             || (!s.phone_mode && s.qr.is_none()))

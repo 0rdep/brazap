@@ -220,7 +220,7 @@ impl Service {
         self.settings.read().await.mcp.effective(self.config.mcp)
     }
     pub async fn mcp_status(&self) -> Value {
-        json!({"enabled": self.mcp_enabled().await, "override": self.config.mcp})
+        json!({"enabled": self.mcp_enabled().await, "override": self.config.mcp, "address":format!("{}/mcp", self.config.mcp_base())})
     }
     pub async fn save_settings(&self, value: Settings) -> Result<u64> {
         value.validate()?;
@@ -303,6 +303,7 @@ impl Service {
         if !self.settings.read().await.privacy.send_typing {
             return Ok(());
         }
+        self.archive.allow_chat(chat).await?;
         let client = self.connected().await?;
         let jid = chat.parse()?;
         if active {

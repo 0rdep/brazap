@@ -823,7 +823,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "brazap"
-version = "0.1.36-dev.1"
+version = "0.1.37-dev.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -864,11 +864,14 @@ dependencies = [
  "symphonia",
  "tempfile",
  "tokio",
+ "tokio-rustls",
+ "tokio-websockets",
  "transcribe-cpp",
  "transcribe-cpp-sys",
  "ureq",
  "uuid",
  "webp-animation",
+ "webpki-roots",
  "whatsapp-rust",
  "windows",
  "windows-core",

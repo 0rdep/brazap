@@ -233,7 +233,7 @@ impl State {
         self.snapshot.selected_chat = None;
         self.snapshot.current_chat = None;
         self.snapshot.messages.clear();
-        self.timeline.clear();
+        self.clear_timeline();
         self.reply = None;
         self.forwarding = None;
         self.history_focus = false;
