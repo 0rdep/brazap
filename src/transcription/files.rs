@@ -54,7 +54,8 @@ pub(super) fn download(
     let outcome = (|| -> Result<()> {
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(Duration::from_secs(30)))
-            .timeout_recv_body(Some(Duration::from_secs(60)))
+            // Large models can take minutes. Only time out a stalled read.
+            .timeout_per_read(Some(Duration::from_secs(60)))
             .build()
             .into();
         let mut response = agent
