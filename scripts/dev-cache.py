@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import sys
 
 
@@ -34,8 +35,18 @@ def prepare(target):
         for path in folder.iterdir():
             if path.suffix in (".rlib", ".rmeta", ".dll", ".so", ".dylib") and path.absolute() not in active:
                 path.unlink()
-    # Preserve the build scripts and fingerprints. Only the app is incremental.
-    (release / "incremental").rename("dev-incremental")
+    # A version bump can leave another pair of large lib/bin graphs behind.
+    # Only drop old sessions when rustc emitted both new graphs this run.
+    incremental = release / "incremental"
+    started = Path("cargo-build.start").stat().st_mtime_ns
+    graphs = list(incremental.glob("brazap-*/s-*/dep-graph.bin"))
+    rebuilt = [g for g in graphs if g.stat().st_mtime_ns >= started]
+    if len({g.parent.parent for g in rebuilt}) == 2:
+        for graph in graphs:
+            if graph not in rebuilt:
+                shutil.rmtree(graph.parent)
+        print(f"Removed {len(graphs) - len(rebuilt)} stale incremental sessions")
+    incremental.rename("dev-incremental")
 
 
 if sys.argv[1] == "key":

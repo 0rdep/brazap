@@ -231,6 +231,7 @@ jobs:
               mv dev-incremental "$release/incremental"
             fi
           fi
+          touch cargo-build.start
           start=$SECONDS
           ./scripts/cargo "${options[@]}" build --locked --release --features memory-profiling --target '${{ matrix.target }}' --timings --message-format=json-render-diagnostics > cargo-build.jsonl
           echo "Build time: $((SECONDS - start)) seconds" >> "$GITHUB_STEP_SUMMARY"
@@ -240,9 +241,8 @@ jobs:
               echo "::error::Missing Brazap incremental dependency graph"
               exit 1
             fi
-            du -sh "$incremental" >> "$GITHUB_STEP_SUMMARY"
             python3 scripts/dev-cache.py '${{ matrix.target }}' < cargo-build.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
-            du -sh target >> "$GITHUB_STEP_SUMMARY"
+            du -sh target dev-incremental | tee -a "$GITHUB_STEP_SUMMARY"
           fi
       - name: Show compiler cache stats and flush writes
         if: ${{ !cancelled() && steps.install-sccache.outcome == 'success' }}
