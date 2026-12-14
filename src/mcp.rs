@@ -669,7 +669,7 @@ pub(crate) fn tools() -> Value {
         ),
         (
             "list_statuses",
-            "List the newest 500 kept status updates (oldest first, including expired ones, with deleted_at when the sender deleted them) and their viewed state, excluding locked contacts.",
+            "List up to 500 recent status updates from the last 24 hours (oldest first, with deleted_at when the sender deleted them) and their viewed state, excluding locked contacts.",
             json!({}),
             vec![],
             true,

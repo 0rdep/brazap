@@ -1098,6 +1098,7 @@
   "Convert voice messages on screen and new ones you receive to text. The speech model downloads the first time.": "Converte em texto os áudios na tela e os novos que você receber. O modelo de voz é baixado na primeira vez.",
   "Deleted on WhatsApp at {time}": "Apagada no WhatsApp às {time}",
   "Deleted on WhatsApp on {date} at {time}": "Apagada no WhatsApp em {date} às {time}",
+  "1 unseen update": "1 atualização não vista",
   "{count} unseen updates": "{count} atualizações não vistas",
   "Updates from your contacts": "Atualizações dos seus contatos",
   "No status updates yet": "Nenhuma atualização de status ainda",

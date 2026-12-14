@@ -1098,6 +1098,7 @@
   "Convert voice messages on screen and new ones you receive to text. The speech model downloads the first time.": "Convert voice messages on screen and new ones you receive to text. The speech model downloads the first time.",
   "Deleted on WhatsApp at {time}": "Deleted on WhatsApp at {time}",
   "Deleted on WhatsApp on {date} at {time}": "Deleted on WhatsApp on {date} at {time}",
+  "1 unseen update": "1 unseen update",
   "{count} unseen updates": "{count} unseen updates",
   "Updates from your contacts": "Updates from your contacts",
   "No status updates yet": "No status updates yet",

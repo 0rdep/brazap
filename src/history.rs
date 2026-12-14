@@ -42,6 +42,47 @@ struct Chunk {
     data: Vec<u8>,
 }
 
+// Existing profiles already projected regular conversations. Read only the
+// notifications to locate status chunks, falling back to the chunk itself
+// when an older capture has no typed notification.
+fn next_status_chunk(
+    conn: &mut diesel::SqliteConnection,
+    account: i64,
+    cursor: i64,
+) -> QueryResult<Option<Chunk>> {
+    let notifications = diesel::sql_query(
+        "SELECT c.rowid AS cursor, COALESCE(n.data, X'') AS data FROM brazap_history c
+         LEFT JOIN brazap_history n ON n.account=c.account AND n.chat=c.chat
+           AND n.sender=c.sender AND n.id=c.id AND n.stage=0
+         WHERE +c.account=? AND c.stage=1 AND c.rowid>? ORDER BY c.rowid",
+    )
+    .bind::<BigInt, _>(account)
+    .bind::<BigInt, _>(cursor)
+    .load_iter::<Chunk, diesel::connection::DefaultLoadingMode>(conn)?;
+    let mut selected = None;
+    for notification in notifications {
+        let notification = notification?;
+        let kind =
+            whatsapp_rust::waproto::codec::history_sync_notification_decode(&notification.data)
+                .ok()
+                .and_then(|n| n.sync_type);
+        if kind.is_none_or(|kind| kind == wa::message::HistorySyncType::INITIAL_STATUS_V3) {
+            selected = Some(notification.cursor);
+            break;
+        }
+    }
+    let Some(rowid) = selected else {
+        return Ok(None);
+    };
+    diesel::sql_query(
+        "SELECT rowid AS cursor,data FROM brazap_history WHERE account=? AND rowid=? AND stage=1",
+    )
+    .bind::<BigInt, _>(account)
+    .bind::<BigInt, _>(rowid)
+    .get_result(conn)
+    .optional()
+}
+
 impl Archive {
     pub async fn message_page(
         &self,
@@ -359,19 +400,25 @@ impl Archive {
         Ok(true)
     }
 
-    pub async fn recover_archived_history(&self) -> Result<()> {
-        if self
+    pub async fn recover_archived_history(&self) -> Result<bool> {
+        let recovered = self
             .preference("history_recovery_v3".into())
             .await?
-            .is_some()
-        {
-            return Ok(());
+            .is_some();
+        let marker = "status_history_v1";
+        if recovered && self.preference(marker.into()).await?.is_some() {
+            return Ok(false);
         }
+        let account = self.account as i64;
         let mut cursor = 0;
+        let mut changed = false;
         loop {
-            let account = self.account as i64;
-            let chunk:Option<Chunk>=self.sql().read(move |conn|{
-                diesel::sql_query("SELECT rowid AS cursor,data FROM brazap_history WHERE +account=? AND stage=1 AND rowid>? ORDER BY rowid LIMIT 1").bind::<BigInt,_>(account).bind::<BigInt,_>(cursor).get_result(conn).optional().map_err(db_error)
+            let chunk: Option<Chunk> = self.sql().read(move |conn| {
+                if recovered {
+                    return next_status_chunk(conn, account, cursor).map_err(db_error);
+                }
+                diesel::sql_query("SELECT rowid AS cursor,data FROM brazap_history WHERE +account=? AND stage=1 AND rowid>? ORDER BY rowid LIMIT 1")
+                    .bind::<BigInt,_>(account).bind::<BigInt,_>(cursor).get_result(conn).optional().map_err(db_error)
             }).await?;
             let Some(chunk) = chunk else {
                 break;
@@ -379,10 +426,21 @@ impl Archive {
             cursor = chunk.cursor;
             let history =
                 tokio::task::spawn_blocking(move || decode_history(&chunk.data)).await??;
-            crate::service::ingest_history(self, &history).await?;
+            if recovered {
+                self.ingest_status_history(&history.status_v3_messages)
+                    .await?;
+                changed |= !history.status_v3_messages.is_empty();
+            } else {
+                crate::service::ingest_history(self, &history).await?;
+                changed = true;
+            }
         }
-        self.set_preference("history_recovery_v3".into(), "1".into())
-            .await
+        if !recovered {
+            self.set_preference("history_recovery_v3".into(), "1".into())
+                .await?;
+        }
+        self.set_preference(marker.into(), "1".into()).await?;
+        Ok(changed)
     }
 }
 

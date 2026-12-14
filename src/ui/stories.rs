@@ -86,14 +86,10 @@ impl State {
             .filter(|s| author(self, &s.message.sender) == key)
             .cloned()
             .collect();
-        // Statuses are kept past WhatsApp's expiry, so with nothing unseen start
-        // at the last day's updates (or the newest one) instead of the oldest kept.
-        let recent = crate::model::now() - 86400;
-        let index = queue
-            .iter()
-            .position(|s| !s.viewed)
-            .or_else(|| queue.iter().position(|s| s.message.timestamp > recent))
-            .unwrap_or(queue.len().saturating_sub(1));
+        if queue.is_empty() {
+            return;
+        }
+        let index = queue.iter().position(|s| !s.viewed).unwrap_or(0);
         for person in authors(self) {
             let other = author(self, &person.message.sender);
             if other != key && !person.viewed {
@@ -107,9 +103,6 @@ impl State {
                 let first_unread = updates.iter().position(|s| !s.viewed).unwrap_or(0);
                 queue.extend(updates.into_iter().skip(first_unread));
             }
-        }
-        if queue.is_empty() {
-            return;
         }
         self.story = Some(Playback {
             reply: rune::TextEdit::new(""),
@@ -268,11 +261,11 @@ impl State {
 pub(super) fn chat_avatar(s: &State, chat: &crate::model::Chat) -> El {
     let compact = super::view::compact(s);
     let size = if compact { 28.0 } else { 38.0 };
-    let unread = s.snapshot.statuses.iter().any(|u| {
-        !u.viewed
-            && chat.matches_jid(&u.message.sender)
-            && u.message.timestamp > crate::model::now() - 86400
-    });
+    let unread = s
+        .snapshot
+        .statuses
+        .iter()
+        .any(|u| !u.viewed && chat.matches_jid(&u.message.sender));
     if !unread {
         return media::avatar(
             s,
@@ -376,7 +369,7 @@ pub(super) fn list(s: &State, query: &str) -> El {
     list
 }
 
-/// The status pane: every kept status update as a group conversation, oldest
+/// The status pane: every active status update as a group conversation, oldest
 /// first, each with its author, content and time.
 pub(super) fn feed(s: &State) -> El {
     let count = s.snapshot.statuses.len();
@@ -408,7 +401,9 @@ pub(super) fn feed(s: &State) -> El {
                 .gap(4.0)
                 .child(title(super::locale::tr("Status"), 16.0).truncate())
                 .child(label(
-                    if unseen > 0 {
+                    if unseen == 1 {
+                        super::locale::tr("1 unseen update")
+                    } else if unseen > 1 {
                         super::locale::format(
                             "{count} unseen updates",
                             &[("count", unseen.to_string())],
@@ -502,9 +497,9 @@ fn feed_row(s: &State, index: usize) -> El {
         || super::times::day(m.timestamp)
             != super::times::day(statuses[index - 1].message.timestamp)
     {
-        row = row.child(row_day(s, m.timestamp));
+        row = row.child(row_day(s, m.timestamp).key("status-day"));
     }
-    row.child(feed_bubble(s, update))
+    row.child(feed_bubble(s, update).key("status-content"))
 }
 
 fn feed_bubble(s: &State, update: &StatusUpdate) -> El {
@@ -626,21 +621,59 @@ fn image_key(m: &Message) -> String {
     .key()
 }
 
+/// Snapshots are oldest first. Schedule one local wake so an offline
+/// desktop also drops expired items without waiting for another snapshot.
+pub(super) fn sync_statuses(s: &mut State, tx: &mut Tx) {
+    const EXPIRY: rune::WakeKey = rune::WakeKey::new(1);
+    if let Some(first) = s.snapshot.statuses.first() {
+        tx.wake_after_key(EXPIRY, first.remaining());
+    } else {
+        tx.cancel_wake(EXPIRY);
+    }
+
+    // The viewer owns a copy of the queue. Drop expired or newly locked
+    // entries from both directions, preserving playback of the current item.
+    let Some(story) = &mut s.story else { return };
+    let active: std::collections::HashSet<_> = s
+        .snapshot
+        .statuses
+        .iter()
+        .map(|u| (&u.message.sender, &u.message.id))
+        .collect();
+    let current = &story.queue[story.index].message;
+    let key = (current.sender.clone(), current.id.clone());
+    story
+        .queue
+        .retain(|u| active.contains(&(&u.message.sender, &u.message.id)));
+    if let Some(index) = story
+        .queue
+        .iter()
+        .position(|u| u.message.sender == key.0 && u.message.id == key.1)
+    {
+        story.index = index;
+    } else {
+        s.close_story();
+    }
+}
+
+pub(super) fn expire(s: &mut State, tx: &mut Tx) -> bool {
+    let Some(first) = s.snapshot.statuses.first() else {
+        return false;
+    };
+    let now = crate::model::now();
+    if first.expires_at() > now {
+        return false;
+    }
+    s.snapshot.statuses.retain(|u| u.expires_at() > now);
+    sync_statuses(s, tx);
+    true
+}
+
 pub(super) fn poll(s: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     let Some(story) = &s.story else {
         return false;
     };
     let m = story.queue[story.index].message.clone();
-    // A contact locked since opening must disappear from the active viewer too.
-    if !s
-        .snapshot
-        .statuses
-        .iter()
-        .any(|u| u.message.id == m.id && u.message.sender == m.sender)
-    {
-        s.close_story();
-        return true;
-    }
     let paused = story.paused
         || !s.focused
         || story.reply.focused

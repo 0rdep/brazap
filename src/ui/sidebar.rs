@@ -203,6 +203,7 @@ pub(super) fn show(s: &mut State, screen: Screen, tx: &mut Tx) {
         Screen::Calls => s.section = Section::Calls,
         Screen::Status => {
             s.section = Section::Status;
+            let _ = s.tx.send(super::Command::Refresh);
             s.request_status_avatars();
         }
     }

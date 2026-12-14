@@ -120,6 +120,7 @@ pub struct Service {
     pub(crate) connection: RwLock<Connection>,
     pub(crate) client: RwLock<Option<Arc<Client>>>,
     revision: tokio::sync::watch::Sender<u64>,
+    status_timer: std::sync::Mutex<Option<(i64, tokio::task::JoinHandle<()>)>>,
     server_instance: Option<String>,
     pub(crate) restart: Notify,
     phone: Mutex<Option<String>>,
@@ -229,6 +230,7 @@ impl Service {
             }),
             client: RwLock::new(None),
             revision: tokio::sync::watch::channel(0).0,
+            status_timer: Default::default(),
             server_instance: config.server.then(|| uuid::Uuid::new_v4().to_string()),
             restart: Notify::new(),
             phone: Mutex::new(None),
@@ -247,6 +249,27 @@ impl Service {
 
     pub(crate) fn changed(&self) {
         self.revision.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    // Wake remote clients at the first expiry even when WhatsApp is idle.
+    // The next snapshot will arm the following deadline.
+    fn schedule_status_expiry(&self, first: Option<&crate::model::StatusUpdate>) {
+        let mut timer = self.status_timer.lock().unwrap();
+        if timer.as_ref().map(|(at, _)| *at) == first.map(|s| s.expires_at()) {
+            return;
+        }
+        if let Some((_, task)) = timer.take() {
+            task.abort();
+        }
+        if let Some(status) = first {
+            let revision = self.revision_handle();
+            let remaining = status.remaining();
+            let task = tokio::spawn(async move {
+                tokio::time::sleep(remaining).await;
+                revision.send_modify(|v| *v = v.wrapping_add(1));
+            });
+            *timer = Some((status.expires_at(), task));
+        }
     }
 
     pub(crate) fn revision(&self) -> u64 {
@@ -319,8 +342,10 @@ impl Service {
         if let Err(error) = self.archive.backfill_calls().await {
             log::warn!("Could not restore cached call history: {error}");
         }
-        if let Err(error) = self.archive.recover_archived_history().await {
-            log::warn!("History recovery failed: {error}");
+        match self.archive.recover_archived_history().await {
+            Ok(true) => self.changed(),
+            Ok(false) => {}
+            Err(error) => log::warn!("History recovery failed: {error}"),
         }
         match self.archive.rebuild_projections().await {
             // The open conversation may have been read while the upgrade was
@@ -1653,8 +1678,10 @@ impl Service {
                 .for_desktop(self.config.server);
             (settings.clone(), updates)
         };
+        let statuses = self.archive.statuses().await?;
+        self.schedule_status_expiry(statuses.first());
         Ok(Snapshot {
-            statuses: self.archive.statuses().await?,
+            statuses,
             updates,
             connection: self.connection.read().await.clone(),
             chats,
@@ -2821,6 +2848,9 @@ pub(crate) async fn ingest_history(archive: &Archive, history: &wa::HistorySync)
         }
         archive.store_messages(rows, false).await?;
     }
+    archive
+        .ingest_status_history(&history.status_v3_messages)
+        .await?;
     for contact in &history.pushnames {
         if let Some(jid) = &contact.id {
             archive

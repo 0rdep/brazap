@@ -2335,6 +2335,7 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= media::poll_picture(state);
+    changed |= stories::expire(state, tx);
     changed |= stories::poll(state, elapsed, tx);
     changed |= search::poll(state, elapsed, tx);
     if let Some(at) = state.composer_focus_at {
@@ -2550,6 +2551,9 @@ fn receive_snapshot(
     {
         state.chat_actions.clear();
     }
+    // A delayed snapshot or an older server may include expired statuses.
+    let now = crate::model::now();
+    snapshot.statuses.retain(|u| u.expires_at() > now);
     state.merge_device_settings(&mut snapshot);
     let reconciled = state.project_chat_actions(&mut snapshot, started);
     // Every handled WhatsApp event (presence, receipts, typing) bumps the
@@ -2653,7 +2657,11 @@ fn receive_snapshot(
             }
         }
         let refreshed = state.snapshot.revision != snapshot.revision;
+        let statuses_changed = state.snapshot.statuses != snapshot.statuses;
         state.snapshot = snapshot;
+        if statuses_changed {
+            stories::sync_statuses(state, tx);
+        }
         state.update_badge();
         state.open_pending_link();
         if state.section == Section::Status {
