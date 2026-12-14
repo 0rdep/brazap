@@ -55,13 +55,7 @@ jobs:
             binary: brazap
             asset: brazap-macos-aarch64
             arch: aarch64
-          - os: macos-26-intel
-            target: x86_64-apple-darwin
-            binary: brazap
-            asset: brazap-macos-x86_64
-            arch: x86_64
     runs-on: ${{ matrix.os }}
-    # Cold Intel builds can take over an hour before packaging and notarization.
     timeout-minutes: ${{ matrix.arch && 180 || 60 }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -230,7 +224,7 @@ jobs:
           APPLE_APP_PASSWORD: ${{ (github.ref_type == 'tag' || inputs.dev_tag != '') && secrets.APPLE_APP_PASSWORD || '' }}
         run: |
           binary='target/${{ matrix.target }}/release/${{ matrix.binary }}'
-          [[ "$(lipo -archs "$binary")" == '${{ matrix.arch == 'aarch64' && 'arm64' || matrix.arch }}' ]]
+          [[ "$(lipo -archs "$binary")" == 'arm64' ]]
           build_info=$(xcrun vtool -show-build "$binary")
           printf '%s\n' "$build_info"
           minos=$(awk '$1 == "minos" { print $2 }' <<< "$build_info")
@@ -275,7 +269,7 @@ jobs:
         shell: bash
         run: |
           if [[ "$DEV_BUILD" == true ]]; then
-            # Create the tag only after all four builds succeed.
+            # Create the tag only after all builds succeed.
             if ! gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA"; then
               existing=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)
               [[ "$existing" == "$GITHUB_SHA" ]] || exit 1

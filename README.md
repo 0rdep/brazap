@@ -38,11 +38,10 @@ Start-Process "$env:LOCALAPPDATA\Programs\Brazap\brazap.exe"
 Installed executable: `%LOCALAPPDATA%\Programs\Brazap\brazap.exe`. Uninstall with
 `& "$env:LOCALAPPDATA\Programs\Brazap\unins000.exe" /VERYSILENT` (keeps chat data).
 
-**macOS 11+** (Apple Silicon or Intel; Terminal):
+**macOS 11+ on Apple Silicon**
 
 ```sh
-arch=$(uname -m); [ "$arch" = arm64 ] && arch=aarch64
-curl -fL -o /tmp/brazap.dmg "https://github.com/0rdep/brazap/releases/latest/download/brazap-macos-$arch.dmg"
+curl -fL -o /tmp/brazap.dmg "https://github.com/0rdep/brazap/releases/latest/download/brazap-macos-aarch64.dmg"
 mnt=$(hdiutil attach -nobrowse -readonly /tmp/brazap.dmg | awk -F'\t' '/\/Volumes\//{print $NF}')
 rm -rf /Applications/Brazap.app && cp -R "$mnt/Brazap.app" /Applications/
 hdiutil detach "$mnt" && rm /tmp/brazap.dmg
@@ -142,7 +141,7 @@ Your session is restored on the next launch. The app supports a single desktop w
 | --- | --- | --- |
 | Windows x64 | `brazap-windows-x86_64-setup.exe` | Main development and manually verified platform. |
 | macOS Apple Silicon | `brazap-macos-aarch64.dmg` | Preview build. |
-| macOS Intel | `brazap-macos-x86_64.dmg` | Preview build. |
+| macOS Intel | [Build from source](docs/DEVELOPMENT.md#macos-intel) | Manual updates. |
 | Linux x64 (Debian, Ubuntu) | `brazap-linux-x86_64.deb` | Preview build; requires a graphical session and Vulkan driver. |
 | Linux x64 (other distributions) | `brazap-linux-x86_64.AppImage` | Preview build; requires a graphical session and Vulkan driver. |
 
@@ -150,7 +149,7 @@ Your session is restored on the next launch. The app supports a single desktop w
 - **macOS:** open the disk image and drag **Brazap** to **Applications**. Release builds are not yet signed with an Apple Developer ID, so macOS blocks the first launch: open Brazap once, then choose **System Settings → Privacy & Security → Open Anyway** and confirm. Alternatively, run `xattr -dr com.apple.quarantine /Applications/Brazap.app` in Terminal. This step goes away once releases are notarized.
 - **Linux:** install the package with `sudo apt install ./brazap-linux-x86_64.deb`, which adds Brazap to your applications menu. Or make the AppImage executable with `chmod +x brazap-linux-x86_64.AppImage` and run it; it needs no installation.
 
-The Windows setup, the macOS app and the AppImage update themselves (see **Updates** above). The `.deb` is updated by installing the newer package; Brazap shows when one is available and links to its release. Standalone executables (`brazap-windows-x86_64.exe`, `brazap-linux-x86_64`, `brazap-macos-*`) are still published for existing installations and scripted setups.
+The Windows setup, the macOS app and the AppImage update themselves (see **Updates** above). The `.deb` is updated by installing the newer package; Brazap shows when one is available and links to its release. Standalone executables (`brazap-windows-x86_64.exe`, `brazap-linux-x86_64`, `brazap-macos-aarch64`) are still published for existing installations and scripted setups.
 
 This is an early desktop release. Windows and Linux downloads are unsigned; `checksums.sha256` lists the SHA-256 digest of every download. Voice/video playback and OS integration vary by platform. One-to-one voice and video calls are supported; see [calling details](docs/CALLING.md).
 

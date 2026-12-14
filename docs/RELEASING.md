@@ -18,8 +18,8 @@ Release binaries and update metadata live in the public
    ```
 
 The [Release workflow](../.github/workflows/release.yml) builds Windows x64,
-Linux x64, macOS ARM64 and macOS x64, then packages each build with the scripts
-below. Publishing waits for all four builds and uploads their executables,
+Linux x64 and macOS ARM64, then packages each build with the scripts
+below. Publishing waits for all three builds and uploads their executables,
 installers, packages, update archives, license notices and `checksums.sha256`
 together.
 A tag/package mismatch fails before building. Pre-release tags produce GitHub
@@ -34,7 +34,7 @@ cache from the previous `main` build instead of compiling every dependency again
 
 Bump the dev version and lockfile, add matching release notes and push to
 `dev`. Run the Release workflow on that branch. Omit the input for a build
-only, or set the exact dev tag to publish after all four jobs succeed:
+only, or set the exact dev tag to publish after all three jobs succeed:
 
 ```sh
 gh workflow run release.yml --ref dev
@@ -121,7 +121,6 @@ Keep these names aligned with `src/updates.rs`:
 | `x86_64-pc-windows-msvc` | `brazap-windows-x86_64-setup.exe` | `brazap-windows-x86_64.exe` (installer copy and standalone) |
 | `x86_64-unknown-linux-gnu` | `brazap-linux-x86_64.deb`, `brazap-linux-x86_64.AppImage` | `brazap-linux-x86_64.AppImage` (AppImage), `brazap-linux-x86_64` (standalone) |
 | `aarch64-apple-darwin` | `brazap-macos-aarch64.dmg` | `brazap-macos-aarch64.app.zip` (app), `brazap-macos-aarch64` (standalone) |
-| `x86_64-apple-darwin` | `brazap-macos-x86_64.dmg` | `brazap-macos-x86_64.app.zip` (app), `brazap-macos-x86_64` (standalone) |
 
 Releases up to v0.1.21 only know the standalone executable names, so keep
 publishing them. `checksums.sha256` uses the standard `sha256sum` format, with

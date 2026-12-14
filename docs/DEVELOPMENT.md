@@ -3,6 +3,20 @@
 Brazap is a Rust desktop application built with Rune and whatsapp-rust. The UI and
 HTTP MCP adapter share one service and one SQLite archive.
 
+## macOS Intel
+
+Install the [build requirements](#requirements) and build on the Intel Mac:
+
+```sh
+git clone https://github.com/0rdep/brazap.git
+cd brazap
+./scripts/cargo build --locked --release
+./target/release/brazap
+```
+
+To update, pull the desired revision and rebuild. For a local app bundle,
+run `./scripts/package-macos target/release/brazap x86_64 release`.
+
 ## Requirements
 
 - Rust 1.99.1 or newer, Git and Bash.
