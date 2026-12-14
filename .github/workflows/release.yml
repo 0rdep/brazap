@@ -18,6 +18,11 @@ on:
       - .github/workflows/release.yml
   workflow_dispatch:
     inputs:
+      dev_macos:
+        description: 'Apple Silicon runner for dev builds'
+        type: choice
+        options: [macos-26, macos-15]
+        default: macos-26
       dev_tag:
         description: 'Publish from dev only (e.g. v0.1.37-dev.3). Leave empty to build only.'
         required: false
@@ -50,7 +55,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             binary: brazap
             asset: brazap-linux-x86_64
-          - os: macos-26
+          - os: ${{ github.ref == 'refs/heads/dev' && inputs.dev_macos == 'macos-15' && 'macos-15' || 'macos-26' }}
             target: aarch64-apple-darwin
             binary: brazap
             asset: brazap-macos-aarch64
