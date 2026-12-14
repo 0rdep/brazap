@@ -18,11 +18,16 @@ on:
       - .github/workflows/release.yml
   workflow_dispatch:
     inputs:
+      dev_platform:
+        description: 'Optional build-only cache warmup on dev. Publications always build all platforms.'
+        type: choice
+        options: [all, linux, windows, macos, linux-windows]
+        default: all
       dev_macos:
         description: 'Apple Silicon runner for dev builds'
         type: choice
-        options: [macos-26, macos-15]
-        default: macos-26
+        options: [macos-15, macos-26]
+        default: macos-15
       dev_tag:
         description: 'Publish from dev only (e.g. v0.1.37-dev.3). Leave empty to build only.'
         required: false
@@ -32,7 +37,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ github.ref == 'refs/heads/dev' && !inputs.dev_tag && inputs.dev_platform || 'all' }}
   cancel-in-progress: false
 
 env:
@@ -42,24 +47,33 @@ env:
   SCCACHE_VERSION: v0.21.0
 
 jobs:
+  platforms:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          PLATFORMS: ${{ github.ref == 'refs/heads/dev' && !inputs.dev_tag && inputs.dev_platform || 'all' }}
+          MACOS: ${{ github.ref == 'refs/heads/dev' && inputs.dev_macos == 'macos-15' && 'macos-15' || 'macos-26' }}
+        shell: python
+        run: |
+          import json, os
+          platforms = {
+              "windows": dict(os="windows-latest", target="x86_64-pc-windows-msvc", binary="brazap.exe", asset="brazap-windows-x86_64.exe"),
+              "linux": dict(os="ubuntu-24.04", target="x86_64-unknown-linux-gnu", binary="brazap", asset="brazap-linux-x86_64"),
+              "macos": dict(os=os.environ["MACOS"], target="aarch64-apple-darwin", binary="brazap", asset="brazap-macos-aarch64", arch="aarch64"),
+          }
+          selection = os.environ["PLATFORMS"]
+          jobs = list(platforms.values()) if selection == "all" else [platforms[key] for key in selection.split("-")]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("matrix=" + json.dumps({"include": jobs}), file=output)
+
   build:
+    needs: platforms
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            binary: brazap.exe
-            asset: brazap-windows-x86_64.exe
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            binary: brazap
-            asset: brazap-linux-x86_64
-          - os: ${{ github.ref == 'refs/heads/dev' && inputs.dev_macos == 'macos-15' && 'macos-15' || 'macos-26' }}
-            target: aarch64-apple-darwin
-            binary: brazap
-            asset: brazap-macos-aarch64
-            arch: aarch64
+      matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.arch && 180 || 60 }}
     steps:
@@ -106,6 +120,7 @@ jobs:
             .build-deps/rune
             .build-deps/whatsapp-rust
           key: sources-v1-${{ matrix.os }}-${{ hashFiles('patches/**', 'scripts/prepare-*') }}
+          restore-keys: sources-v1-${{ matrix.os }}-
       - name: Check version and formatting
         shell: bash
         env:
@@ -159,7 +174,7 @@ jobs:
           key: dev-deps-v2-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'patches/**') }}-${{ steps.inputs.outputs.deps }}
           restore-keys: |
             dev-deps-v2-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'patches/**') }}-
-            dev-v1-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'patches/**') }}-
+            dev-deps-v2-${{ matrix.os }}-${{ matrix.target }}-
       - name: Restore application incremental state
         if: env.DEV_BUILD == 'true'
         id: app-cache
@@ -205,6 +220,8 @@ jobs:
             unset CI CARGO_INCREMENTAL CARGO_BUILD_JOBS
             export SCCACHE_ALLOW_INCREMENTAL=1
             export CARGO_PROFILE_RELEASE_LTO=off
+            # Include Cargo's reason when a cached crate becomes dirty.
+            export CARGO_LOG=cargo::core::compiler::fingerprint=info
             options+=(--config profile.release.package.brazap.incremental=true)
             options+=(--config profile.release.package.brazap.codegen-units=16)
             options+=(--config profile.release.package.brazap.opt-level=1)

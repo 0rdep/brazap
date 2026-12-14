@@ -20,6 +20,12 @@ own API:
 
 ## What the patch still changes
 
+- **Naga build inputs** (`vendor/naga/build.rs`). The script generates cfg
+  aliases from Cargo features and the target. Its only file input is itself.
+  Explicitly track that input so restoring a source tree on Linux does not
+  rerun the build script and invalidate the GPU stack. Cargo still tracks the
+  crate's Rust sources, features, target and build dependencies.
+
 - **Ctrl+Up/Down by paragraph** (`rune-edit`: `TextEdit::paragraph_edge`). On
   Windows and Linux, Ctrl+Up/Down moves (Shift: selects) to the previous/next
   paragraph start, as Windows text editors do. Upstream moves by visual line.

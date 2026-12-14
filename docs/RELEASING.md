@@ -41,11 +41,13 @@ gh workflow run release.yml --ref dev
 gh workflow run release.yml --ref dev -f dev_tag=v0.1.37-dev.3
 ```
 
-Choose one command per run. If the macOS 26 queue is backed up, pass
-`-f dev_macos=macos-15` to select the other Apple Silicon pool for a dev run.
+Choose one command per run. If the macOS 15 queue is backed up, pass
+`-f dev_macos=macos-26` to select the other Apple Silicon pool for a dev run.
 It has its own caches and the first build may be slow. Use the same runner for
 the build and release when comparing timings.
-The publishing job creates the tag at the run's
+To warm a subset after changing dependencies, use the build-only input
+`-f dev_platform=linux`, `windows`, `linux-windows` or `macos`. A tag always
+builds all three platforms. The publishing job creates the tag at the run's
 commit with the workflow token. Avoid pushing a second tag manually.
 Each platform caches dependencies separately from the application incremental
 directory. Only dependency changes refresh the large cache. A version bump
