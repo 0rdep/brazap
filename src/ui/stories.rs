@@ -18,7 +18,7 @@ pub(super) struct Playback {
     replying: bool,
     reply_error: bool,
     replied: bool,
-    queue: Vec<StatusUpdate>,
+    queue: Vec<Slide>,
     index: usize,
     elapsed: f64,
     last_tick: Option<f64>,
@@ -26,33 +26,62 @@ pub(super) struct Playback {
     marked: bool,
 }
 
-fn author(s: &State, sender: &str) -> String {
-    s.snapshot
-        .chats
-        .iter()
-        .find(|c| c.matches_jid(sender))
-        .map_or_else(|| sender.to_owned(), |c| c.jid.clone())
+struct Slide {
+    message: Message,
+    group: usize,
+}
+
+struct Author<'a> {
+    updates: Vec<&'a StatusUpdate>,
+    first_unseen: Option<usize>,
+}
+
+// Resolve phone/LID aliases once per sender. Keep each author's chronological
+// order and use the same grouping for the sidebar, search and playback.
+fn grouped(s: &State) -> Vec<Author<'_>> {
+    let mut groups = Vec::<Author>::new();
+    let mut by_sender = std::collections::HashMap::new();
+    for update in &s.snapshot.statuses {
+        let sender = update.message.sender.as_str();
+        let index = *by_sender.entry(sender).or_insert_with(|| {
+            let index = groups.len();
+            groups.push(Author {
+                updates: Vec::new(),
+                first_unseen: None,
+            });
+            index
+        });
+        let group = &mut groups[index];
+        if group.updates.is_empty()
+            && let Some(chat) = s.snapshot.chats.iter().find(|c| c.matches_jid(sender))
+        {
+            by_sender.insert(chat.jid.as_str(), index);
+            for alias in chat.aliases.iter() {
+                by_sender.insert(alias.as_str(), index);
+            }
+        }
+        if !update.viewed {
+            group.first_unseen.get_or_insert(group.updates.len());
+        }
+        group.updates.push(update);
+    }
+    groups.sort_by_key(|group| {
+        (
+            group.first_unseen.is_none(),
+            std::cmp::Reverse(group.updates.last().unwrap().message.timestamp),
+        )
+    });
+    groups
 }
 
 pub(super) fn authors(s: &State) -> Vec<StatusUpdate> {
-    let mut rows: Vec<StatusUpdate> = Vec::new();
-    for update in &s.snapshot.statuses {
-        let key = author(s, &update.message.sender);
-        if let Some(row) = rows
-            .iter_mut()
-            .find(|r| author(s, &r.message.sender) == key)
-        {
-            let viewed = row.viewed && update.viewed;
-            if update.message.timestamp > row.message.timestamp {
-                *row = update.clone();
-            }
-            row.viewed = viewed;
-        } else {
-            rows.push(update.clone());
-        }
-    }
-    rows.sort_by_key(|r| (r.viewed, std::cmp::Reverse(r.message.timestamp)));
-    rows
+    grouped(s)
+        .into_iter()
+        .map(|group| StatusUpdate {
+            message: group.updates.last().unwrap().message.clone(),
+            viewed: group.first_unseen.is_none(),
+        })
+        .collect()
 }
 
 pub(super) fn status_name(message: &Message) -> String {
@@ -76,34 +105,48 @@ impl State {
     }
 
     pub(super) fn open_story(&mut self, sender: &str) {
+        self.open_story_at(sender, None);
+    }
+
+    fn open_story_at(&mut self, sender: &str, id: Option<&str>) {
+        let mut groups = grouped(self);
+        let Some(selected) = groups
+            .iter()
+            .position(|group| group.updates.iter().any(|u| u.message.sender == sender))
+        else {
+            self.error = Some("This status has expired or is unavailable".into());
+            return;
+        };
+        let first = groups.remove(selected);
+        let index = if let Some(id) = id {
+            let Some(index) = first
+                .updates
+                .iter()
+                .position(|u| u.message.sender == sender && u.message.id == id)
+            else {
+                self.error = Some("This status has expired or is unavailable".into());
+                return;
+            };
+            index
+        } else {
+            first.first_unseen.unwrap_or(0)
+        };
+        let mut queue = Vec::new();
+        for (group, author) in std::iter::once(first).chain(groups).enumerate() {
+            let start = if group == 0 {
+                0
+            } else if let Some(i) = author.first_unseen {
+                i
+            } else {
+                continue;
+            };
+            queue.extend(author.updates.into_iter().skip(start).map(|u| Slide {
+                message: u.message.clone(),
+                group,
+            }));
+        }
         self.draft.focused = false;
         self.chat_search.edit.focused = false;
-        let key = author(self, sender);
-        let mut queue: Vec<_> = self
-            .snapshot
-            .statuses
-            .iter()
-            .filter(|s| author(self, &s.message.sender) == key)
-            .cloned()
-            .collect();
-        if queue.is_empty() {
-            return;
-        }
-        let index = queue.iter().position(|s| !s.viewed).unwrap_or(0);
-        for person in authors(self) {
-            let other = author(self, &person.message.sender);
-            if other != key && !person.viewed {
-                let updates: Vec<_> = self
-                    .snapshot
-                    .statuses
-                    .iter()
-                    .filter(|s| author(self, &s.message.sender) == other)
-                    .cloned()
-                    .collect();
-                let first_unread = updates.iter().position(|s| !s.viewed).unwrap_or(0);
-                queue.extend(updates.into_iter().skip(first_unread));
-            }
-        }
         self.story = Some(Playback {
             reply: rune::TextEdit::new(""),
             request: None,
@@ -239,34 +282,19 @@ impl State {
     }
 
     pub(super) fn open_quoted_status(&mut self, sender: &str, id: &str) {
-        if !self
-            .snapshot
-            .statuses
-            .iter()
-            .any(|s| s.message.id == id && s.message.sender == sender)
-        {
-            self.error = Some("This status has expired or is unavailable".into());
-            return;
-        }
-        self.open_story(sender);
-        if let Some(story) = &mut self.story
-            && let Some(index) = story.queue.iter().position(|s| s.message.id == id)
-        {
-            story.index = index;
-            self.show_story();
-        }
+        self.open_story_at(sender, Some(id));
     }
 }
 
 pub(super) fn chat_avatar(s: &State, chat: &crate::model::Chat) -> El {
     let compact = super::view::compact(s);
     let size = if compact { 28.0 } else { 38.0 };
-    let unread = s
+    let Some(unread) = s
         .snapshot
         .statuses
         .iter()
-        .any(|u| !u.viewed && chat.matches_jid(&u.message.sender));
-    if !unread {
+        .find(|u| !u.viewed && chat.matches_jid(&u.message.sender))
+    else {
         return media::avatar(
             s,
             &chat.jid,
@@ -274,8 +302,8 @@ pub(super) fn chat_avatar(s: &State, chat: &crate::model::Chat) -> El {
             chat.photo_version,
             size,
         );
-    }
-    let sender = chat.jid.clone();
+    };
+    let sender = unread.message.sender.clone();
     let ring = if compact { 34.0 } else { 42.0 };
     el().size(ring, ring)
         .key(format!("status-avatar-{}", chat.jid))
@@ -806,13 +834,15 @@ pub(super) fn viewer(s: &State) -> Option<El> {
             p.duration.map_or(0.0, |d| p.position / d.max(0.1))
         })
         .clamp(0.0, 1.0);
-    let mut bars = row().key("story-progress").w_full().gap(4.0);
-    for (i, update) in story
-        .queue
-        .iter()
-        .enumerate()
-        .filter(|(_, u)| author(s, &u.message.sender) == author(s, &m.sender))
-    {
+    // Slides stay contiguous by author even when an expired item is removed.
+    let group = story.queue[story.index].group;
+    let start = story.queue.partition_point(|slide| slide.group < group);
+    let end = story.queue.partition_point(|slide| slide.group <= group);
+    let mut bars = row()
+        .key("story-progress")
+        .w_full()
+        .gap((100.0 / (end - start) as f32).min(4.0));
+    for i in start..end {
         let amount = if i < story.index {
             1.0
         } else if i == story.index {
@@ -820,7 +850,6 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         } else {
             0.0
         };
-        let _ = update;
         bars = bars.child(
             el().grow(1.0)
                 .h(3.0)
@@ -840,7 +869,10 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         m.sender_name.clone()
     };
     let mut display = el()
-        .key("story-content")
+        .key(format!("story-content-{}-{}", m.sender, m.id))
+        .transition(rune::Transition::opacity())
+        .transition_motion(rune::tok::motion::SNAP, rune::Anim::INSTANT)
+        .enter_in_instant()
         .grow(1.0)
         .min_h(0.0)
         .w_full()

@@ -117,7 +117,11 @@ pub(super) fn view(s: &State, slim: bool) -> El {
         if selected {
             tabs = tabs.selected(index);
             trigger = trigger.child(
-                el().pin(Some(0.0), None, None, None)
+                el().key(format!("settings-marker-{}", page.name()))
+                    .matched("settings-selection")
+                    .matched_in_place()
+                    .matched_motion(motion::SNAP)
+                    .pin(Some(0.0), None, None, None)
                     .w(3.0)
                     .h(18.0)
                     .radius(2.0)
