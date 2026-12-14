@@ -770,7 +770,7 @@ fn picture(item: &Item, width: f32, height: f32) -> El {
 pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
     let panel = s.attachments.as_ref()?;
     let mut picker_layer = Vec::new();
-    let [x, y, width, height] = s.chat_bounds;
+    let [x, y, width, height] = preview_bounds(s);
     let w = (width - 48.0).clamp(320.0, 700.0);
     let h = (height - 56.0).clamp(430.0, 660.0);
     let heading = row()
@@ -780,21 +780,25 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(3.0)
-                .child(title(locale::tr("Send attachments"), 18.0))
-                .child(label(
-                    s.snapshot
-                        .current_chat
-                        .as_ref()
-                        .map(|c| c.name.clone())
-                        .unwrap_or_default(),
-                    12.0,
-                    MUTED,
-                )),
+                .child(title(locale::tr("Send attachments"), 18.0).truncate())
+                .child(
+                    label(
+                        s.snapshot
+                            .current_chat
+                            .as_ref()
+                            .map(|c| c.name.clone())
+                            .unwrap_or_default(),
+                        12.0,
+                        MUTED,
+                    )
+                    .truncate(),
+                ),
         )
-        .child(icon_button(&glyphs::CLOSE, "Cancel", |s, _| {
-            s.cancel_attachments()
-        }));
+        .child(
+            icon_button(&glyphs::CLOSE, "Cancel", |s, _| s.cancel_attachments()).help_keys(["Esc"]),
+        );
     let mut body = col().size(w, h).padding(20.0).gap(12.0).child(heading);
     if let Some(item) = panel.items.get(panel.selected) {
         let display = el()
@@ -923,6 +927,7 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
                 .w_full()
                 .wrap_anywhere()
                 .color(INK)
+                .label(locale::tr("Add a caption…"))
                 .placeholder(locale::tr("Add a caption…"), MUTED)
                 .caret(INK, kit().selection())
                 .spans(spans)
@@ -1023,6 +1028,12 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
                     .role("button")
                     .label(locale::tr("Send attachments"))
                     .help(locale::tr("Send attachments"))
+                    .help_keys(["Enter"])
+                    .help_above()
+                    .disabled(!ready)
+                    .press_on_return()
+                    .hover(Color::WHITE.alpha(0.08))
+                    .press(Color::BLACK.alpha(0.10))
                     .on_press_tx(move |s: &mut State, tx| {
                         if ready {
                             s.send_attachments(tx);
@@ -1043,7 +1054,7 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
         .on_paste_content(|s: &mut State, content, _| s.paste_chat(content))
         .on_press(|s: &mut State| s.cancel_attachments())
         .child(
-            glass(body)
+            dialog_card(body)
                 .absolute(x + (width - w) / 2.0, y + (height - h) / 2.0)
                 .on_press(|_: &mut State| {}),
         );

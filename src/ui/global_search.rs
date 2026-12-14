@@ -54,7 +54,7 @@ pub(super) fn capture_keys(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool
     open(s, tx)
 }
 
-fn open(s: &mut State, tx: &mut Tx) -> bool {
+pub(super) fn open(s: &mut State, tx: &mut Tx) -> bool {
     if !s.authenticated
         || s.mcp.awaiting()
         || s.story.is_some()
@@ -236,11 +236,7 @@ impl Hit<'_> {
                 super::times::chat_date(update.message.timestamp),
                 &stories::STATUS,
             ),
-            Self::Setting(page) => (
-                locale::tr(page.name()),
-                String::new(),
-                &super::preferences::SETTINGS,
-            ),
+            Self::Setting(page) => (locale::tr(page.name()), String::new(), page.icon()),
         }
     }
 
@@ -290,11 +286,18 @@ fn settings_match(page: Page, query: &str) -> bool {
             "Profile photo",
             "Strict account protection",
         ],
-        Page::Transcription => &["Transcribe voice messages", "Show re-transcribe button"],
+        Page::Transcription => &[
+            "Transcribe voice messages",
+            "Show re-transcribe button",
+            "Speech model",
+        ],
+        Page::Storage => &["Photos", "Videos", "Stickers", "Audio", "Never delete"],
+        Page::Mcp => &["Enable MCP server", "MCP · AI agents"],
+        Page::Connection => &["Local", "Remote server", "Connect to server"],
+        Page::Devices => &["Generate invitation", "Approve device"],
         Page::Shortcuts => &["Keyboard shortcuts"],
-        Page::Debug => &["Memory diagnostics"],
-        Page::About => &["Update channel"],
-        _ => &[],
+        Page::Debug => &["Memory diagnostics", "Clear cache", "Open logs folder"],
+        Page::About => &["Update channel", "Stable", "Testing", "Project and credits"],
     };
     std::iter::once(page.name())
         .chain(keywords.iter().copied())
@@ -458,6 +461,7 @@ fn choose(s: &mut State, key: &str, action: Option<Action>, tx: &mut Tx) {
             close(s);
             s.open_preferences(tx);
             s.preferences_page(page);
+            tx.focus(page.tab_key(), true);
         }
         None => {}
     }

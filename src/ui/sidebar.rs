@@ -1,5 +1,5 @@
 use super::{Section, State, locale, media, view::*};
-use crate::model::Chat;
+use crate::model::{Call, Chat};
 use rune::{
     Anim, Color, Curve, Cx, Easing, El, GrowthSpec, HasPopup, Icon, LiveRegion, ScrollSpec,
     Transition, Tx, col, el, icon, row,
@@ -118,8 +118,30 @@ impl Screen {
 
 pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
     let compact = compact(s);
-    let contents = list_pane(s, cx.is_reduced_motion(), layer);
-    let sidebar = col().key("sidebar-shell").w(s.sidebar.width()).h_full();
+    // Reserve room for the icon rail and scaled controls while Settings is open.
+    // A temporary constraint must not change the user's chat pane preference.
+    let padding = if compact { 0.0 } else { 16.0 };
+    let divider = if compact { 0.0 } else { 12.0 };
+    let available = cx.window_size().0 - 2.0 * padding - divider;
+    let limit = if s.preferences.open {
+        (available - locale::scale(290.0).max(380.0)).max(270.0)
+    } else {
+        f32::INFINITY
+    };
+    let sidebar_width = s.sidebar.width().min(limit);
+    // At small widths a third pane would squeeze the composer below its
+    // controls' minimum width. Reuse the list pane until search closes.
+    let search_in_sidebar = s.chat_search.open
+        && !s.preferences.open
+        && s.section == Section::Messages
+        && s.selected.is_some()
+        && !super::search::fits_beside_chat(available - sidebar_width);
+    let contents = if search_in_sidebar {
+        super::search::panel(s).w_full()
+    } else {
+        list_pane(s, cx.is_reduced_motion(), layer)
+    };
+    let sidebar = col().key("sidebar-shell").w(sidebar_width).h_full();
     let sidebar = if compact {
         sidebar
             .fill(PANEL)
@@ -129,40 +151,52 @@ pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
         sidebar.child(panel(contents).clip_rounded(22.0))
     };
     let (screen, main) = if s.preferences.open {
-        ("settings-screen", super::preferences::view(s))
+        let width = available - sidebar_width;
+        (
+            "settings-screen",
+            super::preferences::view(s, width, cx.is_reduced_motion(), layer),
+        )
     } else if s.section == Section::Calls {
         ("calls-screen", calls(s))
     } else if s.section == Section::Status {
         ("status-screen", super::stories::feed(s))
     } else {
         match &s.selected {
-            Some(jid) => ("conversation-screen", conversation(s, jid, layer)),
-            None => ("empty-chat-screen", empty_chat()),
+            Some(jid) => (
+                "conversation-screen",
+                conversation(s, jid, layer, available - sidebar_width),
+            ),
+            None => ("empty-chat-screen", empty_chat(s)),
         }
     };
     let mut body = row()
         .w_full()
         .h_full()
-        .padding(if compact { 0.0 } else { 16.0 })
+        .padding(padding)
         .gap(0.0)
         .child(sidebar);
     if !compact {
         body = body.child(
-            el().w(12.0)
+            el().w(divider)
                 .h_full()
                 .center()
                 .cursor(rune::Cursor::ResizeColumn)
                 .help(super::locale::tr(
                     "Drag to resize the sidebar · Double-click to reset",
                 ))
-                .on_drag(|s: &mut State, d, tx| {
+                .on_drag(move |s: &mut State, d, tx| {
                     if d.phase == rune::Phase::Down {
                         d.data = s.sidebar.width();
                     }
                     if d.cancelled() {
                         s.sidebar.set_width(d.data);
                     } else {
-                        s.sidebar.set_width(d.data + d.dx);
+                        let width = d.data.min(limit) + d.dx;
+                        s.sidebar.set_width(if width >= limit {
+                            d.data.max(limit)
+                        } else {
+                            width
+                        });
                     }
                     tx.instant();
                 })
@@ -178,7 +212,15 @@ pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
     } else {
         panel(pane)
     };
-    body.child(pane.child(main.key(screen).transition(Transition::identity())))
+    let main = main.key(screen);
+    let main = if s.preferences.open || cx.is_reduced_motion() {
+        main.transition(Transition::identity())
+    } else {
+        main.transition(Transition::opacity())
+            .transition_motion(Curve::tween(0.13, Easing::EASE_OUT), Anim::INSTANT)
+            .enter_in_instant()
+    };
+    body.child(pane.child(main))
 }
 
 /// Switch sections while retaining the selected conversation and its filter.
@@ -200,7 +242,10 @@ pub(super) fn show(s: &mut State, screen: Screen, tx: &mut Tx) {
                 s.show_archived = false;
             }
         }
-        Screen::Calls => s.section = Section::Calls,
+        Screen::Calls => {
+            s.section = Section::Calls;
+            s.call_filter = CallFilter::All;
+        }
         Screen::Status => {
             s.section = Section::Status;
             let _ = s.tx.send(super::Command::Refresh);
@@ -419,6 +464,7 @@ fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
             s.preferences.open,
             size,
         )
+        .focusable(true)
         .on_press_tx(|s: &mut State, tx| s.open_preferences(tx)),
     )
 }
@@ -609,16 +655,7 @@ fn list_body(s: &State) -> El {
         return panel.child(super::stories::list(s, s.search.edit.text.trim()));
     }
     if s.section == Section::Calls {
-        return panel.child(
-            col().gap(10.0).padding(10.0).child(
-                label(
-                    super::locale::tr("Your voice and video calls, synced from WhatsApp."),
-                    12.0,
-                    MUTED,
-                )
-                .wrap(),
-            ),
-        );
+        return panel.child(call_filters(s));
     }
     if s.searching_chats() {
         if s.search.edit.text.trim().is_empty() {
@@ -1148,6 +1185,8 @@ fn chat_row(s: &State, chat: &Chat) -> El {
             Color::TRANSPARENT
         })
         .hover(Color::WHITE.alpha(0.035))
+        .press(MINT.alpha(0.08))
+        .press_on_return()
         .role("button")
         .label(name)
         .on_secondary_press(move |s: &mut State, p, _| s.chat_menu(context.clone(), p))
@@ -1221,15 +1260,91 @@ fn unread_badge(count: usize, muted: bool) -> El {
         )
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CallFilter {
+    All,
+    Missed,
+    Voice,
+    Video,
+}
+
+impl CallFilter {
+    fn includes(self, call: &Call) -> bool {
+        match self {
+            Self::All => true,
+            Self::Missed => {
+                call.from_me != Some(true) && call.outcome.trim_start_matches("result_") == "missed"
+            }
+            Self::Voice => !call.video,
+            Self::Video => call.video,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "All calls",
+            Self::Missed => "Missed calls",
+            Self::Voice => "Voice calls",
+            Self::Video => "Video calls",
+        }
+    }
+}
+
+fn call_filters(s: &State) -> El {
+    const MISSED: Icon = Icon {
+        name: "missed-call",
+        view: 24.0,
+        body: r#"<path d="M4 5h6M4 5v6m0-6 10 10 6-6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+    };
+    let mut filters = col()
+        .key("call-filters")
+        .w_full()
+        .gap(5.0)
+        .padding(4.0)
+        .role("group")
+        .label(locale::tr("Call history"))
+        .child(title(locale::tr("Call history"), 14.0).px(8.0).py(9.0));
+    for (filter, glyph) in [
+        (CallFilter::All, &CLOCK),
+        (CallFilter::Missed, &MISSED),
+        (CallFilter::Voice, &PHONE),
+        (CallFilter::Video, &super::calling::VIDEO),
+    ] {
+        let active = s.call_filter == filter;
+        let name = locale::tr(filter.label());
+        let color = if active { MINT } else { INK };
+        filters = filters.child(
+            option_surface(row().w_full().center_y().gap(12.0), active)
+                .py(density(s, 12.0, 8.0))
+                .role("button")
+                .checked(active)
+                .label(&name)
+                .focusable(true)
+                .press_on_return()
+                .on_press_tx(move |s: &mut State, tx| {
+                    s.call_filter = filter;
+                    tx.scroll_to_y("calls", 0.0);
+                })
+                .child(icon(glyph, 18.0).color(if active { MINT } else { MUTED }))
+                .child(label(name, 13.0, color).grow(1.0).min_w(0.0).wrap()),
+        );
+    }
+    filters
+}
+
 fn calls(s: &State) -> El {
     let compact = super::view::compact(s);
     let query = super::search::fold(s.search.edit.text.trim());
-    let calls: Vec<_> = s
+    let calls: std::rc::Rc<[usize]> = s
         .snapshot
         .calls
         .iter()
-        .filter(|call| query.is_empty() || super::search::fold(&call.name).contains(&query))
-        .cloned()
+        .enumerate()
+        .filter(|(_, call)| {
+            s.call_filter.includes(call)
+                && (query.is_empty() || super::search::fold(&call.name).contains(&query))
+        })
+        .map(|(i, _)| i)
         .collect();
     let count = calls.len();
     let mut body = col().w_full().h_full().child(
@@ -1238,23 +1353,40 @@ fn calls(s: &State) -> El {
             .px(if compact { 15.0 } else { 24.0 })
             .gap(if compact { 9.0 } else { 12.0 })
             .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], BORDER)
             .child(icon(&PHONE, if compact { 20.0 } else { 23.0 }).color(MINT))
-            .child(title(super::locale::tr("Calls"), 18.0))
+            .child(
+                title(locale::tr(s.call_filter.label()), 18.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .help_when_truncated(locale::tr(s.call_filter.label())),
+            )
             .child(el().grow(1.0))
             .child(label(
-                super::locale::format("{count} calls", &[("count", count.to_string())]),
+                if count == 1 {
+                    locale::tr("1 call")
+                } else {
+                    locale::format("{count} calls", &[("count", count.to_string())])
+                },
                 12.0,
                 MUTED,
             )),
     );
     if count == 0 {
-        if !query.is_empty() {
+        if !query.is_empty() || s.call_filter != CallFilter::All {
             return body.child(
                 col()
                     .grow(1.0)
                     .w_full()
                     .center()
-                    .child(title(locale::tr("No results"), 22.0)),
+                    .gap(16.0)
+                    .padding(20.0)
+                    .child(title(locale::tr("No matching calls"), 20.0).wrap())
+                    .child(if !query.is_empty() {
+                        secondary("Clear search", |s| s.search.clear())
+                    } else {
+                        secondary("All calls", |s| s.call_filter = CallFilter::All)
+                    }),
             );
         }
         return body.child(
@@ -1263,12 +1395,23 @@ fn calls(s: &State) -> El {
                 .w_full()
                 .center()
                 .gap(12.0)
-                .child(title(locale::tr("No calls to show"), 22.0))
-                .child(label(
-                    locale::tr("Call history appears here when WhatsApp syncs it."),
-                    13.0,
-                    MUTED,
-                )),
+                .padding(24.0)
+                .child(
+                    el().size(60.0, 60.0)
+                        .radius(20.0)
+                        .center()
+                        .fill(MINT.alpha(0.08))
+                        .child(icon(&PHONE, 28.0).color(MINT)),
+                )
+                .child(title(locale::tr("No calls to show"), 20.0).wrap())
+                .child(
+                    label(
+                        locale::tr("Call history appears here when WhatsApp syncs it."),
+                        13.0,
+                        MUTED,
+                    )
+                    .wrap(),
+                ),
         );
     }
     let keys = calls.clone();
@@ -1289,32 +1432,71 @@ fn calls(s: &State) -> El {
                     .virtual_rows(
                         count,
                         super::view::density(s, 82.0, 58.0),
-                        move |_: &State, i| format!("{}:{}", keys[i].peer, keys[i].id).into(),
                         move |s: &State, i| {
-                            let c = &calls[i];
+                            let call = &s.snapshot.calls[keys[i]];
+                            format!("{}:{}", call.peer, call.id).into()
+                        },
+                        move |s: &State, i| {
+                            let c = &s.snapshot.calls[calls[i]];
                             let peer = c.peer.clone();
-                            let direction = super::locale::tr(match c.from_me {
-                                Some(true) => "Outgoing",
-                                Some(false) => "Incoming",
-                                None => "Call",
+                            let kind = locale::tr(match (c.from_me, c.video) {
+                                (Some(true), true) => "Outgoing video call",
+                                (Some(true), false) => "Outgoing voice call",
+                                (Some(false), true) => "Incoming video call",
+                                (Some(false), false) => "Incoming voice call",
+                                (None, true) => "Video call",
+                                (None, false) => "Voice call",
                             });
                             let duration = c
                                 .duration
                                 .filter(|d| *d > 0)
                                 .map(|d| format!(" · {}:{:02}", d / 60, d % 60))
                                 .unwrap_or_default();
-                            let outcome = super::locale::tr(
-                                &c.outcome.trim_start_matches("result_").replace('_', " "),
-                            );
+                            let outcome = match c.outcome.trim_start_matches("result_") {
+                                "missed" if c.from_me == Some(true) => locale::tr("Unanswered"),
+                                value => locale::tr(&value.replace('_', " ")),
+                            };
                             let date = c
                                 .timestamp
-                                .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
                                 .map(|t| {
-                                    t.with_timezone(&chrono::Local)
-                                        .format("%b %d · %H:%M")
-                                        .to_string()
+                                    locale::format(
+                                        "{date} · {time}",
+                                        &[
+                                            ("date", super::times::copy_date(t)),
+                                            ("time", super::view::clock(t)),
+                                        ],
+                                    )
                                 })
                                 .unwrap_or_default();
+                            let summary = if outcome.is_empty() {
+                                locale::format(
+                                    "{kind}{duration}",
+                                    &[("kind", kind), ("duration", duration)],
+                                )
+                            } else {
+                                locale::format(
+                                    "{kind} · {outcome}{duration}",
+                                    &[("kind", kind), ("outcome", outcome), ("duration", duration)],
+                                )
+                            };
+                            let description = if date.is_empty() {
+                                summary.clone()
+                            } else {
+                                locale::format(
+                                    "{summary} · {date}",
+                                    &[("summary", summary.clone()), ("date", date.clone())],
+                                )
+                            };
+                            let detail_color = if CallFilter::Missed.includes(c) {
+                                Color {
+                                    r: 1.0,
+                                    g: 0.32,
+                                    b: 0.32,
+                                    a: 1.0,
+                                }
+                            } else {
+                                MUTED
+                            };
                             let row_height = super::view::density(s, 82.0, 58.0);
                             row()
                                 .h(row_height)
@@ -1329,7 +1511,11 @@ fn calls(s: &State) -> El {
                                     "Open conversation with {name}",
                                     &[("name", c.name.clone())],
                                 ))
+                                .description(description)
                                 .help(super::locale::tr("Open conversation"))
+                                .focusable(true)
+                                .press_on_return()
+                                .disabled(peer.is_empty())
                                 .on_press(move |s: &mut State| {
                                     if !peer.is_empty() {
                                         s.select(peer.clone())
@@ -1347,22 +1533,31 @@ fn calls(s: &State) -> El {
                                         .grow(1.0)
                                         .min_w(0.0)
                                         .gap(5.0)
-                                        .child(title(&c.name, 14.0).truncate())
-                                        .child(label(
-                                            format!(
-                                                "{direction} {} · {outcome}{duration}",
-                                                if c.video { "video" } else { "voice" }
-                                            ),
-                                            11.0,
-                                            MUTED,
-                                        )),
+                                        .child(
+                                            title(&c.name, 14.0)
+                                                .truncate()
+                                                .help_when_truncated(&c.name),
+                                        )
+                                        .child(
+                                            label(&summary, 12.0, detail_color)
+                                                .truncate()
+                                                .help_when_truncated(summary),
+                                        ),
                                 )
-                                .child(label(date, 11.0, MUTED))
+                                .child(
+                                    label(&date, 11.0, MUTED)
+                                        .max_w(locale::scale(136.0))
+                                        .truncate()
+                                        .help_when_truncated(date),
+                                )
                         },
                     )
                     .on_visible_rows(move |s: &mut State, range| {
-                        for c in visible.iter().skip(range.start).take(range.len()) {
-                            s.request_avatar(&c.peer, c.photo_version);
+                        for &i in visible.iter().skip(range.start).take(range.len()) {
+                            if let Some(c) = s.snapshot.calls.get(i) {
+                                let peer = c.peer.clone();
+                                s.request_avatar(&peer, c.photo_version);
+                            }
                         }
                         false
                     }),

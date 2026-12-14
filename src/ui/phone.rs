@@ -52,6 +52,7 @@ pub(super) struct Picker {
     search: TextEdit,
     active: usize,
     flags: HashMap<String, Image>,
+    formats_ready: bool,
 }
 
 impl Default for Picker {
@@ -62,6 +63,7 @@ impl Default for Picker {
             search: TextEdit::new(""),
             active: 0,
             flags: HashMap::new(),
+            formats_ready: false,
         }
     }
 }
@@ -90,6 +92,25 @@ impl Picker {
 }
 
 impl State {
+    /// The first lookup deserializes the entire numbering plan. Keep it off
+    /// the navigation frame and only pay for it on the phone-linking path.
+    pub(super) fn prepare_phone_formats(&self) {
+        if self.phone_country.formats_ready {
+            return;
+        }
+        let Some(app) = self.wake.lock().ok().and_then(|wake| wake.app.clone()) else {
+            return;
+        };
+        let c = country(&self.phone_country.id);
+        let _ = rune::task::spawn("phone-formats", move || {
+            let _ = mask(c, &c.example);
+            app.update_if(|s, _| {
+                s.phone_country.formats_ready = true;
+                s.phone_mode && !s.authenticated
+            });
+        });
+    }
+
     pub(super) fn load_phone_flags(&mut self, all: bool) {
         let Some(cache) = &self.image_cache else {
             return;
@@ -266,7 +287,7 @@ pub(super) fn input(s: &State, layer: &mut Vec<El>) -> El {
     let c = country(&s.phone_country.id);
     let trigger = row()
         .h(44.0)
-        .w(110.0)
+        .w(locale::scale(110.0))
         .px(10.0)
         .gap(7.0)
         .center_y()
@@ -281,6 +302,10 @@ pub(super) fn input(s: &State, layer: &mut Vec<El>) -> El {
             c.dial
         ))
         .help(name(c))
+        .expanded(s.phone_country.open)
+        .press_on_return()
+        .hover(Color::WHITE.alpha(0.05))
+        .press(MINT.alpha(0.09))
         .child(flag(s, c))
         .child(label(format!("+{}", c.dial), 13.0, INK))
         .child(icon(&glyphs::CHEVRON_DOWN, 12.0).color(MUTED))
@@ -296,6 +321,9 @@ pub(super) fn input(s: &State, layer: &mut Vec<El>) -> El {
             s.load_phone_flags(s.phone_country.open);
         });
     let mut popover = Popover::new("pairing-country")
+        .label(locale::tr("Country"))
+        .surface_fill(PANEL.alpha(0.99))
+        .width(locale::scale(334.0))
         .trigger(trigger)
         .placement(Placement::BottomStart)
         .padding(0.0)
@@ -303,6 +331,7 @@ pub(super) fn input(s: &State, layer: &mut Vec<El>) -> El {
         .on_close(|s: &mut State| s.phone_country.close());
     if s.phone_country.open {
         let choices = s.phone_country.filtered();
+        let row_height = locale::scale(34.0);
         let search = TextInput::new(&s.phone_country.search)
             .plain()
             .width(None)
@@ -348,7 +377,7 @@ pub(super) fn input(s: &State, layer: &mut Vec<El>) -> El {
                 row()
                     .key(format!("country-results-option-{}", c.id))
                     .w_full()
-                    .h(34.0)
+                    .h(row_height)
                     .px(8.0)
                     .gap(9.0)
                     .center_y()
@@ -364,7 +393,13 @@ pub(super) fn input(s: &State, layer: &mut Vec<El>) -> El {
                     .on_hover(move |s: &mut State| s.phone_country.active = i)
                     .on_press(move |s: &mut State| s.choose_country(&id))
                     .child(flag(s, c))
-                    .child(label(name(c), 12.0, INK).grow(1.0).min_w(0.0).truncate())
+                    .child(
+                        label(name(c), 12.0, INK)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .help_when_truncated(name(c)),
+                    )
                     .child(label(format!("+{}", c.dial), 12.0, MUTED)),
             );
         }
@@ -374,7 +409,7 @@ pub(super) fn input(s: &State, layer: &mut Vec<El>) -> El {
         let list = col()
             .key("country-results")
             .w_full()
-            .h((choices.len().clamp(1, 7) * 34) as f32)
+            .h((choices.len().clamp(1, 7) as f32 * row_height).min(238.0))
             .role("listbox")
             .label(locale::tr("Country"))
             .scroll(ScrollSpec {
@@ -384,7 +419,7 @@ pub(super) fn input(s: &State, layer: &mut Vec<El>) -> El {
             .child(rows);
         popover = popover.child(
             col()
-                .w(334.0)
+                .w_full()
                 .padding(8.0)
                 .gap(6.0)
                 .child(search)
@@ -397,7 +432,12 @@ pub(super) fn input(s: &State, layer: &mut Vec<El>) -> El {
         .child(popover.build(kit(), layer))
         .child(
             TextInput::new(&s.phone)
-                .placeholder(mask(c, &c.example))
+                .label(locale::tr("Phone number"))
+                .placeholder(if s.phone_country.formats_ready {
+                    mask(c, &c.example)
+                } else {
+                    c.example.clone()
+                })
                 .width(None)
                 .on_edit(|s: &mut State| &mut s.phone)
                 .on_change(|s: &mut State, _| s.format_phone_input())
