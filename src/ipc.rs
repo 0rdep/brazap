@@ -160,7 +160,7 @@ impl Local {
             &json!({"token":self.token,"message":message}),
         )
         .await?;
-        let response = match timeout {
+        let mut response = match timeout {
             Some(timeout) => tokio::time::timeout(timeout, read_message(&mut stream)).await?,
             None => read_message(&mut stream).await,
         }?
@@ -174,7 +174,10 @@ impl Local {
                     .unwrap_or("Request failed")
             );
         }
-        response.get("result").cloned().context("Missing result")
+        response
+            .get_mut("result")
+            .map(Value::take)
+            .context("Missing result")
     }
 }
 

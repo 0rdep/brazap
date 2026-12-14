@@ -3,6 +3,9 @@
 Brazap is a Rust desktop application built with Rune and whatsapp-rust. The UI and
 HTTP MCP adapter share one service and one SQLite archive.
 
+For reproducible Linux measurements with isolated demo profiles, see the
+[performance report and benchmark instructions](PERFORMANCE.md) (Portuguese).
+
 ## macOS Intel
 
 Install the [build requirements](#requirements) and build on the Intel Mac:

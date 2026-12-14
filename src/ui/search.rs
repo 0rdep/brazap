@@ -215,7 +215,13 @@ pub(super) fn fold(text: &str) -> String {
 pub(super) fn ranked_chats<'a>(chats: &'a [Chat], panel: &Panel, kind: ChatKind) -> Vec<&'a Chat> {
     let query = fold(panel.edit.text.trim());
     let digits: String = query.chars().filter(char::is_ascii_digit).collect();
-    let results = panel.results_for_kind(kind);
+    let matches = std::cell::LazyCell::new(|| {
+        panel
+            .results_for_kind(kind)
+            .into_iter()
+            .flat_map(|results| results.chats.iter().map(|hit| &hit.jid))
+            .collect::<std::collections::HashSet<_>>()
+    });
     let mut found: Vec<(u8, &Chat)> = chats
         .iter()
         .filter(|chat| kind.includes(chat))
@@ -231,9 +237,8 @@ pub(super) fn ranked_chats<'a>(chats: &'a [Chat], panel: &Panel, kind: ChatKind)
             } else if name.contains(&query) {
                 2
             } else if (digits.len() >= 3 && chat.phone.contains(&digits))
-                || results.is_some_and(|results| {
-                    results.chats.iter().any(|hit| chat.matches_jid(&hit.jid))
-                })
+                || matches.contains(&chat.jid)
+                || chat.aliases.iter().any(|jid| matches.contains(jid))
             {
                 3
             } else {

@@ -2,7 +2,7 @@ use super::{Command, State};
 use crate::{
     chat::ChatAction,
     ipc::Remote,
-    model::{Chat, Phase, Snapshot},
+    model::{Chat, Phase, SearchResults, Snapshot},
 };
 use serde_json::json;
 use std::time::Instant;
@@ -89,14 +89,29 @@ impl Pending {
 }
 
 // Keep results through the optimistic hide so a failed delete restores them.
-pub(super) fn keep_search_chat(actions: &[Pending], chats: &[Chat], jid: &str) -> bool {
-    actions.iter().any(|action| {
-        matches!(action.change, Change::Delete)
-            && action
-                .latest
-                .as_ref()
-                .is_some_and(|chat| chat.matches_jid(jid))
-    }) || chats.iter().any(|chat| chat.matches_jid(jid))
+// Build one membership index for all panels, and none when no search is open.
+pub(super) fn retain_search_results<'a>(
+    actions: &[Pending],
+    chats: &[Chat],
+    panels: impl IntoIterator<Item = &'a mut SearchResults>,
+) {
+    let visible = std::cell::LazyCell::new(|| {
+        let deleting = actions
+            .iter()
+            .filter(|action| matches!(action.change, Change::Delete))
+            .filter_map(|action| action.latest.as_ref());
+        chats
+            .iter()
+            .chain(deleting)
+            .flat_map(|chat| std::iter::once(&chat.jid).chain(chat.aliases.iter()))
+            .collect::<std::collections::HashSet<_>>()
+    });
+    for results in panels {
+        results.chats.retain(|hit| visible.contains(&hit.jid));
+        results
+            .messages
+            .retain(|hit| visible.contains(&hit.chat.jid));
+    }
 }
 
 impl State {

@@ -133,8 +133,8 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
             Ok(json!({"saved":true}))
         }
         "get_status" => {
-            let snapshot = service.snapshot(None).await?;
-            Ok(json!({"phase":snapshot.connection.phase,"notice":snapshot.connection.notice}))
+            let connection = service.connection.read().await;
+            Ok(json!({"phase":connection.phase,"notice":connection.notice}))
         }
         "get_privacy" => Ok(json!(service.whatsapp_privacy().await?)),
         "set_privacy" => {
@@ -1151,14 +1151,18 @@ pub async fn handle(
                 )
                 .await
         }
-        "brazap/desktop" => Ok(service
-            .poll_desktop(
-                params["pid"].as_u64().unwrap_or(0) as u32,
-                params["chat"].as_str().map(str::to_owned),
-                params["focused"].as_bool().unwrap_or(false),
-                None,
-            )
-            .await),
+        "brazap/desktop" => {
+            let mut activation = service
+                .poll_desktop(
+                    params["pid"].as_u64().unwrap_or(0) as u32,
+                    params["chat"].as_str().map(str::to_owned),
+                    params["focused"].as_bool().unwrap_or(false),
+                    None,
+                )
+                .await;
+            activation["revision"] = json!(service.revision());
+            Ok(activation)
+        }
         "brazap/settings" => service.settings_view().await,
         "brazap/settings/save" => match serde_json::from_value(params) {
             Ok(settings) => match service.save_settings(settings).await {
@@ -1294,7 +1298,11 @@ pub async fn handle(
         _ => return Some(error(-32601, format!("Method not found: {method}"))),
     };
     Some(match result {
-        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+        Ok(result) => {
+            let mut response = json!({"jsonrpc":"2.0","id":id});
+            response["result"] = result;
+            response
+        }
         Err(e) => error(-32602, format!("{e:#}")),
     })
 }

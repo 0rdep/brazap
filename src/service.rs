@@ -1606,14 +1606,19 @@ impl Service {
     }
 
     pub async fn snapshot(&self, selected_chat: Option<String>) -> Result<Snapshot> {
-        // Polled every 700 ms: the chat list, the page, statuses and calls share
-        // one identity view loaded for this snapshot instead of one each.
+        // Capture this before even the identity lookup. A change during any
+        // of the reads must invalidate the snapshot on the next heartbeat.
+        let revision = self.revision();
         self.archive
-            .with_identities(self.build_snapshot(selected_chat))
+            .with_identities(self.build_snapshot(selected_chat, revision))
             .await?
     }
 
-    async fn build_snapshot(&self, selected_chat: Option<String>) -> Result<Snapshot> {
+    async fn build_snapshot(
+        &self,
+        selected_chat: Option<String>,
+        revision: u64,
+    ) -> Result<Snapshot> {
         let identities = self.archive.identities().await?;
         let selected_chat = selected_chat
             .map(|chat| identities.canonical(&chat))
@@ -1654,7 +1659,7 @@ impl Service {
             messages,
             selected_chat,
             server_instance: self.server_instance.clone(),
-            revision: self.revision(),
+            revision,
             calls: self.archive.calls().await?,
             live_call: self.live_call().await,
             current_chat,
