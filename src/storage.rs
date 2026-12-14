@@ -341,14 +341,29 @@ impl Archive {
     }
 
     pub async fn chats(&self) -> Result<Vec<Chat>> {
+        self.chat_rows(None).await
+    }
+
+    /// Use the same preview, alias merging and visibility rules for a conversation
+    /// search as for the full list. SQLite pushes the JID restriction down to
+    /// the (account, jid) key before fetching each chat's latest message.
+    pub(crate) async fn chat_rows(&self, aliases: Option<String>) -> Result<Vec<Chat>> {
+        const CHATS: &str = include_str!("../queries/chats.sql");
         let account = self.account as i64;
         let chats: Vec<Chat> = self
             .sql()
-            .read(move |conn| {
-                diesel::sql_query(include_str!("../queries/chats.sql"))
+            .read(move |conn| match aliases {
+                Some(jids) => diesel::sql_query(format!(
+                    "SELECT * FROM ({CHATS}) WHERE jid IN (SELECT value FROM json_each(?))"
+                ))
+                .bind::<BigInt, _>(account)
+                .bind::<Text, _>(jids)
+                .load(conn)
+                .map_err(db_error),
+                None => diesel::sql_query(CHATS)
                     .bind::<BigInt, _>(account)
                     .load(conn)
-                    .map_err(db_error)
+                    .map_err(db_error),
             })
             .await?;
         let chats = self

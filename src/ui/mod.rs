@@ -1765,20 +1765,11 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             }
             Event::Search(request, result) => {
                 let result = result.map(|mut results| {
-                    results.chats.retain(|hit| {
-                        chat_actions::keep_search_chat(
-                            &state.chat_actions,
-                            &state.snapshot.chats,
-                            &hit.jid,
-                        )
-                    });
-                    results.messages.retain(|hit| {
-                        chat_actions::keep_search_chat(
-                            &state.chat_actions,
-                            &state.snapshot.chats,
-                            &hit.chat.jid,
-                        )
-                    });
+                    chat_actions::retain_search_results(
+                        &state.chat_actions,
+                        &state.snapshot.chats,
+                        [&mut results],
+                    );
                     results
                 });
                 if request.global {
@@ -2554,17 +2545,15 @@ fn receive_snapshot(
             state.preferences.value = snapshot.settings.clone();
         }
         state.sync_density_layout();
-        let chat_actions = &state.chat_actions;
-        let visible =
-            |jid: &str| chat_actions::keep_search_chat(chat_actions, &snapshot.chats, jid);
-        for panel in [
-            &mut state.search,
-            &mut state.chat_search,
-            &mut state.global_search,
-        ] {
-            panel.results.chats.retain(|hit| visible(&hit.jid));
-            panel.results.messages.retain(|hit| visible(&hit.chat.jid));
-        }
+        chat_actions::retain_search_results(
+            &state.chat_actions,
+            &snapshot.chats,
+            [
+                &mut state.search.results,
+                &mut state.chat_search.results,
+                &mut state.global_search.results,
+            ],
+        );
         if !state.authenticated {
             state.close_search();
             if state.global_search.open {
