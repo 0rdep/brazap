@@ -399,6 +399,10 @@ fn round_control(
         .border(1.0, INK.alpha(if primary { 0.08 } else { 0.0 }))
         .hover(INK.alpha(0.10))
         .opacity(if enabled { 1.0 } else { 0.3 })
+        .disabled(!enabled)
+        .focusable(true)
+        .press_on_return()
+        .press(INK.alpha(0.14))
         .role("button")
         .label(locale::tr(name))
         .help(locale::tr(name))
@@ -664,6 +668,7 @@ pub(super) fn button(s: &State, layer: &mut Vec<El>) -> El {
         .help(locale::tr(title))
         .help_above()
         .disabled(!enabled)
+        .focusable(true)
         .press_on_return()
         .press(MINT.alpha(0.20))
         .on_press(move |s: &mut State| {

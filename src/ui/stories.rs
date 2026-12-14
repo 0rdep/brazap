@@ -1,4 +1,4 @@
-use super::{Command, State, media, view::*};
+use super::{Command, State, locale, media, view::*};
 use crate::{
     assets::AssetRequest,
     model::{Message, StatusUpdate},
@@ -346,9 +346,12 @@ pub(super) fn list(s: &State, query: &str) -> El {
                 .key(format!("status-author-{sender}"))
                 .w_full()
                 .gap(12.0)
-                .padding(10.0)
+                .padding(if compact(s) { 6.0 } else { 10.0 })
                 .center_y()
                 .radius(12.0)
+                .press(MINT.alpha(0.09))
+                .focusable(true)
+                .press_on_return()
                 .hover(Color::WHITE.alpha(0.04))
                 .role("button")
                 .label(super::locale::format(
@@ -368,7 +371,7 @@ pub(super) fn list(s: &State, query: &str) -> El {
                         .gap(5.0)
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(title(name, 13.0).truncate())
+                        .child(title(&name, 13.0).truncate().help_when_truncated(name))
                         .child(label(super::times::chat_date(m.timestamp), 11.0, MUTED)),
                 ),
         );
@@ -386,15 +389,18 @@ pub(super) fn feed(s: &State) -> El {
         .iter()
         .filter(|u| !u.viewed && !u.message.from_me)
         .count();
+    let dense = compact(s);
+    let inset = if dense { 15.0 } else { 24.0 };
+    let badge = if dense { 32.0 } else { 39.0 };
     let header = row()
         .w_full()
-        .h(76.0)
-        .px(24.0)
+        .h(density(s, 76.0, 48.0))
+        .px(inset)
         .gap(12.0)
         .center_y()
-        .border(1.0, BORDER)
+        .border_sides([0.0, 0.0, 1.0, 0.0], BORDER)
         .child(
-            el().size(39.0, 39.0)
+            el().size(badge, badge)
                 .radius(12.0)
                 .fill(MINT.alpha(0.10))
                 .border(1.0, MINT.alpha(0.08))
@@ -405,10 +411,12 @@ pub(super) fn feed(s: &State) -> El {
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(4.0)
+                .gap(if dense { 1.0 } else { 4.0 })
                 .child(title(super::locale::tr("Status"), 16.0).truncate())
                 .child(label(
-                    if unseen > 0 {
+                    if unseen == 1 {
+                        locale::tr("1 unseen update")
+                    } else if unseen > 0 {
                         super::locale::format(
                             "{count} unseen updates",
                             &[("count", unseen.to_string())],
@@ -447,8 +455,8 @@ pub(super) fn feed(s: &State) -> El {
                     .key("status-feed-rows")
                     .instant_changes()
                     .w_full()
-                    .px(24.0)
-                    .py(16.0)
+                    .px(inset)
+                    .py(if dense { 8.0 } else { 16.0 })
                     .growth(rune::GrowthSpec::default())
                     .virtual_rows(
                         count,
@@ -510,8 +518,10 @@ fn feed_row(s: &State, index: usize) -> El {
 fn feed_bubble(s: &State, update: &StatusUpdate) -> El {
     let m = &update.message;
     let mine = m.from_me;
-    let width =
-        (s.chat_bounds[2] - 48.0 - 113.0 - if mine { 0.0 } else { 39.0 }).clamp(120.0, 480.0);
+    // The feed has no floating chat actions. Only the avatar and insets
+    // compete with the update for space in a narrow pane.
+    let insets = if compact(s) { 30.0 } else { 48.0 };
+    let width = (s.chat_bounds[2] - insets - if mine { 0.0 } else { 39.0 }).clamp(160.0, 480.0);
     let name = if mine {
         super::locale::tr("My status")
     } else {
@@ -541,23 +551,29 @@ fn feed_bubble(s: &State, update: &StatusUpdate) -> El {
             &[("name", name.clone())],
         ))
         .help(super::locale::tr("Open in the status viewer"))
+        .focusable(true)
+        .press_on_return()
+        .press(MINT.alpha(0.1))
         .on_press(move |s: &mut State| s.open_quoted_status(&sender, &id))
         .instant_changes();
-    if !mine {
-        let mut heading = row()
-            .gap(6.0)
-            .center_y()
-            .child(label(name.clone(), 10.0, MINT).truncate());
-        if !update.viewed {
-            heading = heading.child(
-                el().size(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(MINT)
-                    .help(super::locale::tr("Not viewed yet")),
-            );
-        }
-        bubble = bubble.child(heading);
+    let mut heading = row().w_full().gap(8.0).center_y().child(
+        title(&name, 12.0)
+            .min_w(0.0)
+            .truncate()
+            .help_when_truncated(&name),
+    );
+    if !mine && !update.viewed {
+        heading = heading.child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(MINT)
+                .help(locale::tr("Not viewed yet")),
+        );
     }
+    bubble =
+        bubble.child(heading.child(el().grow(1.0)).child(
+            label(clock(m.timestamp), 10.0, MUTED).help(super::times::day_label(m.timestamp)),
+        ));
     if let Some(at) = m.deleted_at {
         bubble = bubble.child(
             label(super::times::deleted_label(m.timestamp, at), 10.0, MUTED)
@@ -577,27 +593,18 @@ fn feed_bubble(s: &State, update: &StatusUpdate) -> El {
         _ => {
             let mut text = col()
                 .w_full()
-                .min_w(180.0)
-                .padding(18.0)
+                .min_w((width - 26.0).min(220.0))
+                .padding(16.0)
                 .radius(10.0)
                 .center()
                 .child(super::links::text(&m.text, 16.0).center());
             text = match m.background_argb {
-                Some(argb) => text.fill(Color {
-                    r: story_channel((argb >> 16) & 255),
-                    g: story_channel((argb >> 8) & 255),
-                    b: story_channel(argb & 255),
-                    a: 1.0,
-                }),
+                Some(argb) => text.fill(story_background(argb)),
                 None => text.fill(Color::WHITE.alpha(0.04)),
             };
             bubble = bubble.child(text);
         }
     }
-    bubble =
-        bubble.child(row().gap(6.0).center_y().child(el().grow(1.0)).child(
-            label(clock(m.timestamp), 9.0, MUTED).help(super::times::day_label(m.timestamp)),
-        ));
     let mut line = row().w_full().gap(9.0).center_y();
     if mine {
         line = line.child(el().grow(1.0));
@@ -737,6 +744,22 @@ fn story_channel(value: u32) -> f32 {
     linear * 0.5
 }
 
+// Bright author-selected backgrounds also carry pale text and mint links.
+// Bound their luminance without changing the hue of the original color.
+fn story_background(argb: u32) -> Color {
+    let r = story_channel((argb >> 16) & 255);
+    let g = story_channel((argb >> 8) & 255);
+    let b = story_channel(argb & 255);
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let factor = 0.08 / luminance.max(0.08);
+    Color {
+        r: r * factor,
+        g: g * factor,
+        b: b * factor,
+        a: 1.0,
+    }
+}
+
 pub(super) fn viewer(s: &State) -> Option<El> {
     let story = s.story.as_ref()?;
     let m = &story.queue[story.index].message;
@@ -752,7 +775,7 @@ pub(super) fn viewer(s: &State) -> Option<El> {
             p.duration.map_or(0.0, |d| p.position / d.max(0.1))
         })
         .clamp(0.0, 1.0);
-    let mut bars = row().w_full().gap(4.0);
+    let mut bars = row().key("story-progress").w_full().gap(4.0);
     for (i, update) in story
         .queue
         .iter()
@@ -786,6 +809,7 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         m.sender_name.clone()
     };
     let mut display = el()
+        .key("story-content")
         .grow(1.0)
         .min_h(0.0)
         .w_full()
@@ -830,12 +854,7 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         }
         _ => {
             if let Some(argb) = m.background_argb {
-                display = display.fill(Color {
-                    r: story_channel((argb >> 16) & 255),
-                    g: story_channel((argb >> 8) & 255),
-                    b: story_channel(argb & 255),
-                    a: 1.0,
-                });
+                display = display.fill(story_background(argb));
             }
             display = display
                 .padding(28.0)
@@ -843,18 +862,20 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         }
     }
     let mut card = col()
+        .key("story-card")
         .w_full()
         .max_w(560.0)
         .h_full()
-        .gap(14.0)
+        .gap(12.0)
         .padding(18.0)
         .radius(22.0)
-        .fill(PANEL)
+        .fill(PANEL.alpha(0.99))
         .border(1.0, BORDER)
         .on_press(|_: &mut State| {})
         .child(bars)
         .child(
             row()
+                .key("story-header")
                 .w_full()
                 .gap(10.0)
                 .center_y()
@@ -863,47 +884,70 @@ pub(super) fn viewer(s: &State) -> Option<El> {
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(title(name, 14.0).truncate())
+                        .child(title(&name, 14.0).truncate().help_when_truncated(&name))
                         .child(label(super::times::chat_date(m.timestamp), 11.0, MUTED)),
                 )
-                .child(icon_button(
-                    if story.paused {
-                        &super::audio::PLAY
-                    } else {
-                        &super::audio::PAUSE
-                    },
-                    if story.paused {
-                        "Resume status"
-                    } else {
-                        "Pause status"
-                    },
-                    |s, _| s.pause_story(),
-                ))
-                .child(icon_button(&glyphs::CLOSE, "Close status", |s, _| {
-                    s.close_story()
-                })),
+                .child(
+                    icon_button(
+                        if story.paused {
+                            &super::audio::PLAY
+                        } else {
+                            &super::audio::PAUSE
+                        },
+                        if story.paused {
+                            "Resume status"
+                        } else {
+                            "Pause status"
+                        },
+                        |s, _| s.pause_story(),
+                    )
+                    // A modal normally focuses its first text field, which pauses playback.
+                    .focusable(true)
+                    .autofocus()
+                    .help_keys([locale::tr("Space")]),
+                )
+                .child(
+                    icon_button(&glyphs::CLOSE, "Close status", |s, _| s.close_story())
+                        .focusable(true)
+                        .help_keys(["Esc"]),
+                ),
         )
         .child(display);
     if matches!(m.kind.as_str(), "image" | "video") && !m.text.is_empty() {
-        card = card.child(super::links::text(&m.text, 14.0));
+        card = card.child(
+            col()
+                .key(format!("story-caption-{}", m.id))
+                .max_h(96.0)
+                .w_full()
+                .scroll_edge_fade(6.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(super::links::text(&m.text, 14.0)),
+        );
     }
     if m.kind == "audio"
         && let Some(error) = status.as_ref().and_then(|p| p.error.as_ref())
     {
-        card = card.child(label(super::locale::tr(error), 12.0, MUTED).wrap());
+        card = card.child(
+            label(super::locale::tr(error), 12.0, MUTED)
+                .key("story-audio-error")
+                .wrap(),
+        );
     }
     if let Some(at) = m.deleted_at {
-        card = card.child(label(
-            super::times::deleted_label(m.timestamp, at),
-            12.0,
-            MUTED,
-        ));
+        card = card.child(
+            label(super::times::deleted_label(m.timestamp, at), 12.0, MUTED).key("story-deleted"),
+        );
     }
     if !m.from_me && m.deleted_at.is_none() {
         let enabled =
             s.snapshot.connection.phase == crate::model::Phase::Connected && !story.replying;
         let edit = rune::text_input(&story.reply, super::locale::style(13.0, 450.0))
             .key("status-reply-input")
+            .disabled(!enabled)
+            .label(locale::tr("Reply to this status…"))
+            .wrap_anywhere()
             .w_full()
             .color(INK)
             .placeholder(
@@ -923,8 +967,10 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         } else {
             edit
         };
+        let ready = enabled && !story.reply.text.trim().is_empty();
         card = card.child(
             row()
+                .key("status-reply")
                 .w_full()
                 .gap(10.0)
                 .center_y()
@@ -935,13 +981,20 @@ pub(super) fn viewer(s: &State) -> Option<El> {
                         .padding(10.0)
                         .radius(12.0)
                         .fill(Color::WHITE.alpha(0.05))
-                        .border(1.0, CONTROL_BORDER),
+                        .border(
+                            1.0,
+                            if enabled && story.reply.focused {
+                                MINT.alpha(0.55)
+                            } else {
+                                CONTROL_BORDER
+                            },
+                        ),
                 )
-                .child(icon_button(&SEND, "Send status reply", |s, _| {
+                .child(send_button("Send status reply", &SEND, ready, |s, _| {
                     s.send_status_reply(None)
                 })),
         );
-        let mut quick = row().gap(10.0).center();
+        let mut quick = row().key("status-quick-replies").gap(10.0).center();
         for emoji in ["❤️", "😂", "🔥", "👏", "😮", "😢"] {
             quick = quick.child(
                 el().size(36.0, 32.0)
@@ -953,6 +1006,11 @@ pub(super) fn viewer(s: &State) -> Option<El> {
                         "Reply with {emoji}",
                         &[("emoji", emoji.into())],
                     ))
+                    .focusable(true)
+                    .press_on_return()
+                    .press(MINT.alpha(0.14))
+                    .disabled(!enabled)
+                    .opacity(if enabled { 1.0 } else { 0.45 })
                     .on_press(move |s: &mut State| s.send_status_reply(Some(emoji)))
                     .child(label(emoji, 21.0, INK)),
             );
@@ -965,21 +1023,41 @@ pub(super) fn viewer(s: &State) -> Option<El> {
                     12.0,
                     MUTED,
                 )
+                .key("story-reply-error")
+                .role("alert")
                 .wrap(),
             );
         }
         if story.replied {
-            card = card.child(label(super::locale::tr("Reply sent"), 12.0, MINT));
+            card = card.child(
+                label(super::locale::tr("Reply sent"), 12.0, MINT)
+                    .key("story-replied")
+                    .role("status"),
+            );
         }
     }
-    card = card.child(
-        row()
-            .w_full()
-            .gap(12.0)
-            .child(button("Previous status", |s, _| s.step_story(false)))
-            .child(el().grow(1.0))
-            .child(button("Next status", |s, _| s.step_story(true))),
-    );
+    let previous = icon_button(&glyphs::CHEVRON_LEFT, "Previous status", |s, _| {
+        s.step_story(false)
+    })
+    .key("story-previous")
+    .focusable(true)
+    .size(44.0, 44.0)
+    .radius(22.0)
+    .help_keys(["←"]);
+    let next = icon_button(
+        &glyphs::CHEVRON_RIGHT,
+        if story.index + 1 == story.queue.len() {
+            "Close status"
+        } else {
+            "Next status"
+        },
+        |s, _| s.step_story(true),
+    )
+    .key("story-next")
+    .focusable(true)
+    .size(44.0, 44.0)
+    .radius(22.0)
+    .help_keys(["→"]);
     Some(
         el().key("status-viewer")
             .absolute(0.0, 0.0)
@@ -990,7 +1068,17 @@ pub(super) fn viewer(s: &State) -> Option<El> {
             .center()
             .role("dialog")
             .label(super::locale::tr("Status viewer"))
+            .modal(false, State::close_story)
             .on_press(|s: &mut State| s.close_story())
-            .child(card),
+            .child(
+                row()
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .gap(18.0)
+                    .child(previous)
+                    .child(dialog_entrance(card))
+                    .child(next),
+            ),
     )
 }

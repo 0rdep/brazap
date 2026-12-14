@@ -615,10 +615,11 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         layer.push(picker);
     }
     if let Some(viewer) = super::stories::viewer(s).or_else(|| media::viewer(s)) {
-        layer.push(viewer);
+        // The context menu must stay inside the viewer's focus scope.
+        layer.push(viewer.children(media::menu(s)));
+    } else {
+        layer.extend(media::menu(s));
     }
-    // Above the media viewer, which opens the same menu with a right click.
-    layer.extend(media::menu(s));
     if let Some(diagnostics) = super::diagnostics::modal(s) {
         layer.push(diagnostics);
     }
@@ -1977,6 +1978,39 @@ fn peer_activity(jid: &str, name: &str, activity: &str) -> Option<El> {
     )
 }
 
+pub(super) fn send_button(
+    send_label: &str,
+    glyph: &'static Icon,
+    can_send: bool,
+    action: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    el().size(42.0, 42.0)
+        .radius(13.0)
+        .center()
+        .fill(if can_send {
+            MINT
+        } else {
+            Color::WHITE.alpha(0.035)
+        })
+        .border(1.0, if can_send { MINT } else { BORDER })
+        .disabled(!can_send)
+        .focusable(can_send)
+        .press_on_return()
+        .hover(Color::WHITE.alpha(0.08))
+        .press(Color::BLACK.alpha(0.12))
+        .role("button")
+        .label(super::locale::tr(send_label))
+        .help(super::locale::tr(send_label))
+        .help_keys(["Enter"])
+        .help_above()
+        .on_press_tx(move |s: &mut State, tx| {
+            if can_send {
+                action(s, tx)
+            }
+        })
+        .child(icon(glyph, 21.0).color(if can_send { Color::BLACK } else { MUTED }))
+}
+
 /// Keep anchored menus above the activity and jump controls.
 pub(super) fn composer_menu_gap(s: &State) -> f32 {
     density(s, 28.0, 24.0) + if compact(s) { 8.0 } else { 18.0 }
@@ -1999,12 +2033,17 @@ fn composer(s: &State, layer: &mut Vec<El>, width: f32) -> El {
     let narrow = width < 280.0 + locale::scale(190.0);
     let edit = rune::text_input(&s.draft, super::locale::style(13.0, 450.0))
         .key("composer-edit")
+        .disabled(!enabled)
         .label(locale::tr("Write a message…"))
         .w_full()
         .wrap_anywhere()
         .color(INK)
         .placeholder(
-            locale::tr(if narrow {
+            locale::tr(if recording {
+                "Recording…"
+            } else if s.snapshot.connection.phase != Phase::Connected {
+                "Waiting for connection…"
+            } else if narrow {
                 "Message"
             } else {
                 "Write a message…"
@@ -2041,34 +2080,15 @@ fn composer(s: &State, layer: &mut Vec<El>, width: f32) -> El {
     let editing = s.editing.is_some();
     let send_label = if editing { "Save edit" } else { "Send message" };
     let can_send = enabled && s.attachments.is_none() && !s.draft.text.trim().is_empty();
-    let send = el()
-        .key("composer-send")
-        .size(42.0, 42.0)
-        .radius(13.0)
-        .center()
-        .fill(if can_send {
-            MINT
-        } else {
-            Color::WHITE.alpha(0.035)
-        })
-        .border(1.0, if can_send { MINT } else { BORDER })
-        .disabled(!can_send)
-        .press_on_return()
-        .hover(Color::WHITE.alpha(0.08))
-        .press(Color::BLACK.alpha(0.12))
-        .role("button")
-        .label(super::locale::tr(send_label))
-        .help(super::locale::tr(send_label))
-        .help_keys(["Enter"])
-        .help_above()
-        .on_press_tx(State::send)
-        .child(
-            icon(if editing { &glyphs::CHECK } else { &SEND }, 21.0).color(if can_send {
-                Color::BLACK
-            } else {
-                MUTED
-            }),
-        );
+    let send = send_button(
+        send_label,
+        if editing { &glyphs::CHECK } else { &SEND },
+        can_send,
+        State::send,
+    )
+    .key("composer-send")
+    .help_row(locale::tr("New line"))
+    .help_keys(["Shift", "Enter"]);
     let trigger = icon_button(&PLUS, "Add an attachment", |s, _| {
         if s.recording.is_none() {
             s.attachments_open = !s.attachments_open;

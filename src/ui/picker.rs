@@ -392,14 +392,59 @@ fn trigger_for(s: &State, layer: &mut Vec<El>, attachment: bool) -> El {
     button
 }
 
+fn empty_grid(s: &State, height: f32) -> El {
+    let stickers = s.picker.tab == Tab::Stickers;
+    let searching = !s.picker.query.text.trim().is_empty();
+    let loading = stickers && (s.picker.syncing || (s.picker.loading && !s.picker.catalog_loaded));
+    let message = if loading {
+        if s.picker.syncing {
+            "Syncing stickers…"
+        } else {
+            "Loading…"
+        }
+    } else if searching {
+        "No results"
+    } else if !stickers {
+        "No recent emoji"
+    } else if s.picker.filter == 1 {
+        "No favorite stickers"
+    } else if s.picker.filter == 0 {
+        "No recent stickers"
+    } else {
+        "No stickers yet"
+    };
+    let mut empty = col().w_full().h(height).center().gap(12.0).child(
+        label(super::locale::tr(message), 13.0, MUTED)
+            .role("status")
+            .wrap(),
+    );
+    if !loading {
+        if stickers && s.picker.filter != 2 {
+            let action = if searching {
+                "Search all stickers"
+            } else {
+                "Show all stickers"
+            };
+            empty = empty.child(secondary(action, |s| {
+                s.picker.filter = 2;
+                s.warm_picker_from_top();
+            }));
+        } else if searching {
+            empty = empty.child(secondary("Clear search", |s| s.picker.query.clear()));
+        }
+    }
+    empty
+}
+
 fn view(s: &State) -> El {
+    let search_label = super::locale::tr(if s.picker.tab == Tab::Emoji {
+        "Search emoji"
+    } else {
+        "Search stickers"
+    });
     let mut search = TextInput::new(&s.picker.query)
         .leading_icon(&glyphs::SEARCH)
-        .placeholder(super::locale::tr(if s.picker.tab == Tab::Emoji {
-            "Search emoji"
-        } else {
-            "Search stickers"
-        }))
+        .placeholder(search_label.clone())
         .width(None)
         .on_edit(|s: &mut State| &mut s.picker.query);
     if !s.picker.query.text.is_empty() {
@@ -409,6 +454,7 @@ fn view(s: &State) -> El {
                 .role("button")
                 .label(super::locale::tr("Clear search"))
                 .help(super::locale::tr("Clear search"))
+                .focusable(true)
                 .press_on_return()
                 .on_press(|s: &mut State| s.picker.query.clear())
                 .child(icon(&glyphs::CLOSE, 14.0).color(MUTED)),
@@ -417,6 +463,7 @@ fn view(s: &State) -> El {
     let mut body = col().w(364.0).gap(10.0).padding(12.0).child(
         search
             .build(kit())
+            .label(search_label)
             .h(super::locale::scale(36.0))
             .press(Color::TRANSPARENT),
     );
@@ -430,16 +477,20 @@ fn view(s: &State) -> El {
                     .align(rune::Align::Center)
                     .center()
                     .radius(8.0)
-                    .fill(if i == s.picker.category {
-                        MINT.alpha(0.16)
-                    } else {
-                        Color::TRANSPARENT
-                    })
+                    .fill(
+                        if i == s.picker.category && s.picker.query.text.trim().is_empty() {
+                            MINT.alpha(0.16)
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
                     .role("button")
+                    .checked(i == s.picker.category && s.picker.query.text.trim().is_empty())
                     .label(&category)
                     .help(category)
                     .hover(Color::WHITE.alpha(0.06))
                     .press(MINT.alpha(0.14))
+                    .focusable(true)
                     .press_on_return()
                     .on_press_tx(move |s: &mut State, tx| {
                         s.picker.category = i;
@@ -454,10 +505,13 @@ fn view(s: &State) -> El {
         let indices = s.picker.emoji_indices();
         let count = indices.len();
         let rows = count.div_ceil(8);
-        body = body.child(
+        let height = 246.0;
+        body = body.child(if count == 0 {
+            empty_grid(s, height)
+        } else {
             col()
                 .key("emoji-grid")
-                .h(246.0)
+                .h(height)
                 .scroll_edge_fade(8.0)
                 .w_full()
                 .scroll(ScrollSpec {
@@ -471,8 +525,7 @@ fn view(s: &State) -> El {
                             rows,
                             41.0,
                             |_: &State, i| format!("emoji-row-{i}").into(),
-                            |s: &State, r| {
-                                let indices = s.picker.emoji_indices();
+                            move |s: &State, r| {
                                 let mut line = row().gap(2.0).h(41.0);
                                 for &i in indices.iter().skip(r * 8).take(8) {
                                     let mut cell = el()
@@ -482,6 +535,7 @@ fn view(s: &State) -> El {
                                         .role("button")
                                         .label(&emojis()[i].name)
                                         .help(&emojis()[i].name)
+                                        .focusable(true)
                                         .press_on_return()
                                         .press(MINT.alpha(0.2))
                                         .hover(MINT.alpha(0.12))
@@ -498,11 +552,8 @@ fn view(s: &State) -> El {
                             },
                         )
                         .on_visible_rows(|s: &mut State, range| s.warm_picker(range)),
-                ),
-        );
-        if count == 0 {
-            body = body.child(label(super::locale::tr("No results"), 12.0, MUTED));
-        }
+                )
+        });
     } else {
         let mut filters = row().key("sticker-filters").center_y().gap(6.0);
         for (i, name) in ["Recent", "Favorites", "All"].iter().enumerate() {
@@ -523,8 +574,10 @@ fn view(s: &State) -> El {
                     Color::TRANSPARENT
                 })
                 .role("button")
+                .checked(s.picker.filter == i)
                 .hover(Color::WHITE.alpha(0.06))
                 .press(MINT.alpha(0.14))
+                .focusable(true)
                 .press_on_return()
                 .on_press_tx(move |s: &mut State, tx| {
                     s.picker.filter = i;
@@ -542,16 +595,27 @@ fn view(s: &State) -> El {
                 } else {
                     "Sync stickers"
                 },
-                |s, _| s.load_picker_catalog(true),
+                |s, _| {
+                    if !s.picker.syncing {
+                        s.load_picker_catalog(true)
+                    }
+                },
             )
-            .key("sticker-sync"),
+            .key("sticker-sync")
+            .focusable(true)
+            .disabled(s.picker.syncing)
+            .opacity(if s.picker.syncing { 0.55 } else { 1.0 }),
         );
         body = body.child(filters);
         let count = s.picker.sticker_indices.len();
-        body = body.child(
+        let height = 242.0;
+        body = body.child(if count == 0 {
+            empty_grid(s, height)
+        } else {
             col()
                 .key("sticker-grid")
-                .h(242.0)
+                .scroll_edge_fade(8.0)
+                .h(height)
                 .w_full()
                 .scroll(ScrollSpec {
                     stick_bottom: false,
@@ -578,9 +642,12 @@ fn view(s: &State) -> El {
                                     let key = format!("sticker:{hash}");
                                     let remove_hash = hash.clone();
                                     let description = if sticker.label.is_empty() {
-                                        "Send sticker"
+                                        super::locale::tr("Send sticker")
                                     } else {
-                                        &sticker.label
+                                        super::locale::format(
+                                            "Send sticker {name}",
+                                            &[("name", sticker.label.clone())],
+                                        )
                                     };
                                     let mut cell = el()
                                         .size(80.0, 80.0)
@@ -589,8 +656,11 @@ fn view(s: &State) -> El {
                                         .hover(MINT.alpha(0.10))
                                         .hover_group_focus()
                                         .role("button")
-                                        .label(description)
+                                        .label(&description)
                                         .help(description)
+                                        .focusable(true)
+                                        .press_on_return()
+                                        .press(MINT.alpha(0.16))
                                         .on_press_tx(move |s: &mut State, tx| {
                                             if let Some(chat) = s.selected.clone() {
                                                 s.picker.open = false;
@@ -621,6 +691,8 @@ fn view(s: &State) -> El {
                                             .role("button")
                                             .label(super::locale::tr("Remove from My stickers"))
                                             .help(super::locale::tr("Remove from My stickers"))
+                                            .focusable(true)
+                                            .press_on_return()
                                             .on_press(move |s: &mut State| {
                                                 s.remove_picker_sticker(remove_hash.clone())
                                             })
@@ -633,24 +705,8 @@ fn view(s: &State) -> El {
                         )
                         .virtual_rows_version(s.picker.sticker_version)
                         .on_visible_rows(|s: &mut State, range| s.warm_picker(range)),
-                ),
-        );
-        if count == 0 {
-            body = body.child(
-                label(
-                    super::locale::tr(if s.picker.syncing {
-                        "Syncing stickers…"
-                    } else if s.picker.loading && !s.picker.catalog_loaded {
-                        "Loading…"
-                    } else {
-                        "No stickers here yet. Try Favorites or All."
-                    }),
-                    11.0,
-                    MUTED,
                 )
-                .wrap(),
-            );
-        }
+        });
         if let Some(error) = &s.picker.error {
             body = body.child(label(super::locale::tr(error), 11.0, MUTED).wrap());
         }
@@ -687,6 +743,7 @@ fn view(s: &State) -> El {
             })
             .role("tab")
             .checked(s.picker.tab == tab)
+            .focusable(true)
             .press_on_return()
             .hover(Color::WHITE.alpha(0.04))
             .press(MINT.alpha(0.09))

@@ -584,6 +584,7 @@ fn viewer_header(s: &State, message: &Message, name: &str, save_label: &str) -> 
                 icon_button(&PREVIOUS, "Previous", |s, _| {
                     s.step_viewer(false);
                 })
+                .focusable(true)
                 .help_keys(["←"])
                 .disabled(at == 0)
                 .opacity(if at == 0 { 0.4 } else { 1.0 }),
@@ -593,17 +594,22 @@ fn viewer_header(s: &State, message: &Message, name: &str, save_label: &str) -> 
                 icon_button(&NEXT, "Next", |s, _| {
                     s.step_viewer(true);
                 })
+                .focusable(true)
                 .help_keys(["→"])
                 .disabled(at + 1 == items.len())
                 .opacity(if at + 1 == items.len() { 0.4 } else { 1.0 }),
             );
     }
     header
-        .child(icon_button(&DOWNLOAD, save_label, move |s, tx| {
-            save_file(s, tx, save.clone())
-        }))
+        .child(
+            icon_button(&DOWNLOAD, save_label, move |s, tx| {
+                save_file(s, tx, save.clone())
+            })
+            .focusable(true),
+        )
         .child(
             icon_button(&glyphs::CLOSE, "Close preview", |s, _| s.close_viewer())
+                .focusable(true)
                 .help_keys(["Esc"]),
         )
 }
@@ -670,7 +676,7 @@ fn picture_viewer(s: &State, message: &Message) -> El {
         .fill(rune::Color::BLACK)
         .on_secondary_press(move |s: &mut State, p, _| s.message_menu(target.clone(), p));
     let (display, state) = zoomable(s, message, display);
-    match state {
+    let display = match state {
         PictureState::Ready => display,
         PictureState::Loading => display.child(viewer_notice("Loading full image…", None)),
         PictureState::Unavailable => {
@@ -681,7 +687,71 @@ fn picture_viewer(s: &State, message: &Message) -> El {
                 Some((message.clone(), "Retry image")),
             ))
         }
-    }
+    };
+    col()
+        .key("media-picture-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(12.0)
+        .child(display)
+        .child(zoom_controls(
+            s.viewer_zoom.scale,
+            state == PictureState::Ready,
+        ))
+}
+
+fn zoom_controls(scale: f32, ready: bool) -> El {
+    let can_zoom_out = ready && scale > 1.001;
+    let can_zoom_in = ready && scale < MAX_ZOOM;
+    let percent = format!("{:.0}%", scale * 100.0);
+    row()
+        .key("picture-zoom")
+        .center()
+        .w_full()
+        .gap(6.0)
+        .child(
+            icon_button(&glyphs::MINUS, "Zoom out", move |s, _| {
+                if can_zoom_out {
+                    s.viewer_zoom.zoom_center(0.8)
+                }
+            })
+            .focusable(can_zoom_out)
+            .disabled(!can_zoom_out)
+            .opacity(if can_zoom_out { 1.0 } else { 0.45 }),
+        )
+        .child(
+            el().size(76.0, 36.0)
+                .radius(10.0)
+                .center()
+                .role("button")
+                .label(super::locale::format(
+                    "Zoom {percent} · Fit to window",
+                    &[("percent", percent.clone())],
+                ))
+                .help(super::locale::tr("Fit to window"))
+                .hover(rune::Color::WHITE.alpha(0.06))
+                .press(MINT.alpha(0.12))
+                .press_on_return()
+                .focusable(can_zoom_out)
+                .disabled(!can_zoom_out)
+                .on_press(|s: &mut State| s.viewer_zoom.zoom_center(0.0))
+                .child(label(
+                    percent,
+                    13.0,
+                    if can_zoom_out { MINT } else { MUTED },
+                )),
+        )
+        .child(
+            icon_button(&glyphs::PLUS, "Zoom in", move |s, _| {
+                if can_zoom_in {
+                    s.viewer_zoom.zoom_center(1.25)
+                }
+            })
+            .focusable(can_zoom_in)
+            .disabled(!can_zoom_in)
+            .opacity(if can_zoom_in { 1.0 } else { 0.45 }),
+        )
 }
 
 /// The image viewer's zoom: the wheel or a pinch zooms about the pointer, a drag pans
@@ -711,6 +781,10 @@ const MAX_ZOOM: f32 = 8.0;
 const WHEEL_ZOOM: f32 = 0.004_558;
 
 impl Zoom {
+    fn zoom_center(&mut self, factor: f32) {
+        self.zoom_at(factor, self.size[0] / 2.0, self.size[1] / 2.0);
+    }
+
     /// Scale by `factor`, keeping the image point under (`x`, `y`) where it is.
     fn zoom_at(&mut self, factor: f32, x: f32, y: f32) {
         let scale = (self.scale * factor).clamp(1.0, MAX_ZOOM);
@@ -751,12 +825,12 @@ fn zoomable(s: &State, message: &Message, display: El) -> (El, PictureState) {
             true
         })
         .on_double_press_tx(|s: &mut State, _| {
-            let [w, h] = s.viewer_zoom.size;
-            if s.viewer_zoom.scale > 1.001 {
-                s.viewer_zoom.zoom_at(0.0, w / 2.0, h / 2.0);
+            let factor = if s.viewer_zoom.scale > 1.001 {
+                0.0
             } else {
-                s.viewer_zoom.zoom_at(2.0, w / 2.0, h / 2.0);
-            }
+                2.0
+            };
+            s.viewer_zoom.zoom_center(factor);
         })
         .help(super::locale::tr("Scroll to zoom · Double-click to reset"));
     if zoomed {
@@ -842,10 +916,12 @@ fn video_viewer(s: &State, message: &Message) -> El {
             None,
         ));
     }
-    let progress = status
-        .duration
-        .filter(|d| *d > 0.0)
-        .map_or(0.0, |d| (status.position / d).clamp(0.0, 1.0) as f32);
+    let duration = status.duration.filter(|d| *d > 0.0).unwrap_or_default();
+    let progress = if duration > 0.0 {
+        (status.position / duration).clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    };
     let seek = el()
         .key("video-seek")
         .w_full()
@@ -853,6 +929,14 @@ fn video_viewer(s: &State, message: &Message) -> El {
         .center_y()
         .role("slider")
         .label(super::locale::tr("Video position"))
+        .disabled(duration == 0.0)
+        .range_value(status.position.clamp(0.0, duration), 0.0, duration)
+        .range_step(5.0)
+        .on_step(move |s: &mut State, step, _| {
+            if let Some(video) = &s.video {
+                video.seek((video.status().position + 5.0 * step as f64).clamp(0.0, duration));
+            }
+        })
         .help(super::locale::tr("Click or drag to seek"))
         .on_drag(|s: &mut State, d, _| {
             if d.phase == rune::Phase::Up
@@ -882,21 +966,25 @@ fn video_viewer(s: &State, message: &Message) -> El {
             row()
                 .center_y()
                 .gap(12.0)
-                .child(icon_button(
-                    if status.playing { &PAUSE } else { &PLAY },
-                    if status.playing {
-                        "Pause · Space"
-                    } else if status.ended {
-                        "Replay · Space"
-                    } else {
-                        "Play · Space"
-                    },
-                    |s, _| {
-                        if let Some(video) = &s.video {
-                            video.toggle();
-                        }
-                    },
-                ))
+                .child(
+                    icon_button(
+                        if status.playing { &PAUSE } else { &PLAY },
+                        if status.playing {
+                            "Pause · Space"
+                        } else if status.ended {
+                            "Replay · Space"
+                        } else {
+                            "Play · Space"
+                        },
+                        |s, _| {
+                            if let Some(video) = &s.video {
+                                video.toggle();
+                            }
+                        },
+                    )
+                    .focusable(true)
+                    .autofocus(),
+                )
                 .child(label(
                     format!(
                         "{} / {}",
@@ -962,9 +1050,17 @@ fn viewer_shell(s: &State, message: &Message, name: &str, content: El) -> El {
     // Reserve one rectangle before any bytes arrive. A loading hint, an
     // error, or the actual image/video cannot change its dimensions.
     let (natural_w, natural_h, chrome) = if message.kind == "sticker" {
-        (420.0, 420.0, 80.0)
+        (420.0, 420.0, 128.0)
     } else {
-        (960.0, 720.0, 164.0)
+        (
+            960.0,
+            720.0,
+            if message.kind == "video" {
+                164.0
+            } else {
+                128.0
+            },
+        )
     };
     let max_width = (width - 64.0).max(240.0).min(1040.0);
     let max_height = (height - 56.0).max(chrome + 100.0);
@@ -981,6 +1077,13 @@ fn viewer_shell(s: &State, message: &Message, name: &str, content: El) -> El {
         .fill(rune::Color::BLACK.alpha(0.78))
         .role("dialog")
         .label(super::locale::tr(name))
+        .modal(false, |s: &mut State| {
+            if s.context_menu.is_some() || s.media_menu.is_some() {
+                s.close_context_menu();
+            } else {
+                s.close_viewer();
+            }
+        })
         .on_press(|s: &mut State| s.close_viewer())
         .child(
             // Keep the tint and border; live backdrop blur redraws the whole

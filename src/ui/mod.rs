@@ -260,6 +260,7 @@ pub(super) struct State {
     attachment_sequence: u64,
     diagnostics: diagnostics::Panel,
     section: Section,
+    call_filter: sidebar::CallFilter,
     sidebar: rune_kit::shell::PaneState,
     /// The density the sidebar was sized for, so a settings change can resize it.
     compact_layout: bool,
@@ -501,6 +502,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         attachment_sequence: 0,
         diagnostics: diagnostics::Panel::default(),
         section: Section::Messages,
+        call_filter: sidebar::CallFilter::All,
         story: None,
         sidebar: density_sidebar(compact_demo),
         compact_layout: compact_demo,

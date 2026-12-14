@@ -118,6 +118,12 @@ impl Panel {
         if self.generation != request.generation || self.edit.text.trim() != request.query {
             return;
         }
+        // Calls have their own history and global search category. Keep timeline
+        // entries out of message matches, including later pages of the same query.
+        let result = result.map(|mut results| {
+            results.messages.retain(|hit| !hit.message.is_call());
+            results
+        });
         match result {
             Ok(results) if request.cursor.is_some() => {
                 self.results.next = results.next;
