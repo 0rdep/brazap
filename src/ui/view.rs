@@ -421,7 +421,9 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
     if !connected && !s.connection.open {
         root = root.child(super::preferences::connection_button(s));
     }
-    if let Some((notice, _)) = s.notice.as_ref().filter(|_| s.error.is_none()) {
+    if let Some((notice, _)) = s.notice.as_ref().filter(|(notice, _)| {
+        s.error.is_none() && !(s.preferences.open && notice == "Settings saved")
+    }) {
         let mut toast = row()
             .key("notice-banner")
             .pin(None, None, Some(24.0), Some(18.0))

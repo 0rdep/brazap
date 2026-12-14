@@ -3526,12 +3526,14 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         if s.contact.take().is_some() {
             return true;
         }
-        if s.preferences.open {
-            s.preferences.open = false;
-            return true;
-        }
         if s.diagnostics.open {
             s.diagnostics.open = false;
+            return true;
+        }
+        if s.preferences.open {
+            s.preferences.open = false;
+            tx.focus("settings", true);
+            tx.instant();
             return true;
         }
         if s.viewer.is_some() {

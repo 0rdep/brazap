@@ -119,7 +119,18 @@ impl Screen {
 pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
     let compact = compact(s);
     let contents = list_pane(s, cx.is_reduced_motion(), layer);
-    let sidebar = col().key("sidebar-shell").w(s.sidebar.width()).h_full();
+    // Reserve room for the icon rail and scaled controls while Settings is open.
+    // A temporary constraint must not change the user's chat pane preference.
+    let padding = if compact { 0.0 } else { 16.0 };
+    let divider = if compact { 0.0 } else { 12.0 };
+    let available = cx.window_size().0 - 2.0 * padding - divider;
+    let limit = if s.preferences.open {
+        (available - locale::scale(290.0).max(380.0)).max(270.0)
+    } else {
+        f32::INFINITY
+    };
+    let sidebar_width = s.sidebar.width().min(limit);
+    let sidebar = col().key("sidebar-shell").w(sidebar_width).h_full();
     let sidebar = if compact {
         sidebar
             .fill(PANEL)
@@ -129,7 +140,11 @@ pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
         sidebar.child(panel(contents).clip_rounded(22.0))
     };
     let (screen, main) = if s.preferences.open {
-        ("settings-screen", super::preferences::view(s))
+        let width = available - sidebar_width;
+        (
+            "settings-screen",
+            super::preferences::view(s, width, cx.is_reduced_motion(), layer),
+        )
     } else if s.section == Section::Calls {
         ("calls-screen", calls(s))
     } else if s.section == Section::Status {
@@ -143,26 +158,31 @@ pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
     let mut body = row()
         .w_full()
         .h_full()
-        .padding(if compact { 0.0 } else { 16.0 })
+        .padding(padding)
         .gap(0.0)
         .child(sidebar);
     if !compact {
         body = body.child(
-            el().w(12.0)
+            el().w(divider)
                 .h_full()
                 .center()
                 .cursor(rune::Cursor::ResizeColumn)
                 .help(super::locale::tr(
                     "Drag to resize the sidebar · Double-click to reset",
                 ))
-                .on_drag(|s: &mut State, d, tx| {
+                .on_drag(move |s: &mut State, d, tx| {
                     if d.phase == rune::Phase::Down {
                         d.data = s.sidebar.width();
                     }
                     if d.cancelled() {
                         s.sidebar.set_width(d.data);
                     } else {
-                        s.sidebar.set_width(d.data + d.dx);
+                        let width = d.data.min(limit) + d.dx;
+                        s.sidebar.set_width(if width >= limit {
+                            d.data.max(limit)
+                        } else {
+                            width
+                        });
                     }
                     tx.instant();
                 })
@@ -418,6 +438,7 @@ fn toolbar(s: &State, layer: &mut Vec<El>) -> El {
             s.preferences.open,
             size,
         )
+        .focusable(true)
         .on_press_tx(|s: &mut State, tx| s.open_preferences(tx)),
     )
 }

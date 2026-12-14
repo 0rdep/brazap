@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 
+use super::preferences::card;
 use super::{Command, State, view::*};
 use rune::{ClipboardContent, Color, El, ScrollSpec, Transition, col, el, icon, row, tok::motion};
 use rune_kit::{Switch, glyphs};
@@ -297,14 +298,6 @@ fn access(write: bool) -> &'static str {
     if write { "Read and act" } else { "Read only" }
 }
 
-fn card(body: El) -> El {
-    body.w_full()
-        .padding(18.0)
-        .radius(14.0)
-        .fill(Color::WHITE.alpha(0.025))
-        .border(1.0, BORDER)
-}
-
 fn quiet_button(
     name: &str,
     color: Color,
@@ -375,19 +368,11 @@ pub(super) fn view(s: &State, mut body: El) -> El {
         .mcp
         .effective(s.preferences.mcp_override);
     body = body
-        .child(title(super::locale::tr("MCP · AI agents"), 22.0))
-        .child(
-            label(
-                super::locale::tr(
-                    "Connect an MCP-compatible agent to your WhatsApp account through Brazap.",
-                ),
-                12.0,
-                MUTED,
-            )
-            .wrap(),
-        )
+        .child(super::preferences::section(
+            "MCP · AI agents",
+            "Connect an MCP-compatible agent to your WhatsApp account through Brazap.",
+        ))
         .child(super::preferences::toggle(
-            s,
             "Enable MCP server",
             if s.config.connect.is_some() {
                 "MCP runs on the remote server. Choose how agents reach it on that server."
