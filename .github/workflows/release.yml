@@ -125,6 +125,7 @@ jobs:
             .build-deps/whatsapp-rust
           key: ${{ steps.sources.outputs.cache-primary-key }}
       - name: Install sccache
+        if: env.DEV_BUILD != 'true' || vars.SCCACHE_R2_ENDPOINT != ''
         id: install-sccache
         uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
         continue-on-error: true
@@ -133,20 +134,35 @@ jobs:
           disable_annotations: true
       - name: Restore compiler cache
         id: compiler-cache
-        if: steps.install-sccache.outcome == 'success'
+        if: env.DEV_BUILD != 'true' && steps.install-sccache.outcome == 'success'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/sccache
           key: sccache-${{ env.SCCACHE_VERSION }}-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml', 'patches/**', '.github/workflows/release.yml') }}
           restore-keys: sccache-${{ env.SCCACHE_VERSION }}-${{ matrix.os }}-${{ matrix.target }}-
-      - name: Restore incremental dev build
+      - name: Compute dependency cache key
+        id: inputs
+        if: env.DEV_BUILD == 'true'
+        shell: bash
+        run: python3 scripts/dev-cache.py key >> "$GITHUB_OUTPUT"
+      - name: Restore dev dependencies
         if: env.DEV_BUILD == 'true'
         id: dev-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
-          key: dev-v1-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'patches/**') }}-${{ github.sha }}
-          restore-keys: dev-v1-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'patches/**') }}-
+          key: dev-deps-v2-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'patches/**') }}-${{ steps.inputs.outputs.deps }}
+          restore-keys: |
+            dev-deps-v2-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'patches/**') }}-
+            dev-v1-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'patches/**') }}-
+      - name: Restore application incremental state
+        if: env.DEV_BUILD == 'true'
+        id: app-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dev-incremental
+          key: dev-app-v2-${{ matrix.os }}-${{ steps.inputs.outputs.deps }}-${{ github.sha }}
+          restore-keys: dev-app-v2-${{ matrix.os }}-${{ steps.inputs.outputs.deps }}-
       - name: Build
         shell: bash
         env:
@@ -186,9 +202,15 @@ jobs:
             export CARGO_PROFILE_RELEASE_LTO=off
             options+=(--config profile.release.package.brazap.incremental=true)
             options+=(--config profile.release.package.brazap.codegen-units=16)
+            options+=(--config profile.release.package.brazap.opt-level=1)
+            release="target/${{ matrix.target }}/release"
+            if [[ -d dev-incremental ]]; then
+              mkdir -p "$release"
+              mv dev-incremental "$release/incremental"
+            fi
           fi
           start=$SECONDS
-          ./scripts/cargo "${options[@]}" build --locked --release --features memory-profiling --target '${{ matrix.target }}'
+          ./scripts/cargo "${options[@]}" build --locked --release --features memory-profiling --target '${{ matrix.target }}' --timings --message-format=json-render-diagnostics > cargo-build.jsonl
           echo "Build time: $((SECONDS - start)) seconds" >> "$GITHUB_STEP_SUMMARY"
           if [[ "$DEV_BUILD" == true ]]; then
             incremental="target/${{ matrix.target }}/release/incremental"
@@ -197,6 +219,7 @@ jobs:
               exit 1
             fi
             du -sh "$incremental" >> "$GITHUB_STEP_SUMMARY"
+            python3 scripts/dev-cache.py '${{ matrix.target }}' < cargo-build.jsonl | tee -a "$GITHUB_STEP_SUMMARY"
             du -sh target >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Show compiler cache stats and flush writes
@@ -210,12 +233,24 @@ jobs:
         with:
           path: ${{ runner.temp }}/sccache
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
-      - name: Save incremental dev build
+      - name: Save application incremental state
+        if: env.DEV_BUILD == 'true' && steps.app-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: dev-incremental
+          key: ${{ steps.app-cache.outputs.cache-primary-key }}
+      - name: Save dev dependencies
         if: env.DEV_BUILD == 'true' && steps.dev-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target
           key: ${{ steps.dev-cache.outputs.cache-primary-key }}
+      - name: Upload Cargo timings
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: timings-${{ matrix.os }}
+          path: target/cargo-timings/cargo-timing.html
+          retention-days: 7
       - name: Package binary
         shell: bash
         run: |
@@ -281,6 +316,7 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: release
+          pattern: brazap-*
           merge-multiple: true
       - name: Generate checksums
         working-directory: release
