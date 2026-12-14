@@ -769,22 +769,20 @@ impl Service {
         }
         let _guard = Guard(&self.avatar_warming);
         let account = self.archive.account as i64;
-        let targets = self.archive.sql().read(move |conn| {
-            diesel::sql_query("SELECT jid,MAX(common_group) common_group FROM (SELECT jid,NULL common_group FROM brazap_contacts WHERE account=? UNION ALL SELECT jid,NULL FROM brazap_chats WHERE account=? UNION ALL SELECT sender jid,chat common_group FROM brazap_messages WHERE account=? AND chat LIKE '%@g.us' AND sender!='self' GROUP BY sender) WHERE jid LIKE '%@s.whatsapp.net' OR jid LIKE '%@lid' OR jid LIKE '%@g.us' GROUP BY jid")
-                .bind::<BigInt,_>(account).bind::<BigInt,_>(account).bind::<BigInt,_>(account).load::<AvatarTarget>(conn).map_err(crate::storage::db_error)
-        }).await?;
+        let targets = self
+            .archive
+            .sql()
+            .read(move |conn| {
+                diesel::sql_query(include_str!("../queries/avatar_targets.sql"))
+                    .bind::<BigInt, _>(account)
+                    .bind::<BigInt, _>(now())
+                    .load::<AvatarTarget>(conn)
+                    .map_err(crate::storage::db_error)
+            })
+            .await?;
         for target in targets {
             if self.connected().await.is_err() {
                 return Ok(());
-            }
-            let key = format!("avatar:{}", target.jid);
-            if self
-                .archive
-                .cached_asset(key)
-                .await?
-                .is_some_and(|c| c.expires_at > now())
-            {
-                continue;
             }
             let _ = self
                 .asset(AssetRequest::Avatar {

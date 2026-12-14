@@ -826,9 +826,33 @@ pub fn outgoing(chat: String, id: String, message: &wa::Message) -> StoredMessag
 }
 
 pub(crate) fn message_payload(message: &Message) -> serde_json::Result<String> {
-    let mut value = serde_json::to_value(message)?;
-    value["preview"] = serde_json::Value::String(message.preview());
-    Ok(serde_json::to_string(&value)?)
+    // Compact only the SQLite projection. The wire format and the original
+    // protobuf/envelope are independent. Keep fields used by SQL predicates
+    // (in particular from_me=false) and verify each row with the normal reader.
+    let full = || -> serde_json::Result<serde_json::Value> {
+        let mut value = serde_json::to_value(message)?;
+        value["preview"] = serde_json::Value::String(message.preview());
+        Ok(value)
+    };
+    let mut value = full()?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|key, v| {
+            !v.is_null()
+                && !match key.as_str() {
+                    "title" | "footer" | "sender_name" | "sender_phone" => v == "",
+                    "actions" | "reactions" | "waveform" => v.as_array().is_some_and(Vec::is_empty),
+                    "forwarded" => v == false,
+                    "sender_photo_version" => v == 0,
+                    _ => false,
+                }
+        });
+    }
+    let compact = serde_json::to_string(&value)?;
+    if serde_json::from_str::<Message>(&compact).is_ok_and(|decoded| &decoded == message) {
+        Ok(compact)
+    } else {
+        serde_json::to_string(&full()?)
+    }
 }
 pub(crate) fn searchable(message: &Message) -> String {
     format!(
