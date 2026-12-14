@@ -6,6 +6,19 @@ use std::io::Write;
 #[cfg(feature = "desktop")]
 use {flate2::read::ZlibDecoder, std::io::Read};
 
+// Status updates wrap the message. Include its author since IDs can
+// coincide across senders. The full row comparison below is authoritative.
+fn row_key(row: &Value) -> Option<(&str, &str)> {
+    if let Some(jid) = row["jid"].as_str() {
+        return Some((jid, ""));
+    }
+    let message = row.get("message").filter(|m| m.is_object()).unwrap_or(row);
+    Some((
+        message["id"].as_str()?,
+        message["sender"].as_str().unwrap_or(""),
+    ))
+}
+
 // Keep unchanged top-level fields. For chat/message lists refer to rows by
 // their old position, including moves (a new message bumps a chat to the top).
 fn patch(old: &Value, new: &Value) -> Value {
@@ -21,7 +34,7 @@ fn patch(old: &Value, new: &Value) -> Value {
         {
             let mut indices = std::collections::HashMap::new();
             for (i, row) in before.iter().enumerate() {
-                if let Some(id) = row["jid"].as_str().or(row["id"].as_str()) {
+                if let Some(id) = row_key(row) {
                     indices.insert(id, i);
                 }
             }
@@ -29,10 +42,8 @@ fn patch(old: &Value, new: &Value) -> Value {
                 .iter()
                 .enumerate()
                 .map(|(i, row)| {
-                    let index = row["jid"]
-                        .as_str()
-                        .or(row["id"].as_str())
-                        .and_then(|id| indices.get(id))
+                    let index = row_key(row)
+                        .and_then(|id| indices.get(&id))
                         .copied()
                         .unwrap_or(i);
                     if before.get(index) == Some(row) {
@@ -53,7 +64,10 @@ fn patch(old: &Value, new: &Value) -> Value {
         .flat_map(|m| m.keys())
         .filter(|k| new.get(*k).is_none())
         .collect();
-    json!({"fields":fields,"lists":lists,"remove":remove})
+    let mut delta = json!({"remove":remove});
+    delta["fields"] = fields;
+    delta["lists"] = lists;
+    delta
 }
 
 #[cfg(feature = "desktop")]

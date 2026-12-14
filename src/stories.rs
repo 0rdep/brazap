@@ -89,20 +89,35 @@ impl Archive {
                 viewed: false,
             });
         }
-        let ids = serde_json::to_string(
+        if updates.is_empty() {
+            return Ok(updates);
+        }
+        // The primary key includes the sender. Looking up just IDs scans
+        // every status ever viewed by this account, even beyond STATUS_LIMIT.
+        let keys = serde_json::to_string(
             &updates
                 .iter()
-                .map(|u| u.message.id.as_str())
+                .map(|u| (&u.message.sender, &u.message.id))
                 .collect::<Vec<_>>(),
         )?;
-        let viewed: Vec<Viewed> = self.sql().read(move |conn| {
-            diesel::sql_query("SELECT sender,id FROM brazap_status_views WHERE account=? AND id IN (SELECT value FROM json_each(?))")
-                .bind::<BigInt,_>(account).bind::<Text,_>(ids).load(conn).map_err(db_error)
-        }).await?;
+        let viewed: Vec<Viewed> = self
+            .sql()
+            .read(move |conn| {
+                diesel::sql_query(
+                    "SELECT v.sender,v.id FROM json_each(?) k CROSS JOIN brazap_status_views v
+                 WHERE v.account=? AND v.sender=json_extract(k.value,'$[0]')
+                   AND v.id=json_extract(k.value,'$[1]')",
+                )
+                .bind::<Text, _>(keys)
+                .bind::<BigInt, _>(account)
+                .load(conn)
+                .map_err(db_error)
+            })
+            .await?;
+        let viewed: std::collections::HashSet<_> =
+            viewed.iter().map(|v| (&v.sender, &v.id)).collect();
         for update in &mut updates {
-            update.viewed = viewed
-                .iter()
-                .any(|v| v.id == update.message.id && v.sender == update.message.sender);
+            update.viewed = viewed.contains(&(&update.message.sender, &update.message.id));
         }
         Ok(updates)
     }
