@@ -347,7 +347,9 @@ fn trigger_for(s: &State, layer: &mut Vec<El>, attachment: bool) -> El {
             s.picker.for_attachment = attachment;
         }
     })
-    .key(key);
+    .key(key)
+    .help_above()
+    .expanded(s.picker.open && s.picker.for_attachment == attachment);
     if s.picker.open && s.picker.for_attachment == attachment {
         layer.push(
             el().key("expression-picker-scrim")
@@ -360,6 +362,7 @@ fn trigger_for(s: &State, layer: &mut Vec<El>, attachment: bool) -> El {
                 }),
         );
         let content = panel(view(s))
+            .fill(PANEL.alpha(0.99))
             .radius(16.0)
             .role("dialog")
             .label(super::locale::tr(label_))
@@ -379,7 +382,11 @@ fn trigger_for(s: &State, layer: &mut Vec<El>, attachment: bool) -> El {
             content,
             key,
             Placement::TopStart,
-            8.0,
+            if attachment {
+                8.0
+            } else {
+                composer_menu_gap(s)
+            },
         ));
     }
     button
@@ -400,22 +407,27 @@ fn view(s: &State) -> El {
             el().size(24.0, 24.0)
                 .center()
                 .role("button")
+                .label(super::locale::tr("Clear search"))
                 .help(super::locale::tr("Clear search"))
+                .press_on_return()
                 .on_press(|s: &mut State| s.picker.query.clear())
                 .child(icon(&glyphs::CLOSE, 14.0).color(MUTED)),
         );
     }
-    let mut body = col()
-        .w(364.0)
-        .gap(10.0)
-        .padding(12.0)
-        .child(search.build(kit()).h(36.0).press(Color::TRANSPARENT));
+    let mut body = col().w(364.0).gap(10.0).padding(12.0).child(
+        search
+            .build(kit())
+            .h(super::locale::scale(36.0))
+            .press(Color::TRANSPARENT),
+    );
     if s.picker.tab == Tab::Emoji {
-        let mut groups = row().w_full().gap(2.0);
+        let mut groups = row().key("emoji-categories").w_full().gap(2.0);
         for (i, text) in GROUP_ICONS.iter().enumerate() {
+            let category = super::locale::tr(if i == 9 { "Recent" } else { GROUPS[i] });
             groups = groups.child(
                 label(*text, 19.0, INK)
                     .size(32.0, 32.0)
+                    .align(rune::Align::Center)
                     .center()
                     .radius(8.0)
                     .fill(if i == s.picker.category {
@@ -424,9 +436,11 @@ fn view(s: &State) -> El {
                         Color::TRANSPARENT
                     })
                     .role("button")
-                    .help(super::locale::tr(
-                        &(if i == 9 { "Recent" } else { GROUPS[i] }),
-                    ))
+                    .label(&category)
+                    .help(category)
+                    .hover(Color::WHITE.alpha(0.06))
+                    .press(MINT.alpha(0.14))
+                    .press_on_return()
                     .on_press_tx(move |s: &mut State, tx| {
                         s.picker.category = i;
                         s.picker.query.clear();
@@ -443,7 +457,8 @@ fn view(s: &State) -> El {
         body = body.child(
             col()
                 .key("emoji-grid")
-                .h(268.0)
+                .h(246.0)
+                .scroll_edge_fade(8.0)
                 .w_full()
                 .scroll(ScrollSpec {
                     stick_bottom: false,
@@ -467,6 +482,8 @@ fn view(s: &State) -> El {
                                         .role("button")
                                         .label(&emojis()[i].name)
                                         .help(&emojis()[i].name)
+                                        .press_on_return()
+                                        .press(MINT.alpha(0.2))
                                         .hover(MINT.alpha(0.12))
                                         .on_press(move |s: &mut State| s.pick_emoji(i));
                                     cell =
@@ -487,7 +504,7 @@ fn view(s: &State) -> El {
             body = body.child(label(super::locale::tr("No results"), 12.0, MUTED));
         }
     } else {
-        let mut filters = row().gap(6.0);
+        let mut filters = row().key("sticker-filters").center_y().gap(6.0);
         for (i, name) in ["Recent", "Favorites", "All"].iter().enumerate() {
             filters = filters.child(
                 label(
@@ -495,7 +512,9 @@ fn view(s: &State) -> El {
                     12.0,
                     if s.picker.filter == i { MINT } else { MUTED },
                 )
-                .px(12.0)
+                .px(8.0)
+                .grow(1.0)
+                .align(rune::Align::Center)
                 .py(7.0)
                 .radius(10.0)
                 .fill(if s.picker.filter == i {
@@ -504,6 +523,9 @@ fn view(s: &State) -> El {
                     Color::TRANSPARENT
                 })
                 .role("button")
+                .hover(Color::WHITE.alpha(0.06))
+                .press(MINT.alpha(0.14))
+                .press_on_return()
                 .on_press_tx(move |s: &mut State, tx| {
                     s.picker.filter = i;
                     s.warm_picker_from_top();
@@ -633,7 +655,17 @@ fn view(s: &State) -> El {
             body = body.child(label(super::locale::tr(error), 11.0, MUTED).wrap());
         }
     }
-    let mut tabs = row().w_full().center().gap(12.0);
+    let mut tabs = row()
+        .key("expression-tabs")
+        .w_full()
+        .center()
+        .gap(4.0)
+        .role("tablist")
+        .label(super::locale::tr("Emojis and stickers"))
+        .padding(4.0)
+        .radius(13.0)
+        .border(1.0, BORDER)
+        .fill(Color::BLACK.alpha(0.18));
     for (tab, name) in [(Tab::Emoji, "Emoji"), (Tab::Stickers, "Stickers")]
         .into_iter()
         .filter(|(tab, _)| !s.picker.for_attachment || *tab == Tab::Emoji)
@@ -644,15 +676,20 @@ fn view(s: &State) -> El {
                 12.0,
                 if s.picker.tab == tab { MINT } else { MUTED },
             )
-            .px(20.0)
+            .grow(1.0)
+            .align(rune::Align::Center)
             .py(9.0)
-            .radius(12.0)
+            .radius(9.0)
             .fill(if s.picker.tab == tab {
                 MINT.alpha(0.12)
             } else {
                 Color::TRANSPARENT
             })
             .role("tab")
+            .checked(s.picker.tab == tab)
+            .press_on_return()
+            .hover(Color::WHITE.alpha(0.04))
+            .press(MINT.alpha(0.09))
             .on_press(move |s: &mut State| {
                 let target = s.picker.target.clone();
                 s.open_picker(tab, target);

@@ -300,6 +300,7 @@ impl State {
         if self.selected.is_none() {
             return;
         }
+        self.close_search();
         self.chat_search.open = true;
         self.picker.open = false;
         self.attachments_open = false;
@@ -380,6 +381,12 @@ impl State {
     }
 }
 
+pub(super) const PANEL_WIDTH: f32 = 294.0;
+
+pub(super) fn fits_beside_chat(width: f32) -> bool {
+    width >= PANEL_WIDTH + 410.0
+}
+
 pub(super) fn panel(s: &State) -> El {
     let mut input = TextInput::new(&s.chat_search.edit)
         .placeholder(locale::tr("Search this chat"))
@@ -416,30 +423,24 @@ pub(super) fn panel(s: &State) -> El {
         locale::tr("Search messages in this chat")
     } else if count == 0 {
         locale::tr("No matching messages")
+    } else if count == 1 && s.chat_search.results.next.is_none() {
+        locale::tr("1 match")
     } else {
-        locale::format(
-            "{current} of {total} matches",
-            &[
-                (
-                    "current",
-                    s.chat_search
-                        .selected
-                        .map_or("–".into(), |i| (i + 1).to_string()),
-                ),
-                (
-                    "total",
-                    format!(
-                        "{count}{}",
-                        if s.chat_search.results.next.is_some() {
-                            "+"
-                        } else {
-                            ""
-                        }
-                    ),
-                ),
-            ],
-        )
+        let total = if s.chat_search.results.next.is_some() {
+            format!("{count}+")
+        } else {
+            count.to_string()
+        };
+        match s.chat_search.selected {
+            Some(i) => locale::format(
+                "{current} of {total} matches",
+                &[("current", (i + 1).to_string()), ("total", total)],
+            ),
+            None => locale::format("{count} matches", &[("count", total)]),
+        }
     };
+    let newer = count > 0 && s.chat_search.selected != Some(0);
+    let older = count > 0 && s.chat_search.selected != Some(count - 1);
     let mut list = col()
         .key("chat-search-results")
         .grow(1.0)
@@ -471,13 +472,14 @@ pub(super) fn panel(s: &State) -> El {
     }
     col()
         .key("chat-search-panel")
-        .w(294.0)
+        .w(PANEL_WIDTH)
         .h_full()
         .padding(12.0)
         .gap(10.0)
-        .border(1.0, BORDER)
-        .fill(Color::WHITE.alpha(0.015))
-        .instant_changes()
+        .border_sides([0.0, 0.0, 0.0, 1.0], BORDER)
+        .transition(rune::Transition::opacity())
+        .transition_motion(rune::tok::motion::SNAP, rune::Anim::INSTANT)
+        .enter_in_instant()
         .child(
             row()
                 .gap(8.0)
@@ -488,24 +490,41 @@ pub(super) fn panel(s: &State) -> El {
                         .min_w(0.0)
                         .truncate(),
                 )
-                .child(icon_button(&glyphs::CLOSE, "Close search", |s, _| {
-                    s.close_chat_search()
-                })),
+                .child(
+                    icon_button(&glyphs::CLOSE, "Close search", |s, _| s.close_chat_search())
+                        .help_keys(["Esc"]),
+                ),
         )
         .child(input.build(kit()).press(Color::TRANSPARENT))
         .child(
             row()
                 .center_y()
                 .gap(5.0)
-                .child(label(summary, 11.0, MUTED).grow(1.0).min_w(0.0).truncate())
-                .child(icon_button(&glyphs::CHEVRON_UP, "Newer match", |s, tx| {
-                    s.step_search_hit(false, tx)
-                }))
-                .child(icon_button(
-                    &glyphs::CHEVRON_DOWN,
-                    "Older match",
-                    |s, tx| s.step_search_hit(true, tx),
-                )),
+                .child(
+                    label(&summary, 11.0, MUTED)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .role("status")
+                        .live_region(rune::LiveRegion::Polite)
+                        .help_when_truncated(summary),
+                )
+                .child(
+                    icon_button(&glyphs::CHEVRON_UP, "Newer match", |s, tx| {
+                        s.step_search_hit(false, tx)
+                    })
+                    .help_keys(["Shift", "Enter"])
+                    .disabled(!newer)
+                    .opacity(if newer { 1.0 } else { 0.4 }),
+                )
+                .child(
+                    icon_button(&glyphs::CHEVRON_DOWN, "Older match", |s, tx| {
+                        s.step_search_hit(true, tx)
+                    })
+                    .help_keys(["Enter"])
+                    .disabled(!older)
+                    .opacity(if older { 1.0 } else { 0.4 }),
+                ),
         )
         .child(list)
 }
@@ -533,6 +552,8 @@ fn result_row(s: &State, index: usize) -> El {
         .hover(Color::WHITE.alpha(0.04))
         .role("button")
         .label(hit.excerpt.clone())
+        .press_on_return()
+        .press(MINT.alpha(0.1))
         .on_press_tx(move |s: &mut State, tx| {
             if let Some(index) = s
                 .chat_search

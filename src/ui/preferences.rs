@@ -759,45 +759,10 @@ fn toggle_row(
                 .px(4.0),
         )
 }
-fn secondary(name: &str, action: impl Fn(&mut State) + 'static) -> El {
-    choice(name, action)
-        .font(locale::style(13.0, 560.0))
-        .min_h(38.0)
-        .wrap()
-}
-
 fn choices(name: &str) -> RadioGroup {
     RadioGroup::new(format!("settings-options-{name}"))
         .label(locale::tr(name))
         .container(row().w_full().gap(8.0).flex_wrap())
-}
-
-fn option_surface(body: El, selected: bool) -> El {
-    body.px(12.0)
-        .py(10.0)
-        .radius(9.0)
-        .fill(if selected {
-            MINT.alpha(0.1)
-        } else {
-            Color::WHITE.alpha(0.025)
-        })
-        .border(
-            1.0,
-            if selected {
-                MINT.alpha(0.44)
-            } else {
-                CONTROL_BORDER
-            },
-        )
-        .cursor(rune::Cursor::Pointer)
-        .focus_ring(1.5, -1.5, MINT)
-        .hover(if selected {
-            MINT.alpha(0.16)
-        } else {
-            Color::WHITE.alpha(0.06)
-        })
-        .press(Color::WHITE.alpha(0.10))
-        .motion(motion::SNAP)
 }
 
 fn option(name: &str, selected: bool) -> El {
@@ -1617,47 +1582,28 @@ pub(super) fn confirmation(s: &State) -> Option<El> {
             )
             .wrap(),
         )
-        .child(
-            row()
-                .flex_wrap()
-                .justify_end()
-                .gap(12.0)
-                .child(
-                    secondary("Cancel", dismiss_confirmation)
-                        .key("settings-cancel")
-                        .tab_always(true)
-                        .autofocus(),
-                )
-                .child(
-                    secondary(
-                        if busy {
-                            "Logging out…"
-                        } else if logout {
-                            "Log out"
-                        } else {
-                            "Clear cache"
-                        },
-                        move |s| {
-                            if s.preferences.logging_out {
-                                return;
-                            }
-                            if logout {
-                                s.begin_logout();
-                            } else {
-                                s.preferences.confirm_cache = false;
-                                s.request_preference("clear", json!({}));
-                            }
-                        },
-                    )
-                    .key("settings-confirm")
-                    .tab_always(true)
-                    .disabled(busy)
-                    .color(DANGER)
-                    .fill(DANGER.alpha(0.1))
-                    .border(1.0, DANGER.alpha(0.35))
-                    .hover(DANGER.alpha(0.18)),
-                ),
-        )
+        .child(confirmation_actions(
+            if busy {
+                "Logging out…"
+            } else if logout {
+                "Log out"
+            } else {
+                "Clear cache"
+            },
+            busy,
+            dismiss_confirmation,
+            move |s| {
+                if s.preferences.logging_out {
+                    return;
+                }
+                if logout {
+                    s.begin_logout();
+                } else {
+                    s.preferences.confirm_cache = false;
+                    s.request_preference("clear", json!({}));
+                }
+            },
+        ))
         .children(
             s.preferences
                 .error
@@ -1678,6 +1624,6 @@ pub(super) fn confirmation(s: &State) -> Option<El> {
             ))
             .modal(false, dismiss_confirmation)
             .on_press(dismiss_confirmation)
-            .child(glass(content)),
+            .child(dialog_card(content)),
     )
 }

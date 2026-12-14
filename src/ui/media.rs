@@ -561,42 +561,51 @@ pub(super) fn viewer(s: &State) -> Option<El> {
 
 fn viewer_header(s: &State, message: &Message, name: &str, save_label: &str) -> El {
     let save = message.clone();
-    let mut header = row()
-        .key("media-viewer-header")
-        .gap(10.0)
-        .center_y()
-        .child(title(
+    let mut header = row().key("media-viewer-header").gap(10.0).center_y().child(
+        title(
             super::locale::tr(if message.kind == "video" {
                 "Video"
             } else {
                 name
             }),
             16.0,
-        ))
-        .child(el().grow(1.0));
+        )
+        .min_w(0.0)
+        .grow(1.0)
+        .truncate(),
+    );
     // An album's photos and videos are browsed in place: ←/→ or these buttons.
     let items = album_items(s, message);
     if items.len() > 1
         && let Some(at) = items.iter().position(|item| item.id == message.id)
     {
         header = header
-            .child(icon_button(&PREVIOUS, "Previous · ←", |s, _| {
-                s.step_viewer(false);
-            }))
+            .child(
+                icon_button(&PREVIOUS, "Previous", |s, _| {
+                    s.step_viewer(false);
+                })
+                .help_keys(["←"])
+                .disabled(at == 0)
+                .opacity(if at == 0 { 0.4 } else { 1.0 }),
+            )
             .child(label(format!("{} / {}", at + 1, items.len()), 12.0, MUTED))
-            .child(icon_button(&NEXT, "Next · →", |s, _| {
-                s.step_viewer(true);
-            }));
+            .child(
+                icon_button(&NEXT, "Next", |s, _| {
+                    s.step_viewer(true);
+                })
+                .help_keys(["→"])
+                .disabled(at + 1 == items.len())
+                .opacity(if at + 1 == items.len() { 0.4 } else { 1.0 }),
+            );
     }
     header
         .child(icon_button(&DOWNLOAD, save_label, move |s, tx| {
             save_file(s, tx, save.clone())
         }))
-        .child(icon_button(
-            &glyphs::CLOSE,
-            "Close preview · Escape",
-            |s, _| s.close_viewer(),
-        ))
+        .child(
+            icon_button(&glyphs::CLOSE, "Close preview", |s, _| s.close_viewer())
+                .help_keys(["Esc"]),
+        )
 }
 
 pub(super) fn image_request(message: &Message) -> AssetRequest {
@@ -949,7 +958,7 @@ pub(super) fn viewer_notice(text: &str, retry: Option<(Message, &'static str)>) 
 }
 
 fn viewer_shell(s: &State, message: &Message, name: &str, content: El) -> El {
-    let [x, y, width, height] = s.chat_bounds;
+    let [x, y, width, height] = preview_bounds(s);
     // Reserve one rectangle before any bytes arrive. A loading hint, an
     // error, or the actual image/video cannot change its dimensions.
     let (natural_w, natural_h, chrome) = if message.kind == "sticker" {

@@ -1178,25 +1178,17 @@ pub(super) fn delete_confirmation(s: &State) -> Option<El> {
         .max_w(super::locale::scale(460.0))
         .padding(24.0)
         .gap(18.0)
-        .motion(motion::SNAP)
-        .transition(
-            Transition::offset(0.0, 8.0)
-                .combined(Transition::opacity())
-                .springs(rune::tok::motion::pair::SNAP),
-        )
         .child(title(heading.clone(), 19.0).wrap())
         .child(label(explanation, 13.0, MUTED).wrap());
     if let Some(error) = &flow.error {
         card = card.child(label(super::locale::tr(error), 12.0, DANGER).wrap());
     }
-    let cancel = button("Cancel", |s, _| s.cancel_delete())
-        .disabled(deleting)
-        .opacity(if deleting { 0.45 } else { 1.0 });
-    let confirm = button(if deleting { "Deleting…" } else { "Delete" }, |s, _| {
-        s.delete_selected()
-    })
-    .disabled(deleting)
-    .opacity(if deleting { 0.55 } else { 1.0 });
+    let actions = confirmation_actions(
+        if deleting { "Deleting…" } else { "Delete" },
+        deleting,
+        State::cancel_delete,
+        State::delete_selected,
+    );
     Some(
         el().absolute(0.0, 0.0)
             .w_full()
@@ -1206,9 +1198,8 @@ pub(super) fn delete_confirmation(s: &State) -> Option<El> {
             .fill(Color::BLACK.alpha(0.68))
             .role("dialog")
             .label(&heading)
-            .child(glass(
-                card.child(row().gap(12.0).child(cancel).child(confirm)),
-            )),
+            .modal(false, State::cancel_delete)
+            .child(dialog_card(card.child(actions))),
     )
 }
 
@@ -1429,6 +1420,7 @@ pub(super) fn forward_picker(s: &State) -> Option<El> {
     if let Some(error) = &flow.error {
         body = body.child(label(super::locale::tr(error), 12.0, MUTED).wrap());
     }
+    let can_forward = flow.destination.is_some() && !flow.sending && !flow.deleting;
     let content = col()
         .w(620.0)
         .h_full()
@@ -1461,14 +1453,18 @@ pub(super) fn forward_picker(s: &State) -> Option<El> {
                 .center_y()
                 .gap(12.0)
                 .child(label(selected_phrase(flow.selected.len()), 12.0, MUTED).grow(1.0))
-                .child(button(
-                    if flow.sending {
-                        "Forwarding…"
-                    } else {
-                        "Forward"
-                    },
-                    |s, _| s.forward_selected(),
-                )),
+                .child(
+                    button(
+                        if flow.sending {
+                            "Forwarding…"
+                        } else {
+                            "Forward"
+                        },
+                        |s, _| s.forward_selected(),
+                    )
+                    .disabled(!can_forward)
+                    .opacity(if can_forward { 1.0 } else { 0.45 }),
+                ),
         );
     Some(
         el().absolute(0.0, 0.0)
@@ -1479,6 +1475,13 @@ pub(super) fn forward_picker(s: &State) -> Option<El> {
             .fill(Color::BLACK.alpha(0.78))
             .role("dialog")
             .label(super::locale::tr("Choose a chat to forward to"))
-            .child(glass(content)),
+            .modal(false, |s: &mut State| {
+                if let Some(flow) = &mut s.forwarding
+                    && !flow.sending
+                {
+                    flow.picker = false;
+                }
+            })
+            .child(dialog_card(content)),
     )
 }

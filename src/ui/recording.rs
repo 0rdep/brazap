@@ -662,6 +662,10 @@ pub(super) fn button(s: &State, layer: &mut Vec<El>) -> El {
         .role("button")
         .label(locale::tr(title))
         .help(locale::tr(title))
+        .help_above()
+        .disabled(!enabled)
+        .press_on_return()
+        .press(MINT.alpha(0.20))
         .on_press(move |s: &mut State| {
             if enabled {
                 s.toggle_recording();

@@ -118,7 +118,6 @@ impl Screen {
 
 pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
     let compact = compact(s);
-    let contents = list_pane(s, cx.is_reduced_motion(), layer);
     // Reserve room for the icon rail and scaled controls while Settings is open.
     // A temporary constraint must not change the user's chat pane preference.
     let padding = if compact { 0.0 } else { 16.0 };
@@ -130,6 +129,18 @@ pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
         f32::INFINITY
     };
     let sidebar_width = s.sidebar.width().min(limit);
+    // At small widths a third pane would squeeze the composer below its
+    // controls' minimum width. Reuse the list pane until search closes.
+    let search_in_sidebar = s.chat_search.open
+        && !s.preferences.open
+        && s.section == Section::Messages
+        && s.selected.is_some()
+        && !super::search::fits_beside_chat(available - sidebar_width);
+    let contents = if search_in_sidebar {
+        super::search::panel(s).w_full()
+    } else {
+        list_pane(s, cx.is_reduced_motion(), layer)
+    };
     let sidebar = col().key("sidebar-shell").w(sidebar_width).h_full();
     let sidebar = if compact {
         sidebar
@@ -151,8 +162,11 @@ pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
         ("status-screen", super::stories::feed(s))
     } else {
         match &s.selected {
-            Some(jid) => ("conversation-screen", conversation(s, jid, layer)),
-            None => ("empty-chat-screen", empty_chat()),
+            Some(jid) => (
+                "conversation-screen",
+                conversation(s, jid, layer, available - sidebar_width),
+            ),
+            None => ("empty-chat-screen", empty_chat(s)),
         }
     };
     let mut body = row()
@@ -198,7 +212,15 @@ pub(super) fn layout(s: &State, cx: &mut Cx<State>, layer: &mut Vec<El>) -> El {
     } else {
         panel(pane)
     };
-    body.child(pane.child(main.key(screen).transition(Transition::identity())))
+    let main = main.key(screen);
+    let main = if s.preferences.open || cx.is_reduced_motion() {
+        main.transition(Transition::identity())
+    } else {
+        main.transition(Transition::opacity())
+            .transition_motion(Curve::tween(0.13, Easing::EASE_OUT), Anim::INSTANT)
+            .enter_in_instant()
+    };
+    body.child(pane.child(main))
 }
 
 /// Switch sections while retaining the selected conversation and its filter.
@@ -1168,6 +1190,8 @@ fn chat_row(s: &State, chat: &Chat) -> El {
             Color::TRANSPARENT
         })
         .hover(Color::WHITE.alpha(0.035))
+        .press(MINT.alpha(0.08))
+        .press_on_return()
         .role("button")
         .label(name)
         .on_secondary_press(move |s: &mut State, p, _| s.chat_menu(context.clone(), p))
@@ -1244,7 +1268,7 @@ fn unread_badge(count: usize, muted: bool) -> El {
 fn calls(s: &State) -> El {
     let compact = super::view::compact(s);
     let query = super::search::fold(s.search.edit.text.trim());
-    let calls: Vec<_> = s
+    let calls: std::rc::Rc<[_]> = s
         .snapshot
         .calls
         .iter()
@@ -1258,11 +1282,16 @@ fn calls(s: &State) -> El {
             .px(if compact { 15.0 } else { 24.0 })
             .gap(if compact { 9.0 } else { 12.0 })
             .center_y()
+            .border_sides([0.0, 0.0, 1.0, 0.0], BORDER)
             .child(icon(&PHONE, if compact { 20.0 } else { 23.0 }).color(MINT))
             .child(title(super::locale::tr("Calls"), 18.0))
             .child(el().grow(1.0))
             .child(label(
-                super::locale::format("{count} calls", &[("count", count.to_string())]),
+                if count == 1 {
+                    locale::tr("1 call")
+                } else {
+                    locale::format("{count} calls", &[("count", count.to_string())])
+                },
                 12.0,
                 MUTED,
             )),
@@ -1274,7 +1303,9 @@ fn calls(s: &State) -> El {
                     .grow(1.0)
                     .w_full()
                     .center()
-                    .child(title(locale::tr("No results"), 22.0)),
+                    .gap(16.0)
+                    .child(title(locale::tr("No results"), 22.0))
+                    .child(secondary("Clear search", |s| s.search.clear())),
             );
         }
         return body.child(
@@ -1283,12 +1314,23 @@ fn calls(s: &State) -> El {
                 .w_full()
                 .center()
                 .gap(12.0)
-                .child(title(locale::tr("No calls to show"), 22.0))
-                .child(label(
-                    locale::tr("Call history appears here when WhatsApp syncs it."),
-                    13.0,
-                    MUTED,
-                )),
+                .padding(24.0)
+                .child(
+                    el().size(60.0, 60.0)
+                        .radius(20.0)
+                        .center()
+                        .fill(MINT.alpha(0.08))
+                        .child(icon(&PHONE, 28.0).color(MINT)),
+                )
+                .child(title(locale::tr("No calls to show"), 20.0).wrap())
+                .child(
+                    label(
+                        locale::tr("Call history appears here when WhatsApp syncs it."),
+                        13.0,
+                        MUTED,
+                    )
+                    .wrap(),
+                ),
         );
     }
     let keys = calls.clone();
@@ -1313,10 +1355,13 @@ fn calls(s: &State) -> El {
                         move |s: &State, i| {
                             let c = &calls[i];
                             let peer = c.peer.clone();
-                            let direction = super::locale::tr(match c.from_me {
-                                Some(true) => "Outgoing",
-                                Some(false) => "Incoming",
-                                None => "Call",
+                            let kind = locale::tr(match (c.from_me, c.video) {
+                                (Some(true), true) => "Outgoing video call",
+                                (Some(true), false) => "Outgoing voice call",
+                                (Some(false), true) => "Incoming video call",
+                                (Some(false), false) => "Incoming voice call",
+                                (None, true) => "Video call",
+                                (None, false) => "Voice call",
                             });
                             let duration = c
                                 .duration
@@ -1328,13 +1373,27 @@ fn calls(s: &State) -> El {
                             );
                             let date = c
                                 .timestamp
-                                .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
                                 .map(|t| {
-                                    t.with_timezone(&chrono::Local)
-                                        .format("%b %d · %H:%M")
-                                        .to_string()
+                                    locale::format(
+                                        "{date} · {time}",
+                                        &[
+                                            ("date", super::times::copy_date(t)),
+                                            ("time", super::view::clock(t)),
+                                        ],
+                                    )
                                 })
                                 .unwrap_or_default();
+                            let summary = if outcome.is_empty() {
+                                locale::format(
+                                    "{kind}{duration}",
+                                    &[("kind", kind), ("duration", duration)],
+                                )
+                            } else {
+                                locale::format(
+                                    "{kind} · {outcome}{duration}",
+                                    &[("kind", kind), ("outcome", outcome), ("duration", duration)],
+                                )
+                            };
                             let row_height = super::view::density(s, 82.0, 58.0);
                             row()
                                 .h(row_height)
@@ -1350,6 +1409,8 @@ fn calls(s: &State) -> El {
                                     &[("name", c.name.clone())],
                                 ))
                                 .help(super::locale::tr("Open conversation"))
+                                .press_on_return()
+                                .disabled(peer.is_empty())
                                 .on_press(move |s: &mut State| {
                                     if !peer.is_empty() {
                                         s.select(peer.clone())
@@ -1367,17 +1428,23 @@ fn calls(s: &State) -> El {
                                         .grow(1.0)
                                         .min_w(0.0)
                                         .gap(5.0)
-                                        .child(title(&c.name, 14.0).truncate())
-                                        .child(label(
-                                            format!(
-                                                "{direction} {} · {outcome}{duration}",
-                                                if c.video { "video" } else { "voice" }
-                                            ),
-                                            11.0,
-                                            MUTED,
-                                        )),
+                                        .child(
+                                            title(&c.name, 14.0)
+                                                .truncate()
+                                                .help_when_truncated(&c.name),
+                                        )
+                                        .child(
+                                            label(&summary, 11.0, MUTED)
+                                                .truncate()
+                                                .help_when_truncated(summary),
+                                        ),
                                 )
-                                .child(label(date, 11.0, MUTED))
+                                .child(
+                                    label(&date, 11.0, MUTED)
+                                        .max_w(locale::scale(136.0))
+                                        .truncate()
+                                        .help_when_truncated(date),
+                                )
                         },
                     )
                     .on_visible_rows(move |s: &mut State, range| {

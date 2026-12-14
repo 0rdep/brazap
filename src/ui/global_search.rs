@@ -54,7 +54,7 @@ pub(super) fn capture_keys(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool
     open(s, tx)
 }
 
-fn open(s: &mut State, tx: &mut Tx) -> bool {
+pub(super) fn open(s: &mut State, tx: &mut Tx) -> bool {
     if !s.authenticated
         || s.mcp.awaiting()
         || s.story.is_some()

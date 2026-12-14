@@ -5,7 +5,7 @@ use crate::{
     ipc::Remote,
     model::{Chat, Message, Phase},
 };
-use rune::{ClipboardContent, ClipboardImage, Color, El, Icon, Tx, col, el, row};
+use rune::{ClipboardContent, ClipboardImage, Color, El, Icon, Tx, col, el};
 use serde_json::json;
 
 pub(super) const PIN: Icon = Icon {
@@ -90,6 +90,8 @@ pub(super) fn item(
     .py(10.0)
     .radius(8.0)
     .role("menuitem")
+    .press_on_return()
+    .press(Color::WHITE.alpha(0.09))
     .label(super::locale::tr(name))
     .hover(Color::WHITE.alpha(0.065))
     .on_press_tx(action);
@@ -445,7 +447,11 @@ pub(super) fn menu(s: &State) -> Vec<El> {
     ];
     let (surface, placement, gap) = if let Some([x, y]) = point {
         layer.push(el().key(POINTER_ANCHOR).absolute(x, y).w(1.0).h(1.0));
-        (glass(body), rune_kit::Placement::BottomStart, 0.0)
+        (
+            glass(body).radius(14.0),
+            rune_kit::Placement::BottomStart,
+            0.0,
+        )
     } else {
         (
             rune_kit::popover::raised(kit(), body, 12.0),
@@ -463,17 +469,47 @@ pub(super) fn menu(s: &State) -> Vec<El> {
 
 pub(super) fn confirmation(s: &State) -> Option<El> {
     let chat = s.delete_chat.as_ref()?.clone();
-    Some(el().absolute(0.0,0.0).w_full().h_full().center().fill(Color::BLACK.alpha(0.68))
-        .role("dialog").label(super::locale::tr("Delete chat"))
-        .child(glass(col().w(430.0).padding(24.0).gap(18.0)
-            .child(title(super::locale::format("Delete chat with {name}?",&[("name",chat.name.clone())]),19.0).wrap())
-            .child(label(super::locale::tr("This removes the chat and its messages from Brazap and syncs the deletion to your linked devices. It does not delete messages for other participants."),13.0,MUTED).wrap())
-            .child(row().gap(12.0)
-                .child(button("Cancel",|s,_|s.delete_chat=None))
-                .child(button("Delete chat",move |s,_|{
-                    if s.attachments.is_some() || s.recording.is_some() {s.error=Some("Finish or discard attachments and recordings before deleting a chat.".into());return;}
-                    s.delete_chat=None;s.manage_chat(&chat.jid, Change::Delete);
-                }))))))
+    let heading = super::locale::format("Delete chat with {name}?", &[("name", chat.name.clone())]);
+    let cancel = |s: &mut State| s.delete_chat = None;
+    let explanation = super::locale::tr(
+        "This removes the chat and its messages from Brazap and syncs the deletion to your linked devices. It does not delete messages for other participants.",
+    );
+    let card = col()
+        .w_full()
+        .max_w(super::locale::scale(460.0))
+        .padding(24.0)
+        .gap(18.0)
+        .child(title(&heading, 19.0).wrap_anywhere())
+        .child(label(explanation, 13.0, MUTED).wrap())
+        .child(confirmation_actions(
+            "Delete chat",
+            false,
+            cancel,
+            move |s| {
+                if s.attachments.is_some() || s.recording.is_some() {
+                    s.error = Some(
+                        "Finish or discard attachments and recordings before deleting a chat."
+                            .into(),
+                    );
+                    return;
+                }
+                s.delete_chat = None;
+                s.manage_chat(&chat.jid, Change::Delete);
+            },
+        ));
+    Some(
+        el().key("delete-chat-dialog")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(28.0)
+            .center()
+            .fill(Color::BLACK.alpha(0.68))
+            .role("dialog")
+            .label(heading)
+            .modal(false, cancel)
+            .child(dialog_card(card)),
+    )
 }
 
 /// The profile picture as PNG bytes: the cached 512-point copy the profile view shows.
