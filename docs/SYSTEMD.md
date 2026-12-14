@@ -28,6 +28,18 @@ de display, câmera ou microfone. Use o desktop da mesma revisão.
 
 ## 2. Ativar na conta do serviço
 
+### Assistente de instalação
+
+Na conta do serviço, com Python 3.9 ou superior, execute
+`brazap --install-service`. O assistente detecta Tailscale, mostra as rotas
+propostas e pede confirmação antes de instalar. Use
+`brazap --install-service --dry-run` para inspecionar o plano.
+Para instalação sem interação e saída JSON, siga o
+[guia para agentes](AGENT-INSTALL.md). Depois do assistente, siga para a
+[conexão do desktop](#3-conectar-e-autorizar).
+
+### Instalação manual
+
 Entre por SSH como o usuário que deve manter o perfil. Execute os comandos
 `systemctl --user` nessa sessão, sem `sudo`. Um administrador pode executar
 `loginctl enable-linger NOME_DO_USUARIO` separadamente.
@@ -68,11 +80,32 @@ No desktop, abra **Configurações → Modo de conexão → Servidor remoto** ou
 aplique e informe o convite. O código vale uma vez por cinco minutos.
 Faça a vinculação do WhatsApp pelo celular se necessário.
 
-Para MCP com domínio, configure o proxy e acrescente em `[Service]` no
-`sync.conf` a linha `Environment=BRAZAP_MCP_ORIGIN=https://brazap.example.org`.
-Rode `systemctl --user daemon-reload` e `systemctl --user restart brazap-server`.
-Ative o MCP no desktop e autorize o agente via OAuth. Para manter o MCP
-privado por SSH, use a [unidade do túnel na máquina do agente](SERVER.md#ssh-tunnel-default-mcp-origin).
+### Acesso ao MCP
+
+Com o desktop conectado ao servidor, **Configurações → MCP** controla o
+serviço remoto. O endereço padrão `127.0.0.1` pertence ao servidor. Para
+escolher como o agente chega até ele, execute **um** dos comandos abaixo
+como usuário do serviço, na raiz do projeto (Python 3 e porta MCP padrão).
+
+| Acesso | Comando |
+| --- | --- |
+| No servidor ou por [túnel SSH](SERVER.md#ssh-tunnel-default-mcp-origin) | `./scripts/mcp-access local` |
+| Tailscale Serve, HTTPS privado na porta 9443 | `./scripts/mcp-access tailscale` |
+| Rede local com proxy HTTPS interno | `./scripts/mcp-access lan https://brazap.intra.example.org` |
+| Domínio público com proxy HTTPS | `./scripts/mcp-access public https://brazap.example.org` |
+
+O modo Tailscale exige MagicDNS, HTTPS e permissão para usar Serve. O script
+cria o proxy na porta 9443 e o remove ao sair desse modo. Para LAN e público,
+configure antes o [proxy HTTPS](SERVER.md#https-with-oauth) com certificado
+confiável para o agente. O proxy e o firewall determinam quem alcança o serviço.
+Para LAN, restrinja o proxy à rede interna. Ambos os modos definem a origem
+OAuth e mantêm o listener em `127.0.0.1:3789`.
+
+O script grava `90-mcp-access.conf` na pasta de configuração da unidade e
+reinicia o serviço ao mudar de modo. O MCP continua opcional. Ative-o no
+desktop, use a URL impressa pelo comando no agente e autorize via OAuth.
+Uma mudança de origem exige nova autorização. Reabra o desktop se ele ainda
+mostrar o endereço anterior.
 
 ## 4. Administração
 

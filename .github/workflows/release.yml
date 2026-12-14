@@ -17,6 +17,11 @@ on:
       - scripts/**
       - .github/workflows/release.yml
   workflow_dispatch:
+    inputs:
+      dev_tag:
+        description: 'Publish from dev only (e.g. v0.1.37-dev.3). Leave empty to build only.'
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -26,6 +31,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
+  DEV_BUILD: ${{ github.ref == 'refs/heads/dev' }}
   CARGO_BUILD_JOBS: 2
   CARGO_TERM_COLOR: always
   SCCACHE_VERSION: v0.21.0
@@ -93,10 +99,14 @@ jobs:
       - name: Check version and formatting
         shell: bash
         env:
-          BUILD_REF: ${{ github.ref_name }}
+          BUILD_REF: ${{ inputs.dev_tag || github.ref_name }}
+          DEV_TAG: ${{ inputs.dev_tag }}
           BUILD_REF_TYPE: ${{ github.ref_type }}
         run: |
-          if [[ "$BUILD_REF_TYPE" == tag ]]; then
+          if [[ -n "$DEV_TAG" ]]; then
+            [[ "$DEV_BUILD" == true && "$DEV_TAG" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-dev[.][0-9]+$ ]] || exit 1
+          fi
+          if [[ "$BUILD_REF_TYPE" == tag || -n "$DEV_TAG" ]]; then
             version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
             [[ "$BUILD_REF" == "v$version" ]] || { echo 'Tag must match Cargo.toml version'; exit 1; }
           fi
@@ -116,6 +126,14 @@ jobs:
           path: ${{ runner.temp }}/sccache
           key: sccache-${{ env.SCCACHE_VERSION }}-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml', 'patches/**', '.github/workflows/release.yml') }}
           restore-keys: sccache-${{ env.SCCACHE_VERSION }}-${{ matrix.os }}-${{ matrix.target }}-
+      - name: Restore incremental dev build
+        if: env.DEV_BUILD == 'true'
+        id: dev-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: dev-v1-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'patches/**') }}-${{ github.sha }}
+          restore-keys: dev-v1-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml', 'patches/**') }}-
       - name: Build
         shell: bash
         env:
@@ -123,16 +141,45 @@ jobs:
           SCCACHE_DIR: ${{ runner.temp }}/sccache
           SCCACHE_CACHE_SIZE: 2G
           SCCACHE_IDLE_TIMEOUT: '0'
+          R2_ENDPOINT: ${{ vars.SCCACHE_R2_ENDPOINT }}
+          R2_BUCKET: ${{ vars.SCCACHE_R2_BUCKET }}
+          R2_KEY: ${{ secrets.SCCACHE_R2_ACCESS_KEY_ID }}
+          R2_SECRET: ${{ secrets.SCCACHE_R2_SECRET_ACCESS_KEY }}
         run: |
           if [[ "$RUNNER_OS" == macOS ]]; then
             MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw assets/macos/Info.plist)
             export MACOSX_DEPLOYMENT_TARGET
           fi
           if [[ "$USE_SCCACHE" == true ]]; then
+            if [[ -n "$R2_ENDPOINT" && -n "$R2_BUCKET" && -n "$R2_KEY" && -n "$R2_SECRET" ]]; then
+              [[ "$R2_ENDPOINT" =~ ^https://[a-z0-9]+[.]r2[.]cloudflarestorage[.]com$ ]] || exit 1
+              unset SCCACHE_DIR
+              export SCCACHE_ENDPOINT="$R2_ENDPOINT" SCCACHE_BUCKET="$R2_BUCKET" SCCACHE_REGION=auto
+              export AWS_ACCESS_KEY_ID="$R2_KEY" AWS_SECRET_ACCESS_KEY="$R2_SECRET"
+              sccache --start-server
+              unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY
+              echo "Compiler cache: Cloudflare R2" >> "$GITHUB_STEP_SUMMARY"
+            fi
             export RUSTC_WRAPPER=sccache
             export CMAKE_C_COMPILER_LAUNCHER=sccache CMAKE_CXX_COMPILER_LAUNCHER=sccache
           fi
-          ./scripts/cargo build --locked --release --features memory-profiling --target '${{ matrix.target }}'
+          unset R2_SECRET R2_KEY
+          options=()
+          if [[ "$DEV_BUILD" == true ]]; then
+            # rust-cache sets this to 0. Only the application needs incremental state.
+            unset CARGO_INCREMENTAL CARGO_BUILD_JOBS
+            export SCCACHE_ALLOW_INCREMENTAL=1
+            export CARGO_PROFILE_RELEASE_LTO=off
+            options+=(--config profile.release.package.brazap.incremental=true)
+            options+=(--config profile.release.package.brazap.codegen-units=16)
+          fi
+          start=$SECONDS
+          ./scripts/cargo "${options[@]}" build --locked --release --features memory-profiling --target '${{ matrix.target }}'
+          echo "Build time: $((SECONDS - start)) seconds" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$DEV_BUILD" == true ]]; then
+            du -sh target/*/release/incremental
+            du -sh target >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Show compiler cache stats and flush writes
         if: ${{ !cancelled() && steps.install-sccache.outcome == 'success' }}
         continue-on-error: true
@@ -144,6 +191,12 @@ jobs:
         with:
           path: ${{ runner.temp }}/sccache
           key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
+      - name: Save incremental dev build
+        if: env.DEV_BUILD == 'true' && steps.dev-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target
+          key: ${{ steps.dev-cache.outputs.cache-primary-key }}
       - name: Package binary
         shell: bash
         run: |
@@ -172,9 +225,9 @@ jobs:
           APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ github.ref_type == 'tag' && secrets.APPLE_ID || '' }}
-          APPLE_TEAM_ID: ${{ github.ref_type == 'tag' && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_APP_PASSWORD: ${{ github.ref_type == 'tag' && secrets.APPLE_APP_PASSWORD || '' }}
+          APPLE_ID: ${{ (github.ref_type == 'tag' || inputs.dev_tag != '') && secrets.APPLE_ID || '' }}
+          APPLE_TEAM_ID: ${{ (github.ref_type == 'tag' || inputs.dev_tag != '') && secrets.APPLE_TEAM_ID || '' }}
+          APPLE_APP_PASSWORD: ${{ (github.ref_type == 'tag' || inputs.dev_tag != '') && secrets.APPLE_APP_PASSWORD || '' }}
         run: |
           binary='target/${{ matrix.target }}/release/${{ matrix.binary }}'
           [[ "$(lipo -archs "$binary")" == '${{ matrix.arch == 'aarch64' && 'arm64' || matrix.arch }}' ]]
@@ -196,7 +249,7 @@ jobs:
           retention-days: 14
 
   publish:
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || (github.ref == 'refs/heads/dev' && inputs.dev_tag != '')
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -218,9 +271,16 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ inputs.dev_tag || github.ref_name }}
         shell: bash
         run: |
+          if [[ "$DEV_BUILD" == true ]]; then
+            # Create the tag only after all four builds succeed.
+            if ! gh api --method POST "repos/$GH_REPO/git/refs" -f ref="refs/tags/$RELEASE_TAG" -f sha="$GITHUB_SHA"; then
+              existing=$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq .object.sha)
+              [[ "$existing" == "$GITHUB_SHA" ]] || exit 1
+            fi
+          fi
           flags=(--latest)
           if [[ "$RELEASE_TAG" == *-* ]]; then
             flags=(--prerelease --latest=false)

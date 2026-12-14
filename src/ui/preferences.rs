@@ -213,8 +213,8 @@ impl State {
             self.request_preference("privacy", json!({}));
         }
         if page == Page::Mcp {
-            // Show pending and authorized clients as soon as the page opens.
-            self.mcp.force = true;
+            // The server may have restarted with a different OAuth origin.
+            self.mcp.refresh_status();
         }
         if matches!(page, Page::Debug | Page::Storage) {
             self.request_preference("get", json!({}));

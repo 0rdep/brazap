@@ -163,6 +163,10 @@ or **Settings → Connection mode** in the app. Enter the server hostname,
 apply and restart. The desktop remembers your choice. `brazap --local`
 opens the local profile even if the saved server is offline.
 
+On Linux with systemd and Python 3.9+, run `brazap --install-service` for
+guided setup or `brazap --install-service --headless --dry-run` for JSON
+discovery. See the [agent installation guide](docs/AGENT-INSTALL.md).
+
 Deployment guides: [Docker Compose](docs/DOCKER.md) ·
 [systemd](docs/SYSTEMD.md) · [TLS, Tailscale and pairing](docs/SERVER.md).
 
@@ -174,6 +178,11 @@ the desktop. See [server setup](docs/SERVER.md) for private DNS, Tailscale,
 public HTTPS, OAuth, systemd and migration.
 
 ## Connect your AI agent
+
+**Using a remote desktop connection?** The MCP switch controls the server.
+On another computer, `127.0.0.1` points to that computer. Follow the
+[remote MCP guide](docs/SERVER.md#3-mcp-on-another-machine) to choose
+Tailscale, LAN, public HTTPS or SSH before copying the endpoint.
 
 The MCP server is **off by default**, including for existing installations. Nothing MCP-related runs until you enable it:
 

@@ -36,6 +36,24 @@ fn transfer(method: &str, params: &Value) -> Result<Transfer> {
     }
 }
 
+// Older desktops serialized OsStr directly, tagging bytes or UTF-16 units
+// with the sender's platform. Decode independently of the server's OS.
+#[derive(serde::Deserialize)]
+enum LegacyFilename {
+    Unix(Vec<u8>),
+    Windows(Vec<u16>),
+}
+
+fn upload_name(value: Value) -> Result<String> {
+    if let Value::String(name) = value {
+        return Ok(name);
+    }
+    match serde_json::from_value(value).context("Invalid upload name")? {
+        LegacyFilename::Unix(bytes) => Ok(String::from_utf8(bytes)?),
+        LegacyFilename::Windows(units) => Ok(String::from_utf16(&units)?),
+    }
+}
+
 async fn copy_exact(
     input: &mut (impl AsyncRead + Unpin),
     output: &mut (impl AsyncWrite + Unpin),
@@ -108,12 +126,12 @@ pub(super) async fn serve(
                 .prefix("brazap-transfer-")
                 .tempdir_in(&config.data_dir)?;
             let name = if direction == Transfer::Upload {
-                header["filename"].as_str().context("Missing upload name")?
+                upload_name(header["filename"].clone())?
             } else {
-                "download"
+                "download".to_owned()
             };
             ensure!(
-                Path::new(name).file_name().and_then(|v| v.to_str()) == Some(name)
+                Path::new(&name).file_name().and_then(|v| v.to_str()) == Some(name.as_str())
                     && !name.contains(['/', '\\', '\0']),
                 "Invalid file name"
             );

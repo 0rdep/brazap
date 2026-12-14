@@ -170,6 +170,64 @@ resending after a network interruption.
 
 ## 3. MCP on another machine
 
+**Settings → MCP** controls the process that owns the WhatsApp session.
+With a remote desktop, this is the server. Desktop pairing gives the desktop
+access to sync. Each agent still needs its own OAuth grant. Enable MCP in
+Settings when ready. The service binds to `127.0.0.1:3789` by default.
+
+| Where the agent runs | How to connect |
+| --- | --- |
+| On the server | Use `http://127.0.0.1:3789/mcp` with the default origin. |
+| Another Tailscale device | Use a separate private HTTPS port as below. |
+| Local network | Use internal DNS and a trusted HTTPS proxy restricted to the LAN. |
+| Public network | Use the HTTPS proxy below with a public hostname and certificate. |
+| Another computer with SSH | Use the SSH tunnel below with the default origin. |
+
+### Tailscale for MCP
+
+On a [systemd user installation](SYSTEMD.md#acesso-ao-mcp), run
+`./scripts/mcp-access tailscale` from the repository on the server.
+It sets the OAuth origin in a systemd drop-in, restarts the unit when
+needed and configures Tailscale Serve. Use the printed URL in the agent.
+Run `./scripts/mcp-access local` to undo this configuration.
+
+For a manual install or Docker, enable MagicDNS and HTTPS, then on the host
+check that 9443 is free and create a separate route for MCP and OAuth.
+
+```sh
+tailscale serve status
+tailscale serve --bg --https=9443 http://127.0.0.1:3789
+```
+
+Use the exact HTTPS origin printed by Serve, including the port, without
+`/mcp`. For example, set the following in the server process environment
+or the [Compose .env file](DOCKER.md#3-mcp-opcional).
+
+```sh
+BRAZAP_MCP_ORIGIN=https://my-server.example.ts.net:9443
+```
+
+Restart the existing server with that variable exported or run
+`docker compose up -d` for Compose. Keep the sync proxy on its own port.
+Allow the agent's device to reach TCP 9443 in the tailnet policy.
+
+### Verify the address
+
+Reopen **Settings → MCP**. With MCP enabled, run these commands from the
+agent's machine, replacing the example origin with yours.
+
+```sh
+origin=https://my-server.example.ts.net:9443
+curl -fsS "$origin/.well-known/oauth-protected-resource"
+curl -fsS "$origin/.well-known/oauth-authorization-server"
+```
+
+Check that `resource` is the full HTTPS URL ending in `/mcp` and `issuer`
+matches the origin. A loopback URL means the server still uses the default
+origin. For HTTP 421, check the proxy's Host header including the port.
+For HTTP 502, check that MCP is enabled and the proxy reaches the listener.
+After changing origins, authorize the agent again.
+
 ### HTTPS with OAuth
 
 To use MCP directly over DNS, route `/mcp`, `/oauth/*` and `/.well-known/*`

@@ -23,11 +23,26 @@ fn main() {
 
 fn run() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if args.first().is_some_and(|arg| arg == "--install-service") {
+        use std::os::unix::process::CommandExt;
+        let error = std::process::Command::new("python3")
+            .args(["-I", "-c", include_str!("../scripts/mcp-access"), "install"])
+            .arg(std::env::current_exe()?)
+            .arg(include_str!("../packaging/linux/brazap-server.service"))
+            .args(&args[1..])
+            .exec();
+        return Err(error).context("The Linux service installer requires Python 3");
+    }
     if args.iter().any(|arg| arg == "--version" || arg == "-V") {
         println!("Brazap {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--help" || arg == "-h") {
+        #[cfg(target_os = "linux")]
+        println!(
+            "  --install-service          Set up a systemd user service (--help for automation)"
+        );
         println!("  --local                    Open the local desktop, ignoring the saved server");
         println!(
             "  --server --sync-port PORT   Listen for a TLS proxy on loopback\n  --connect wss://HOST        Use a paired server\n  --pair                      Read a one-time invitation from stdin\n  --invite                    Generate a five-minute invitation\n  --device-code               Show this client's approval code\n  --approve CODE              Trust another device\n  --devices / --revoke CODE   List / disconnect trusted devices"

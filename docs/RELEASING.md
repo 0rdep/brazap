@@ -30,8 +30,37 @@ builds without publishing, which saves the Rust dependency cache. A tag can only
 restore caches saved by `main` (or by that same tag), so release builds reuse the
 cache from the previous `main` build instead of compiling every dependency again.
 
-Running the workflow manually builds downloadable workflow artifacts without
-publishing a release. The workflow does not run automated tests. Checksums
+## Incremental dev previews
+
+Bump the dev version and lockfile, add matching release notes and push to
+`dev`. Run the Release workflow on that branch. Omit the input for a build
+only, or set the exact dev tag to publish after all four jobs succeed:
+
+```sh
+gh workflow run release.yml --ref dev
+gh workflow run release.yml --ref dev -f dev_tag=v0.1.37-dev.3
+```
+
+Choose one command per run. The publishing job creates the tag at the run's
+commit with the workflow token. Avoid pushing a second tag manually.
+Successive dev builds restore Cargo's target directory from the same branch
+per platform. Cargo tracks dependency changes and the compiler keeps
+incremental state for Brazap. Dev builds use 16 application codegen units
+and disable cross-crate LTO. Stable tag builds keep the release profile.
+Compare the Build step, cache restore/save durations and total elapsed time
+between runs. The first run populates the cache and eviction can cause misses.
+
+### Optional Cloudflare R2 compiler cache
+
+For a private bucket dedicated to trusted builds, set repository variables
+`SCCACHE_R2_ENDPOINT` (https://ACCOUNT_ID.r2.cloudflarestorage.com) and
+`SCCACHE_R2_BUCKET`. Store bucket-scoped object read/write credentials as
+Actions secrets `SCCACHE_R2_ACCESS_KEY_ID` and `SCCACHE_R2_SECRET_ACCESS_KEY`.
+Use a lifecycle rule to expire old objects. With all four values present
+sccache shares compiler outputs via R2. The incremental target directory
+stays in Actions cache. Omit the variables to use local sccache storage.
+
+The workflow does not run automated tests. Checksums
 establish download integrity against the release, not an independent publisher
 signature.
 

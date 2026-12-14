@@ -54,6 +54,12 @@ pub(super) struct Panel {
 }
 
 impl Panel {
+    pub(super) fn refresh_status(&mut self) {
+        self.status_checked = false;
+        self.endpoint = None;
+        self.force = true;
+    }
+
     fn address(&self) -> String {
         self.endpoint
             .clone()
@@ -228,15 +234,17 @@ impl State {
                 Ok(value) => {
                     self.mcp.endpoint = value["address"].as_str().map(str::to_owned);
                     self.preferences.mcp_override = value["override"].as_bool();
-                    self.mcp.force = true;
                 }
                 Err(error) => {
                     log::debug!("Could not read MCP status: {error}");
-                    // Fall back to the saved choice without blocking the UI.
-                    self.mcp.force = true;
                 }
             },
-            "clients" => self.mcp.receive(result, self.mcp_enabled()),
+            "clients" => {
+                if result.is_ok() && self.config.connect.is_some() && self.mcp.endpoint.is_none() {
+                    self.mcp.status_checked = false;
+                }
+                self.mcp.receive(result, self.mcp_enabled());
+            }
             "decide" | "revoke" => {
                 let busy = self.mcp.busy.take();
                 match result {
@@ -381,7 +389,11 @@ pub(super) fn view(s: &State, mut body: El) -> El {
         .child(super::preferences::toggle(
             s,
             "Enable MCP server",
-            "Let local AI agents read and send WhatsApp messages through Brazap. Off by default.",
+            if s.config.connect.is_some() {
+                "MCP runs on the remote server. Choose how agents reach it on that server."
+            } else {
+                "Let local AI agents read and send WhatsApp messages through Brazap. Off by default."
+            },
             saved,
             |p| p.mcp.enabled = !p.mcp.enabled,
         ));
@@ -391,11 +403,27 @@ pub(super) fn view(s: &State, mut body: El) -> El {
     {
         body = body.child(label(super::locale::tr("The BRAZAP_MCP environment variable overrides this setting until Brazap restarts without it."), 11.0, MUTED).wrap());
     }
+    if s.config.connect.is_some() {
+        body = body.child(quiet_button("Remote MCP setup guide", INK, false, |s, tx| {
+            if let Err(error) = tx.open_url("https://github.com/0rdep/brazap/blob/main/docs/SERVER.md#3-mcp-on-another-machine") {
+                s.preferences.error = Some(error.to_string());
+            }
+        }));
+    }
     if let Some(warning) = listener_warning(s) {
         body = body.child(warning);
     }
     if !enabled {
         body = body.child(label(super::locale::tr("The MCP server is off. Agents cannot connect and no tools are offered until you turn it on."), 12.0, MUTED).wrap());
+    } else if s.config.connect.is_some() && s.mcp.endpoint.is_none() {
+        body = body.child(
+            label(
+                super::locale::tr("Waiting for the server’s MCP address…"),
+                12.0,
+                MUTED,
+            )
+            .wrap(),
+        );
     } else {
         let copy = s.mcp.address();
         let public = copy.starts_with("https://");
@@ -405,7 +433,7 @@ pub(super) fn view(s: &State, mut body: El) -> El {
             .child(label(super::locale::tr(if public {
                 "Connect with OAuth. Approve only requests whose code matches the browser."
             } else if s.config.connect.is_some() {
-                "Forward the MCP port over SSH on the agent's computer. Approve new agents here. Agents cannot use server file paths."
+                "This address is local to the server. For another computer, use an SSH tunnel or configure HTTPS on the server."
             } else {
                 "1. Keep Brazap open and connected to WhatsApp.\n2. Add this MCP address to your agent.\n3. Approve the agent when Brazap asks."
             }), 12.0, MUTED).wrap())
@@ -419,7 +447,13 @@ pub(super) fn view(s: &State, mut body: El) -> El {
                         tx.copy_rich(ClipboardContent::new(copy.clone()));
                     })),
             )
-            .child(label(super::locale::tr(if public {"Add this address to your agent’s MCP settings."} else {"Add this address to your agent’s MCP settings. Brazap only accepts connections from this computer."}), 11.0, MUTED).wrap())));
+            .child(label(super::locale::tr(if public {
+                "Add this address to your agent’s MCP settings."
+            } else if s.config.connect.is_some() {
+                "Use this address on the server or through an SSH tunnel."
+            } else {
+                "Add this address to your agent’s MCP settings. Brazap only accepts connections from this computer."
+            }), 11.0, MUTED).wrap())));
     }
     // Authorizations remain revocable while the server is off.
     body = body.child(title(super::locale::tr("Authorized agents"), 17.0));

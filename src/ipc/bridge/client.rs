@@ -171,7 +171,11 @@ impl Client {
                 let mut file = tokio::fs::File::open(path).await?;
                 let metadata = file.metadata().await?;
                 ensure!(metadata.is_file(), "Choose a file to attach");
-                header["filename"] = json!(path.file_name().context("Missing file name")?);
+                let filename = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .context("Missing upload name")?;
+                header["filename"] = json!(filename);
                 header["length"] = json!(metadata.len());
                 write_message(&mut channel.output, &header).await?;
                 copy_exact(&mut file, &mut channel.output, metadata.len()).await?;
