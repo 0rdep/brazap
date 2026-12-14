@@ -104,6 +104,7 @@ pub struct Service {
     pub(crate) updates: RwLock<crate::updates::UpdateState>,
     pub(crate) update_lock: Mutex<()>,
     pub(crate) sticker_sync_lock: Mutex<()>,
+    pub(crate) update_restart: Arc<Notify>,
     pub(crate) update_channel_changed: Arc<Notify>,
     pub(crate) avatar_warming: AtomicBool,
     pub(crate) notifications_ready: AtomicBool,
@@ -184,12 +185,9 @@ impl Service {
                 .await?
                 .is_some_and(|device| device.pn.is_some() && device.account.is_some());
         let channel = settings.update_channel;
-        let updates = if config.server {
-            crate::updates::UpdateState {
-                channel,
-                ..Default::default()
-            }
-        } else if config.demo && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check") {
+        let updates = if config.demo
+            && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check")
+        {
             crate::demo::updates(channel)
         } else {
             let config = config.clone();
@@ -209,6 +207,7 @@ impl Service {
             updates: RwLock::new(updates),
             update_lock: Mutex::new(()),
             sticker_sync_lock: Mutex::new(()),
+            update_restart: Default::default(),
             update_channel_changed: Default::default(),
             avatar_warming: AtomicBool::new(false),
             notifications_ready: AtomicBool::new(false),
@@ -304,9 +303,7 @@ impl Service {
     }
 
     pub async fn run(self: Arc<Self>) {
-        if !self.config.server
-            && (!self.config.demo || std::env::var("BRAZAP_DEMO_UPDATE").as_deref() == Ok("check"))
-        {
+        if !self.config.demo || std::env::var("BRAZAP_DEMO_UPDATE").as_deref() == Ok("check") {
             self.spawn_update_checker();
         }
         self.spawn_transcriber();
@@ -1648,7 +1645,12 @@ impl Service {
             .and_then(|chat| self.chat_presence(&chat.jid));
         let (settings, updates) = {
             let settings = self.settings.read().await;
-            let updates = self.updates.read().await.clone();
+            let updates = self
+                .updates
+                .read()
+                .await
+                .clone()
+                .for_desktop(self.config.server);
             (settings.clone(), updates)
         };
         Ok(Snapshot {

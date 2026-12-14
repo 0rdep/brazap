@@ -45,6 +45,10 @@ pub(super) fn view(s: &State) -> El {
         col()
             .gap(12.0)
             .child(title(locale::tr("Update channel"), 17.0))
+            .children(s.config.connect.is_some().then(|| label(locale::format(
+                "Server {version} shares the update channel, privacy, storage, speech model and MCP. Appearance, notifications and the transcribe again button stay on this device.",
+                &[("version",s.snapshot.updates.current.clone())]
+            ), 11.0, MUTED).wrap()))
             .child(
                 options
                     .w_full()
@@ -105,7 +109,7 @@ fn badge(text: String) -> El {
 
 fn channel_option(channel: UpdateChannel, current: UpdateChannel) -> El {
     let (id, name, description) = match channel {
-        UpdateChannel::Main => ("main", "Stable", "Stable updates. This is the default."),
+        UpdateChannel::Main => ("main", "Stable", "Stable releases only."),
         UpdateChannel::Dev => ("dev", "Testing", "Preview builds may be less stable."),
     };
     let selected = channel == current;
@@ -165,7 +169,7 @@ fn channel_option(channel: UpdateChannel, current: UpdateChannel) -> El {
 }
 
 fn update_status(s: &State, channel: UpdateChannel) -> String {
-    let update = &s.snapshot.updates;
+    let update = s.desktop_update.as_ref().unwrap_or(&s.snapshot.updates);
     if update.channel != channel {
         return locale::tr("Checking for updates…");
     }

@@ -1,3 +1,6 @@
+#[cfg(feature = "desktop")]
+pub(crate) mod desktop;
+mod server;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,13 +13,22 @@ use std::{
 use crate::{config::Config, service::Service};
 const REPO: &str = "0rdep/brazap";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
-    #[default]
     Main,
     Dev,
 }
+impl Default for UpdateChannel {
+    fn default() -> Self {
+        if env!("CARGO_PKG_VERSION_PRE").starts_with("dev.") {
+            Self::Dev
+        } else {
+            Self::Main
+        }
+    }
+}
+
 impl UpdateChannel {
     fn accepts(self, version: &semver::Version) -> bool {
         match self {
@@ -47,6 +59,11 @@ pub struct UpdateState {
     /// cannot write), so a newer release is offered from its release page instead.
     #[serde(default)]
     pub manual: bool,
+    /// Present only on server snapshots that support independent desktop updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_ready: Option<bool>,
+    #[serde(default)]
+    pub server_manual: bool,
 }
 impl UpdateState {
     fn idle(channel: UpdateChannel) -> Self {
@@ -71,7 +88,7 @@ impl UpdateState {
 impl Default for UpdateState {
     fn default() -> Self {
         Self {
-            channel: UpdateChannel::Main,
+            channel: UpdateChannel::default(),
             status: "idle".into(),
             current: env!("CARGO_PKG_VERSION").into(),
             latest: None,
@@ -80,6 +97,8 @@ impl Default for UpdateState {
             error: None,
             downloaded: false,
             manual: false,
+            server_ready: None,
+            server_manual: false,
         }
     }
 }
@@ -303,7 +322,11 @@ fn prune_downloads(folder: &Path, keep: Option<&std::ffi::OsStr>) {
 
 pub(crate) fn restored(config: &Config, channel: UpdateChannel) -> UpdateState {
     let folder = config.cache_dir().join("updates");
-    let current = staged(config, &Install::detect(), channel);
+    let current = if config.server && !server::managed() {
+        return UpdateState::idle(channel);
+    } else {
+        staged(config, &Install::detect(), channel)
+    };
     prune_downloads(
         &folder,
         current
@@ -385,7 +408,7 @@ fn check(
     config: &Config,
     channel: UpdateChannel,
     download: bool,
-    progress: impl Fn(UpdateState),
+    mut progress: impl FnMut(UpdateState),
 ) -> Result<UpdateState> {
     // Once an update is ready, keep it available offline while on its channel.
     let cached = restored(config, channel);
@@ -411,6 +434,10 @@ fn check(
         return Ok(state);
     }
     state.status = "available".into();
+    if config.server && !server::managed() {
+        state.manual = true;
+        return Ok(state);
+    }
     let Some(asset) = asset_name(&Install::detect()) else {
         state.manual = true;
         return Ok(state);
@@ -550,9 +577,6 @@ impl Service {
     }
 
     pub async fn check_updates(&self, download: bool) -> Result<UpdateState> {
-        if self.config.server {
-            return Ok(self.updates.read().await.clone());
-        }
         if self.config.demo && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check") {
             return Ok(self.updates.read().await.clone());
         }
@@ -621,16 +645,44 @@ pub fn install(config: &Config, channel: UpdateChannel) -> Result<()> {
 /// A fresh desktop launch applies an already verified update before mounting UI.
 /// CLI/MCP invocations and launches attached to a running service do not apply it.
 pub fn install_pending(config: &Config) -> Result<bool> {
-    if !config.cache_dir().join("updates/staged.json").is_file() || !config.database().is_file() {
+    if !config.cache_dir().join("updates/staged.json").is_file() {
         return Ok(false);
     }
-    let channel = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let archive = crate::storage::Archive::open(&config.database()).await?;
-            Ok::<_, anyhow::Error>(archive.app_settings().await?.update_channel)
-        })?;
+    let channel = if config.connect.is_some() {
+        let cached = crate::settings::DesktopSettings::load(config)?
+            .context("Missing last server channel")?
+            .channel;
+        // Check for a channel switch during our absence, but leave the
+        // verified installation usable on a genuinely offline launch.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let remote = crate::ipc::Remote::load(config)?;
+                let info = remote
+                    .request("brazap/server", serde_json::json!({}))
+                    .await?;
+                Ok::<_, anyhow::Error>(serde_json::from_value::<UpdateChannel>(
+                    info["channel"].clone(),
+                )?)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(cached)
+        })
+    } else if !config.database().is_file() {
+        return Ok(false);
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let archive = crate::storage::Archive::open(&config.database()).await?;
+                Ok::<_, anyhow::Error>(archive.app_settings().await?.update_channel)
+            })?
+    };
     let install = Install::detect();
     let Ok(staged) = staged(config, &install, channel) else {
         return Ok(false);
@@ -641,6 +693,25 @@ pub fn install_pending(config: &Config) -> Result<bool> {
 
 fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<()> {
     let source = staged.path;
+    // A remote data_dir already includes clients/<hash>. Rebuild the
+    // original route once, preserving explicit --connect and --local modes.
+    let root = if config.connect.is_some() {
+        config
+            .desktop_route
+            .parent()
+            .context("Missing profile root")?
+    } else {
+        &config.data_dir
+    };
+    let mut args = vec![Path::new("--data-dir"), root];
+    if config.demo {
+        args.push(Path::new("--demo"));
+    }
+    if let Some(host) = &config.connect {
+        args.extend([Path::new("--connect"), Path::new(host)]);
+    } else {
+        args.push(Path::new("--local"));
+    }
     let pid = std::process::id();
     let mut command;
     #[cfg(target_os = "windows")]
@@ -657,8 +728,11 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
         let folder = target
             .parent()
             .context("Executable has no parent directory")?;
-        let data_arg = format!("\"{}\"", config.data_dir.display());
-        let data_arg = data_arg.replace('\'', "''");
+        let data_arg = args
+            .iter()
+            .map(|arg| format!("'\"{}\"'", arg.to_string_lossy().replace('\'', "''")))
+            .collect::<Vec<_>>()
+            .join(",");
         // Keep the version in Installed apps current when this is the installer's copy.
         // The key name comes from AppId in packaging/windows/brazap.iss.
         let installed = format!(
@@ -667,7 +741,7 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
             staged.version.replace('\'', "''")
         );
         let script = format!(
-            "$ErrorActionPreference='Stop'; Wait-Process -Id {pid} -Timeout 120 -ErrorAction SilentlyContinue; if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}; Copy-Item -LiteralPath {} -Destination {} -Force; try {{ Copy-Item -LiteralPath {} -Destination {} -Force; {installed}; Start-Process -FilePath {} -WorkingDirectory {} -ArgumentList @('--data-dir', '{data_arg}') }} catch {{ Copy-Item -LiteralPath {} -Destination {} -Force; throw }}",
+            "$ErrorActionPreference='Stop'; Wait-Process -Id {pid} -Timeout 120 -ErrorAction SilentlyContinue; if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}; Copy-Item -LiteralPath {} -Destination {} -Force; try {{ Copy-Item -LiteralPath {} -Destination {} -Force; {installed}; Start-Process -FilePath {} -WorkingDirectory {} -ArgumentList @({data_arg}) }} catch {{ Copy-Item -LiteralPath {} -Destination {} -Force; throw }}",
             q(&target),
             q(&backup),
             q(&source),
@@ -685,6 +759,7 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
     #[cfg(not(target_os = "windows"))]
     {
         let q = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+        let data_arg = args.iter().map(|arg| q(arg)).collect::<Vec<_>>().join(" ");
         let wait = format!("while kill -0 {pid} 2>/dev/null; do sleep 1; done");
         let script = match install {
             // An AppImage is a single executable file, replaced like a bare binary.
@@ -693,14 +768,14 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
                 next.push(".update");
                 let next = PathBuf::from(next);
                 format!(
-                    "{wait}; cp {} {} && chmod 755 {} && mv {} {} && exec {} --data-dir {}",
+                    "{wait}; cp {} {} && chmod 755 {} && mv {} {} && exec {} {}",
                     q(&source),
                     q(&next),
                     q(&next),
                     q(&next),
                     q(&target),
                     q(&target),
-                    q(&config.data_dir)
+                    data_arg
                 )
             }
             // Swap the whole bundle: extract beside it (same volume, so moves are atomic
@@ -715,11 +790,11 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
                        if mv \"$work/Brazap.app\" {bundle}; then ok=1; rm -rf \"$work\"; else mv \"$work/previous.app\" {bundle} && rm -rf \"$work\"; fi; \
                      elif [ -n \"$work\" ] && [ -e {bundle} ]; then rm -rf \"$work\"; fi; \
                      [ -n \"$ok\" ] || rm -f {source}; \
-                     exec open -n {bundle} --args --data-dir {data}",
+                     exec open -n {bundle} --args {data}",
                     parent = q(parent),
                     source = q(&source),
                     bundle = q(&bundle),
-                    data = q(&config.data_dir)
+                    data = data_arg
                 )
             }
             Install::External => anyhow::bail!("This installation is updated outside Brazap"),

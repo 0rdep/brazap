@@ -265,9 +265,14 @@ fn run() -> Result<()> {
                     "Brazap service ready. The MCP server is off; restart with BRAZAP_MCP=1 or turn it on in Settings → MCP to connect an MCP client."
                 );
             }
-            shutdown_signal().await?;
             if let Some(service) = instance.owned {
+                tokio::select! {
+                    result = shutdown_signal() => result?,
+                    _ = service.wait_for_server_update() => {}
+                }
                 service.shutdown().await;
+            } else {
+                shutdown_signal().await?;
             }
             Ok(())
         });
@@ -307,9 +312,7 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
-        if config.connect.is_none()
-            && let Some(_service_lease) = brazap::ipc::idle_service_lease(&config)?
-        {
+        if let Some(_service_lease) = brazap::ipc::idle_service_lease(&config)? {
             match brazap::updates::install_pending(&config) {
                 Ok(true) => return Ok(()),
                 Ok(false) => {}

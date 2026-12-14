@@ -41,12 +41,21 @@ gh workflow run release.yml --ref dev
 gh workflow run release.yml --ref dev -f dev_tag=v0.1.37-dev.3
 ```
 
-Choose one command per run. The publishing job creates the tag at the run's
+Choose one command per run. If the macOS 26 queue is backed up, pass
+`-f dev_macos=macos-15` to select the other Apple Silicon pool for a dev run.
+It has its own caches and the first build may be slow. Use the same runner for
+the build and release when comparing timings.
+The publishing job creates the tag at the run's
 commit with the workflow token. Avoid pushing a second tag manually.
-Successive dev builds restore Cargo's target directory from the same branch
-per platform. Cargo tracks dependency changes and the compiler keeps
-incremental state for Brazap. Dev builds use 16 application codegen units
-and disable cross-crate LTO. Stable tag builds keep the release profile.
+Each platform caches dependencies separately from the application incremental
+directory. Only dependency changes refresh the large cache. A version bump
+alone reuses it. On disposable runners `scripts/dev-cache.py` prunes stale
+library hashes using Cargo's artifact list. Dev builds use 16 application
+codegen units, optimization level 1 for Brazap, and no cross-crate LTO.
+Dependencies retain release optimization. Stable tags keep the release profile.
+The `timings-*` artifacts contain Cargo’s compilation timelines and are excluded
+from published assets. For broad dependency upgrades, run a build on the updated
+lockfile before cutting a preview and report that preparation time separately.
 Compare the Build step, cache restore/save durations and total elapsed time
 between runs. The first run populates the cache and eviction can cause misses.
 
@@ -129,7 +138,7 @@ version's assets; publish a new version instead.
 
 ## Update behavior
 
-The app reads GitHub's latest stable release, compares semantic versions and
+The app checks GitHub Releases for its stable or dev channel, compares semantic versions and
 selects its platform's asset. It accepts download links only from this repository's
 GitHub release path. The downloaded binary must match its SHA-256 entry before
 it is marked ready. Downloads are staged in the profile's cache directory.

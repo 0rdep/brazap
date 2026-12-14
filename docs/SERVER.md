@@ -284,6 +284,39 @@ agent with token refresh can operate while the desktop is closed. Expired or
 revoked credentials require authorization again. A cloud agent that cannot
 reach this loopback URL needs a tunnel-capable host or connector.
 
+## Updates and settings
+
+The server owns the channel in **Settings → About**. Changing it affects all
+linked desktops. A new preview profile starts on `dev`. Saved choices survive
+upgrades. Brazap only offers newer versions on the chosen channel.
+
+| Scope | Stored preferences |
+| --- | --- |
+| Shared server profile in SQLite | Channel, privacy, media retention, transcription and speech model, MCP |
+| Each remote desktop in `clients/<server-hash>/desktop-settings.json` | Language, font, density, notifications and the **Transcribe again** button. The last observed channel is cached for offline installation. |
+| Local mode | The local profile keeps its own settings in SQLite. |
+
+Remote desktops start with a copy of the previous appearance and notification
+preferences. Later changes stay on that desktop. Native incoming notifications
+are not relayed by the server.
+
+Install dev.5 or newer on the server first. Remote clients through dev.4 can
+use **Download update** in the sidebar to install their own package once.
+Newer desktops check the channel when connecting, after a server restart and
+every five minutes until a verified installer is staged. Each downloads its
+own platform's asset from GitHub. A running desktop waits for the user or
+applies the staged update on its next fresh launch.
+
+**Update both** restarts the current desktop and the server when both have
+verified the same release. **Update server** works if only the server needs
+an update. This briefly disconnects all clients. The server must run as the
+main process of the Linux user unit `brazap-server.service` with
+`Restart=always` and a writable standalone installation. The new binary is
+checked with `--version` before replacement. It is the standard Linux release,
+so a minimal headless host must also provide its shared libraries. Package
+managers, read-only installations and other supervisors require a manual
+upgrade. Keep a backup before changing versions.
+
 ## Operations and migration
 
 - Fresh pairing creates a new archive; WhatsApp history sync may be incomplete.
@@ -294,9 +327,9 @@ reach this loopback URL needs a tunnel-capable host or connector.
   offline backup. Do not run two copies of the linked session. Never copy
   `instance.json`, locks, staged updates or logs. Review saved MCP grants
   and settings on migration; `BRAZAP_MCP=0` overrides them while auditing.
-- Stop the user service before a filesystem backup, restore or binary upgrade.
-  Replace the executable and restart the service. Update the desktop separately.
-  The server does not stage desktop updates. Keep free space for SQLite,
+- Stop the user service before a filesystem backup, restore or manual upgrade.
+  For a manual upgrade replace the executable and restart the service.
+  Keep free space for SQLite, verified installers,
   the model, and temporary transfers. Check **Settings → Storage**.
 - If a tunnel fails, check `systemctl --user status`, then SSH diagnostics.
   `curl -i http://127.0.0.1:3789/mcp` without a token should not return chat
@@ -311,7 +344,7 @@ reach this loopback URL needs a tunnel-capable host or connector.
 | Sync | A revision subscription coalesces bursts for 65 ms and renews after 25 s. A 10 s heartbeat skips unchanged archive reads, with a 60 s reconciliation. The dedicated sync channel sends changed fields and reuses list rows by index, compressing frames ≥1 KiB. Reconnection starts a fresh baseline. Actual changes still rebuild a snapshot on the VPS. |
 | Files | The desktop sends a basename and streams file bytes independently of JSON frames. Private temporary staging is removed on completion; downloads replace the chosen local file only after all bytes arrive. MCP tools accepting filesystem paths are unavailable in server mode. |
 | Permissions | Desktop owner RPC is separate from the OAuth MCP surface. A tunnel gives network reachability, not a grant. MCP discovery and calls use the same scoped tool filter. |
-| Desktop hardware | Playback, recording and file pickers stay local. [Direct 1:1 calls](CALLING.md#remote-desktop-preview) use the answering computer's microphone, speaker and optional camera. Native incoming notifications are not relayed. Settings, retention and transcription belong to the server. |
+| Desktop hardware | Playback, recording and file pickers stay local. [Direct 1:1 calls](CALLING.md#remote-desktop-preview) use the answering computer's microphone, speaker and optional camera. Native incoming notifications are not relayed. See [settings by device](#updates-and-settings). |
 
 Focus and read leases expire per connection after 25 seconds. The WhatsApp
 account still shares a single contact presence subscription and activation

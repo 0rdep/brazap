@@ -965,10 +965,13 @@ impl Service {
 
     /// Makes a downloaded model the selected one and removes the others.
     async fn select_speech_model(&self, model: &'static SpeechModel) -> Result<()> {
-        let mut settings = self.settings.read().await.clone();
-        if settings.transcription.model != model.id {
-            settings.transcription.model = model.id.into();
-            self.save_settings(settings).await?;
+        if self.settings.read().await.transcription.model != model.id {
+            self.change_settings(|current| {
+                let mut settings = current.clone();
+                settings.transcription.model = model.id.into();
+                Ok(settings)
+            })
+            .await?;
         }
         let cache = self.config.cache_dir();
         tokio::task::spawn_blocking(move || files::prune(&cache, &[model.id])).await?;

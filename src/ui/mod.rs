@@ -92,6 +92,7 @@ enum Command {
     NextAudio(u64, Message),
     Refresh,
     Update,
+    UpdateServer(String, bool),
     Call(&'static str, Value),
     Search(search::Request),
     Members(String),
@@ -166,6 +167,8 @@ enum Event {
     Conversation(String, u64, Result<MessagePage, String>),
     SnapshotFailed(String),
     Update(Result<crate::updates::UpdateState, String>),
+    DesktopUpdate(crate::updates::UpdateState),
+    ServerUpdate(Result<(), String>, bool),
     Search(search::Request, Result<SearchResults, String>),
     Members(String, Result<Vec<crate::model::Member>, String>),
     Stickers(bool, Result<picker::Catalog, String>),
@@ -224,6 +227,8 @@ pub(super) struct State {
     background: background::Background,
     config: Config,
     preferences: preferences::Panel,
+    desktop_update: Option<crate::updates::UpdateState>,
+    updating_server: bool,
     mcp: mcp::Panel,
     picker: picker::Panel,
     contact: Option<Message>,
@@ -467,6 +472,8 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         connection: preferences::ConnectionPanel::new(&ui_config),
         config: ui_config,
         preferences: Default::default(),
+        desktop_update: None,
+        updating_server: false,
         mcp: Default::default(),
         picker: Default::default(),
         contact: None,
@@ -853,6 +860,20 @@ async fn worker(
     let sticker_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let mut assets = tokio::task::JoinSet::new();
     let network = config.connect.is_some();
+    let (update_target, targets) = tokio::sync::watch::channel(None);
+    let follow_updates =
+        network && (!config.demo || std::env::var("BRAZAP_DEMO_UPDATE").as_deref() == Ok("check"));
+    if follow_updates {
+        let events = events.clone();
+        let wake = wake.clone();
+        assets.spawn(crate::updates::desktop::follow(
+            config.clone(),
+            targets,
+            move |update| {
+                emit(&events, &wake, Event::DesktopUpdate(update));
+            },
+        ));
+    }
     let desktop_calls = Arc::new(crate::calling::DesktopCalls::default());
     let mut interval = tokio::time::interval(if network {
         Duration::from_secs(10)
@@ -1002,7 +1023,16 @@ async fn worker(
                         interval.reset_immediately();
                         continue;
                     }
+                    Some(Command::UpdateServer(version,desktop))=>{
+                        let remote=remote.clone();let events=events.clone();let wake=wake.clone();
+                        assets.spawn(async move {
+                            let result=remote.request("brazap/updates/install",json!({"version":version})).await
+                                .and_then(|v| {anyhow::ensure!(v["restarting"] == true, "Update refused"); Ok(())}).map_err(|e|format!("{e:#}"));
+                            emit(&events,&wake,Event::ServerUpdate(result,desktop));
+                        });continue;
+                    }
                     Some(Command::Update)=>{
+                        if follow_updates { update_target.send_modify(|_|{}); }
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
                             let result=remote.request("brazap/updates",json!({"download":true})).await
@@ -1243,7 +1273,7 @@ async fn worker(
                         }
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let method=match action {"devices"|"approve"|"revoke"|"invite"=>"brazap/devices","get"=>"brazap/settings","save"=>"brazap/settings/save","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing","speech_model"=>"brazap/call",_=>"brazap/updates"};
+                            let method=match action {"devices"|"approve"|"revoke"|"invite"=>"brazap/devices","get"=>"brazap/settings","save"=>"brazap/settings/save","patch"=>"brazap/settings/patch","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing","speech_model"=>"brazap/call",_=>"brazap/updates"};
                             let mut result=remote.request(method,args).await.map_err(|e|format!("{e:#}"));
                             if action=="privacy_set" && result.is_ok(){result=remote.request("brazap/privacy",json!({})).await.map_err(|e|format!("{e:#}"));}
                             if action!="typing" {emit(&events,&wake,Event::Preferences(action,result));}
@@ -1369,6 +1399,9 @@ async fn worker(
                 match result {
                     Ok(None)=>continue,
                     Ok(Some(mut snapshot))=>{
+                        if follow_updates {
+                            crate::updates::desktop::Target::observe(&update_target,&snapshot,snapshot_failures>0);
+                        }
                         if network {
                             desktop_calls.observe(&mut snapshot.live_call);
                         } else {
@@ -1720,6 +1753,37 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                     state.error = Some(error);
                 } else {
                     state.startup_error = Some(error);
+                }
+                changed = true;
+            }
+            Event::DesktopUpdate(update) => {
+                if update.channel == state.snapshot.settings.update_channel {
+                    let server = &mut state.snapshot.updates;
+                    // A desktop can discover a release just after the server's
+                    // periodic check. Request the matching server download now.
+                    if update.downloaded
+                        && update.newer_than(&server.current)
+                        && server.channel == update.channel
+                        && server.server_ready == Some(false)
+                        && !server.newer_than(&server.current)
+                        && !matches!(server.status.as_str(), "checking" | "downloading")
+                    {
+                        server.status = "checking".into();
+                        let _ = state.tx.send(Command::Update);
+                    }
+                    state.desktop_update = Some(update);
+                    changed = true;
+                }
+            }
+            Event::ServerUpdate(result, desktop) => {
+                match result {
+                    Ok(()) if desktop => updates::restart(state, tx),
+                    Ok(()) => {}
+                    Err(error) => {
+                        state.updating_server = false;
+                        log::warn!("Server update failed: {error}");
+                        state.error = Some("Could not update the server. Try again.".into());
+                    }
                 }
                 changed = true;
             }
@@ -2400,6 +2464,7 @@ fn receive_snapshot(
         && state.snapshot.server_instance.is_some()
         && state.snapshot.server_instance != snapshot.server_instance
     {
+        state.updating_server = false;
         state.preferences.settings_revision = 0;
         state.preferences.mcp_override = None;
         state.mcp = Default::default();
@@ -2485,6 +2550,7 @@ fn receive_snapshot(
     {
         state.chat_actions.clear();
     }
+    state.merge_device_settings(&mut snapshot);
     let reconciled = state.project_chat_actions(&mut snapshot, started);
     // Every handled WhatsApp event (presence, receipts, typing) bumps the
     // revision. When that is all that changed, skip the merge and the rebuild.

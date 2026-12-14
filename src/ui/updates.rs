@@ -1,5 +1,5 @@
 use super::{Command, State, locale, view::*};
-use rune::{El, Icon, LiveRegion, LoopSpec, el, icon, row};
+use rune::{El, Icon, LiveRegion, LoopSpec, Tx, icon, row};
 
 const UPDATE: Icon = Icon {
     name: "install-update",
@@ -9,28 +9,81 @@ const UPDATE: Icon = Icon {
 
 /// The dock below the scrolling sidebar list, visible only for a newer release.
 pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
-    let update = &s.snapshot.updates;
+    let server = &s.snapshot.updates;
     let channel = s.snapshot.settings.update_channel;
-    if update.channel != channel
-        || (s.preferences.saving && s.preferences.value.update_channel != channel)
-        || !update.newer_than(env!("CARGO_PKG_VERSION"))
-    {
+    if s.preferences.saving && s.preferences.value.update_channel != channel {
         return None;
     }
-    let ready = update.ready_for(env!("CARGO_PKG_VERSION"));
-    // Package-managed and read-only installs never download; they link to the release.
-    let manual = update.manual && !ready;
-    let downloading =
-        !ready && !manual && (update.status == "downloading" || update.status == "checking");
-    let action = if ready {
-        "Update"
+    let remote = s.config.connect.is_some();
+    let local = if remote {
+        s.desktop_update.as_ref()
+    } else {
+        Some(server)
+    };
+    let local = local.filter(|u| u.channel == channel && u.newer_than(env!("CARGO_PKG_VERSION")));
+    let server_new = remote && server.channel == channel && server.newer_than(&server.current);
+    let waiting_for_server = remote
+        && server.channel == channel
+        && ((server_new && matches!(server.status.as_str(), "downloading" | "restarting"))
+            || (server.status == "checking"
+                && local.is_some_and(|u| u.newer_than(&server.current))));
+    let waiting_for_desktop = remote
+        && s.desktop_update
+            .as_ref()
+            .is_none_or(|u| u.channel != channel || u.status == "checking")
+        && !s.config.demo;
+    let server_ready = server_new && server.server_ready == Some(true);
+    let ready = local.is_some_and(|u| u.ready_for(env!("CARGO_PKG_VERSION")));
+    let both = server_ready && ready && local.is_some_and(|u| u.latest == server.latest);
+    let server_only =
+        server_ready && !both && local.is_none_or(|u| u.manual || u.status == "error");
+    let update = if server_only || (local.is_none() && server_new) {
+        server
+    } else if remote && local.is_none() && server.server_ready.is_none() {
+        // Older servers have no install method. Use the local release
+        // metadata to offer their administrator a manual upgrade.
+        s.desktop_update
+            .as_ref()
+            .filter(|u| u.channel == channel && u.newer_than(&server.current))?
+    } else {
+        local?
+    };
+    let install_server = both || server_only;
+    let manual = !install_server
+        && if local.is_none() {
+            server.server_manual || server.server_ready.is_none()
+        } else {
+            update.manual && !ready
+        };
+    let downloading = s.updating_server
+        || waiting_for_server
+        || waiting_for_desktop
+        || (!install_server
+            && !ready
+            && !manual
+            && matches!(
+                update.status.as_str(),
+                "downloading" | "checking" | "restarting"
+            ));
+    let action = if both {
+        "Update both"
+    } else if server_only {
+        "Update server"
+    } else if ready {
+        "Restart and update"
     } else if manual {
         "Download update"
     } else {
         "Retry update"
     };
-    let status = locale::tr(if downloading {
+    let status = locale::tr(if s.updating_server {
+        "Restarting server…"
+    } else if downloading {
         "Downloading update…"
+    } else if both {
+        "Desktop and server"
+    } else if server_only || local.is_none() {
+        "Server update"
     } else {
         "Update available"
     });
@@ -75,7 +128,11 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
         .role("button")
         .press_on_return()
         .label(locale::tr(action))
-        .help(if ready {
+        .help(if install_server {
+            locale::tr(
+                "The server will restart. Other devices will reconnect and offer the update.",
+            )
+        } else if ready {
             locale::format(
                 "Restart to install Brazap {version}.",
                 &[("version", update.latest.clone().unwrap_or_default())],
@@ -95,21 +152,22 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
                 .wrap()
                 .a11y_hidden(),
         );
-    if ready {
-        button = button.on_press_tx(move |s: &mut State, tx| {
-            match crate::updates::install(&s.config, channel) {
-                Ok(()) => tx.quit(),
-                Err(error) => {
-                    log::warn!("Could not install update: {error:#}");
-                    s.error = Some("Could not install the update. Try again.".into());
-                }
+    if install_server {
+        let version = server.latest.clone()?;
+        button = button.on_press(move |s: &mut State| {
+            if !s.updating_server {
+                s.updating_server =
+                    s.tx.send(Command::UpdateServer(version.clone(), both))
+                        .is_ok();
             }
         });
+    } else if ready {
+        button = button.on_press_tx(restart);
     } else if manual {
-        let url = update
-            .release_url
-            .clone()
-            .unwrap_or_else(|| "https://github.com/0rdep/brazap/releases/latest".into());
+        let url = format!(
+            "https://github.com/0rdep/brazap/releases/tag/v{}",
+            update.latest.as_deref()?
+        );
         button = button.on_press_tx(move |s: &mut State, tx| {
             if let Err(error) = tx.open_url(&url) {
                 s.error = Some(error.to_string());
@@ -117,9 +175,23 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
         });
     } else {
         button = button.on_press(|s: &mut State| {
-            s.snapshot.updates.status = "downloading".into();
+            if let Some(local) = &mut s.desktop_update {
+                local.status = "checking".into();
+            } else {
+                s.snapshot.updates.status = "downloading".into();
+            }
             let _ = s.tx.send(Command::Update);
         });
     }
     Some(footer.child(message).child(button))
+}
+
+pub(super) fn restart(s: &mut State, tx: &mut Tx) {
+    match crate::updates::install(&s.config, s.snapshot.settings.update_channel) {
+        Ok(()) => tx.quit(),
+        Err(error) => {
+            log::warn!("Could not install update: {error:#}");
+            s.error = Some("Could not install the update. Try again.".into());
+        }
+    }
 }

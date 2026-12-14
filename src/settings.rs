@@ -208,10 +208,16 @@ impl Archive {
 
 impl Service {
     pub async fn settings_view(&self) -> Result<Value> {
+        let revision = self.revision();
         let settings = self.settings.read().await.clone();
-        let updates = self.updates.read().await.clone();
+        let updates = self
+            .updates
+            .read()
+            .await
+            .clone()
+            .for_desktop(self.config.server);
         Ok(
-            json!({"settings": settings, "revision": self.revision(), "storage": self.archive.storage_usage(&self.config).await?, "updates": updates, "mcp": self.mcp_status().await}),
+            json!({"settings": settings, "revision": revision, "storage": self.archive.storage_usage(&self.config).await?, "updates": updates, "mcp": self.mcp_status().await}),
         )
     }
     /// Whether MCP clients may use this service, checked on every request so
@@ -223,8 +229,28 @@ impl Service {
         json!({"enabled": self.mcp_enabled().await, "override": self.config.mcp, "address":format!("{}/mcp", self.config.mcp_base())})
     }
     pub async fn save_settings(&self, value: Settings) -> Result<u64> {
-        value.validate()?;
+        self.change_settings(|current| {
+            let mut value = value;
+            if self.config.server {
+                // Legacy desktops submit the entire object.
+                DesktopSettings::from_settings(current).overlay(&mut value);
+                value
+                    .transcription
+                    .model
+                    .clone_from(&current.transcription.model);
+            }
+            Ok(value)
+        })
+        .await
+        .map(|(revision, _)| revision)
+    }
+    pub(crate) async fn change_settings(
+        &self,
+        change: impl FnOnce(&Settings) -> Result<Settings>,
+    ) -> Result<(u64, Settings)> {
         let mut settings = self.settings.write().await;
+        let value = change(&settings)?;
+        value.validate()?;
         self.archive
             .set_preference("app_settings".into(), serde_json::to_string(&value)?)
             .await?;
@@ -233,11 +259,10 @@ impl Service {
             self.update_channel_changed.notify_one();
         }
         *settings = value.clone();
-        drop(settings);
         self.transcription_toggled(value.transcription.enabled);
         // Presence follows the window focus and this setting on the next desktop poll.
         self.changed();
-        Ok(self.revision())
+        Ok((self.revision(), value))
     }
     pub async fn whatsapp_privacy(&self) -> Result<BTreeMap<String, String>> {
         if self.config.demo {
@@ -384,5 +409,88 @@ mod tests {
         let disabled = McpSettings::default();
         assert!(!enabled.effective(Some(false)));
         assert!(disabled.effective(Some(true)));
+    }
+}
+
+/// Per-device preferences for a remote profile. The last channel is a cache
+/// for installing a verified update offline, never a source of server settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DesktopSettings {
+    appearance: AppearanceSettings,
+    notifications: NotificationSettings,
+    retranscribe: bool,
+    pub channel: crate::updates::UpdateChannel,
+}
+
+impl DesktopSettings {
+    pub(crate) fn load(config: &crate::config::Config) -> Result<Option<Self>> {
+        match std::fs::read(config.data_dir.join("desktop-settings.json")) {
+            Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn from_settings(settings: &Settings) -> Self {
+        Self {
+            appearance: settings.appearance.clone(),
+            notifications: settings.notifications.clone(),
+            retranscribe: settings.transcription.retranscribe,
+            channel: settings.update_channel,
+        }
+    }
+
+    pub(crate) fn overlay(&self, settings: &mut Settings) {
+        settings.appearance.clone_from(&self.appearance);
+        settings.notifications.clone_from(&self.notifications);
+        settings.transcription.retranscribe = self.retranscribe;
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn save(&self, config: &crate::config::Config) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&config.data_dir)?;
+        serde_json::to_writer(&mut file, self)?;
+        file.persist(config.data_dir.join("desktop-settings.json"))?;
+        Ok(())
+    }
+}
+
+// Leaf-level updates keep independent changes from different desktops intact.
+// Model selection has its own download and validation path on the server.
+const SHARED: &[&str] = &[
+    "/update_channel",
+    "/mcp/enabled",
+    "/privacy/retain_deleted",
+    "/privacy/send_read_receipts",
+    "/privacy/send_typing",
+    "/privacy/show_online",
+    "/transcription/enabled",
+    "/storage/retention/photos",
+    "/storage/retention/videos",
+    "/storage/retention/stickers",
+    "/storage/retention/audio",
+];
+
+impl Settings {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn changes(&self, next: &Self) -> Value {
+        let before = json!(self);
+        let after = json!(next);
+        let mut patch = json!({});
+        for &path in SHARED {
+            if before.pointer(path) != after.pointer(path) {
+                patch[path] = after.pointer(path).cloned().unwrap_or_default();
+            }
+        }
+        patch
+    }
+
+    pub(crate) fn patched(&self, patch: &Value) -> Result<Self> {
+        let mut settings = json!(self);
+        for (path, value) in patch.as_object().context("Expected shared preferences")? {
+            ensure!(SHARED.contains(&path.as_str()), "Unknown shared preference");
+            *settings.pointer_mut(path).context("Missing preference")? = value.clone();
+        }
+        Ok(serde_json::from_value(settings)?)
     }
 }

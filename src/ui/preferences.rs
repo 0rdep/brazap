@@ -1,5 +1,5 @@
 use super::{Command, State, view::*};
-use crate::settings::Settings;
+use crate::settings::{DesktopSettings, Settings};
 use rune::{Color, El, Icon, ScrollSpec, Tx, col, el, icon, row};
 use rune_kit::{Switch, glyphs};
 use serde_json::{Value, json};
@@ -79,6 +79,8 @@ pub(super) struct Panel {
     pub loading: bool,
     pub saving: bool,
     save_value: Option<Settings>,
+    device: Option<DesktopSettings>,
+    legacy_defaults: Option<DesktopSettings>,
     pub settings_revision: u64,
     pub report: Value,
     pub privacy: BTreeMap<String, String>,
@@ -178,6 +180,38 @@ impl State {
         self.update_viewing();
         self.request_preference("logout", json!({}));
     }
+    pub(super) fn merge_device_settings(&mut self, snapshot: &mut crate::model::Snapshot) {
+        if self.config.connect.is_none() {
+            return;
+        }
+        let settings = &mut snapshot.settings;
+        if snapshot.revision < self.preferences.settings_revision {
+            *settings = self.snapshot.settings.clone();
+            return;
+        }
+        let defaults = DesktopSettings::from_settings(settings);
+        self.preferences.legacy_defaults = Some(defaults.clone());
+        if self.preferences.device.is_none() {
+            match DesktopSettings::load(&self.config) {
+                Ok(local) => self.preferences.device = local,
+                Err(error) => {
+                    log::warn!("Read desktop preferences: {error:#}");
+                    return;
+                }
+            }
+        }
+        let mut local = self.preferences.device.clone().unwrap_or(defaults);
+        local.channel = settings.update_channel;
+        if self.preferences.device.as_ref() != Some(&local) {
+            if let Err(error) = local.save(&self.config) {
+                log::warn!("Save desktop preferences: {error:#}");
+                self.preferences.error = Some("Could not save settings.".into());
+            }
+            self.preferences.device = Some(local.clone());
+        }
+        local.overlay(settings);
+    }
+
     pub(super) fn edit_preferences(&mut self, change: impl FnOnce(&mut Settings)) {
         let previous = self.preferences.value.clone();
         change(&mut self.preferences.value);
@@ -185,6 +219,20 @@ impl State {
             return;
         }
         self.preferences.error = None;
+        if self.config.connect.is_some() {
+            let mut local = DesktopSettings::from_settings(&self.preferences.value);
+            local.channel = self.snapshot.settings.update_channel;
+            if self.preferences.device.as_ref() != Some(&local) {
+                if let Err(error) = local.save(&self.config) {
+                    log::warn!("Save desktop preferences: {error:#}");
+                    self.preferences.error = Some("Could not save settings.".into());
+                    self.preferences.value = previous;
+                    return;
+                }
+                local.overlay(&mut self.snapshot.settings);
+                self.preferences.device = Some(local);
+            }
+        }
         self.sync_density_layout();
         self.sync_floating();
         if !self.preferences.saving {
@@ -192,9 +240,27 @@ impl State {
         }
     }
     fn save_preferences(&mut self) {
+        let mut value = self.preferences.value.clone();
+        let (action, args) = if self.config.connect.is_some() {
+            let patch = self.snapshot.settings.changes(&value);
+            if patch == json!({}) {
+                self.notice = Some(("Settings saved".into(), None));
+                return;
+            }
+            if self.snapshot.updates.server_ready.is_some() {
+                ("patch", patch)
+            } else {
+                if let Some(defaults) = &self.preferences.legacy_defaults {
+                    defaults.overlay(&mut value);
+                }
+                ("save", json!(value))
+            }
+        } else {
+            ("save", json!(value))
+        };
         self.preferences.saving = true;
         self.preferences.save_value = Some(self.preferences.value.clone());
-        self.request_preference("save", json!(self.preferences.value));
+        self.request_preference(action, args);
     }
     pub(super) fn preferences_page(&mut self, page: Page) {
         if page == Page::Connection {
@@ -253,7 +319,7 @@ impl State {
             let _ = self.tx.send(Command::Refresh);
             return;
         }
-        if action == "save" {
+        if matches!(action, "save" | "patch") {
             self.preferences.saving = false;
             let Some(saved) = self.preferences.save_value.take() else {
                 return;
@@ -265,7 +331,19 @@ impl State {
                         .preferences
                         .settings_revision
                         .max(value["revision"].as_u64().unwrap_or(0));
-                    self.snapshot.settings = saved;
+                    let mut accepted = serde_json::from_value(value["settings"].clone())
+                        .unwrap_or_else(|_| saved.clone());
+                    if let Some(local) = &self.preferences.device {
+                        if self.snapshot.revision > self.preferences.settings_revision {
+                            accepted = self.snapshot.settings.clone();
+                        }
+                        local.overlay(&mut accepted);
+                        let pending = saved.changes(&self.preferences.value);
+                        self.preferences.value = accepted
+                            .patched(&pending)
+                            .unwrap_or_else(|_| accepted.clone());
+                    }
+                    self.snapshot.settings = accepted;
                     if !newer {
                         self.notice = Some(("Settings saved".into(), None));
                     }
@@ -307,7 +385,9 @@ impl State {
                 "get" => {
                     self.preferences.report = value["storage"].clone();
                     self.preferences.mcp_override = value["mcp"]["override"].as_bool();
-                    if !self.preferences.saving
+                    // Remote preferences arrive on the revisioned snapshot stream.
+                    if self.config.connect.is_none()
+                        && !self.preferences.saving
                         && value["revision"].as_u64().unwrap_or(0)
                             >= self.preferences.settings_revision
                     {

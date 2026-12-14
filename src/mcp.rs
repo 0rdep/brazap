@@ -1085,7 +1085,7 @@ pub async fn handle(
         "ping" => Ok(json!({})),
         "brazap/server" => Ok(
             json!({"server":service.config.server, "demo":service.config.demo,
-            "protocol":crate::ipc::BRIDGE_VERSION}),
+            "protocol":crate::ipc::BRIDGE_VERSION, "channel": service.settings.read().await.update_channel}),
         ),
         "brazap/mcp/status" => Ok(service.mcp_status().await),
         "brazap/devices" => service.devices.manage(service, &params).await,
@@ -1164,6 +1164,18 @@ pub async fn handle(
             Ok(activation)
         }
         "brazap/settings" => service.settings_view().await,
+        "brazap/settings/patch" if service.config.server => {
+            match service
+                .change_settings(|current| current.patched(&params))
+                .await
+            {
+                Ok((revision, settings)) => {
+                    crate::mcp_http::settings_changed().await;
+                    Ok(json!({"saved": true, "revision":revision, "settings": settings}))
+                }
+                Err(error) => Err(error),
+            }
+        }
         "brazap/settings/save" => match serde_json::from_value(params) {
             Ok(settings) => match service.save_settings(settings).await {
                 Ok(revision) => {
@@ -1187,10 +1199,17 @@ pub async fn handle(
             .clear_derived_cache()
             .await
             .map(|_| json!({"cleared":true})),
+        "brazap/updates/install" => match text_arg(&params, "version") {
+            Ok(version) => service
+                .install_server_update(version)
+                .await
+                .map(|_| json!({"restarting":true})),
+            Err(error) => Err(error),
+        },
         "brazap/updates" => service
             .check_updates(params["download"].as_bool().unwrap_or(false))
             .await
-            .map(|v| json!(v)),
+            .map(|v| json!(v.for_desktop(service.config.server))),
         "brazap/logout" => service
             .request_logout()
             .await
