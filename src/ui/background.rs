@@ -22,6 +22,9 @@ impl Background {
             "/tray-logo.rgba"
         )));
         let title = if demo { "Brazap — Demo" } else { "Brazap" };
+        let icon = TrayIcon::rgba(width, height, pixels);
+        #[cfg(target_os = "macos")]
+        let icon = icon.template(true).point_size(20.0, 20.0);
         let spec = TraySpec::new(
             if demo {
                 "Brazap.Demo"
@@ -29,9 +32,10 @@ impl Background {
                 "Brazap.Desktop"
             },
             title,
-            TrayIcon::rgba(width, height, pixels),
+            icon,
         )
         .tooltip(title)
+        .menu_on_primary_click(cfg!(target_os = "macos"))
         .menu(menu());
         match Tray::new(spec, move |event| match event {
             TrayEvent::Activate { token: Some(token) } => app.activate(token),

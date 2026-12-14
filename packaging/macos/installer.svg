@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="380" viewBox="0 0 660 380">
+  <defs>
+    <linearGradient id="air" x2="0.82" y2="1">
+      <stop stop-color="#c4f4e9"/>
+      <stop offset=".33" stop-color="#f4fbfa"/>
+      <stop offset=".75" stop-color="#e7f6fa"/>
+      <stop offset="1" stop-color="#a1ded7"/>
+    </linearGradient>
+    <linearGradient id="water" x2=".9" y2=".3">
+      <stop stop-color="#2dbaaa"/>
+      <stop offset=".48" stop-color="#82ebc9"/>
+      <stop offset="1" stop-color="#37999e"/>
+    </linearGradient>
+    <linearGradient id="deep" x2="1" y2="0">
+      <stop stop-color="#01696e"/>
+      <stop offset=".46" stop-color="#119a83"/>
+      <stop offset="1" stop-color="#133e55"/>
+    </linearGradient>
+    <linearGradient id="glint" x2=".45" y2="1">
+      <stop stop-color="white" stop-opacity=".93"/>
+      <stop offset="1" stop-color="white" stop-opacity=".08"/>
+    </linearGradient>
+    <linearGradient id="arrow">
+      <stop stop-color="#55bcaa"/>
+      <stop offset="1" stop-color="#007261"/>
+    </linearGradient>
+  </defs>
+  <rect width="660" height="380" fill="url(#air)"/>
+  <g stroke="white" stroke-opacity=".7">
+    <path fill="url(#glint)" d="M-5 94C65 7 177 83 309 -3H-5Z"/>
+    <path fill="url(#water)" opacity=".19" d="M456 -5C534 2 565 94 668 61V-5Z"/>
+    <path fill="url(#glint)" d="M512 -6C584 16 591 45 671 38V-6Z"/>
+    <path fill="url(#water)" opacity=".31" d="M-4 288C145 366 276 230 469 297S615 310 668 268V386H-4Z"/>
+    <path fill="url(#water)" opacity=".75" d="M-4 320C142 252 201 368 415 322S587 305 667 251V386H-4Z"/>
+    <path fill="url(#glint)" d="M-4 263C141 385 387 278 524 312S639 329 668 301V386H-4Z"/>
+    <path fill="url(#deep)" opacity=".87" d="M-5 292C163 364 266 414 438 354S562 335 665 280V386H-5Z"/>
+    <path fill="url(#water)" opacity=".76" d="M-5 350C174 281 337 423 509 349S646 321 669 309V386H-5Z"/>
+  </g>
+  <path d="M282 161H378M360 143L378 161L360 179" stroke="url(#arrow)" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>

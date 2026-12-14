@@ -11,7 +11,7 @@ on:
       - build.rs
       - rust-toolchain.toml
       - .cargo/config.toml
-      - assets/macos/Info.plist
+      - assets/macos/**
       - patches/**
       - packaging/**
       - scripts/**

@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 80 80">
+  <!-- The B is transparent so AppKit can tint the entire mark. -->
+  <path fill="black" fill-rule="evenodd" d="
+    M40 7C21.8 7 8 19.6 8 36.9c0 7.2 2.4 13.6 6.8 18.7L10 72l18.1-7.3A37 37 0 0 0 40 66.7c18.2 0 32-12.5 32-29.8S58.2 7 40 7Z
+    M26 18h16c9 0 14 4 14 11 0 4-2 7-6 9 5 1 7 5 7 9 0 8-6 12-15 12H26Z
+    M36 26v8h5c3 0 5-1 5-4s-2-4-5-4Z
+    M36 42v9h6c3 0 5-2 5-5s-2-4-6-4Z"/>
+</svg>

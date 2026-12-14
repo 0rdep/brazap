@@ -80,7 +80,7 @@ signature.
 | Script | Produces | Needs |
 | --- | --- | --- |
 | `scripts/package-windows <brazap.exe> <dir>` | Inno Setup installer from [`packaging/windows/brazap.iss`](../packaging/windows/brazap.iss) | Git Bash, Python 3, Inno Setup 6.6+ (CI installs 6.7.1 with Chocolatey) |
-| `scripts/package-macos <binary> <aarch64\|x86_64> <dir>` | `Brazap.app` as a DMG and a `ditto` update archive | macOS (`iconutil`, `codesign`, `hdiutil`), Python 3 |
+| `scripts/package-macos <binary> <aarch64\|x86_64> <dir>` | `Brazap.app` as a DMG and a `ditto` update archive | macOS (`iconutil`, `codesign`, `hdiutil`), Python 3.11+ with `venv` and `pip` |
 | `scripts/package-linux <binary> <dir>` | `.deb` and AppImage | Python 3, `objdump`, `dpkg-deb`, `curl` |
 
 All icons are generated from `assets/logo.png` by
@@ -99,6 +99,20 @@ Upgrades close a running Brazap first. Uninstalling removes the program and the
 registrations that point to it, but never the profile data directory. Keep
 `AppId` in `brazap.iss` unchanged; `src/updates.rs` uses it to keep the version
 shown in Installed apps current after in-app updates.
+
+### macOS installer artwork
+
+The packaging script installs the hash-pinned wheels in
+`packaging/macos/requirements.txt` in a temporary virtual environment.
+`packaging/macos/dmg.py` places the app and the Applications shortcut on either
+side of the arrow. The Finder window is 660 × 380 points. No logged-in Finder
+session or Automation permission is needed to write the layout.
+
+When changing the SVGs, export `packaging/macos/installer.svg` to
+`installer.png` (660 × 380) and `installer@2x.png` (1320 × 760) in the same
+directory. Export `assets/macos/TrayTemplate.svg` to the adjacent 40 × 40 PNG
+with transparency. Keep the B cut out so the system can tint the icon.
+The PNGs are checked in so building Brazap needs no SVG renderer.
 
 ### macOS signing and notarization
 
