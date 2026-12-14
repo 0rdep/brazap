@@ -1151,14 +1151,18 @@ pub async fn handle(
                 )
                 .await
         }
-        "brazap/desktop" => Ok(service
-            .poll_desktop(
-                params["pid"].as_u64().unwrap_or(0) as u32,
-                params["chat"].as_str().map(str::to_owned),
-                params["focused"].as_bool().unwrap_or(false),
-                None,
-            )
-            .await),
+        "brazap/desktop" => {
+            let mut activation = service
+                .poll_desktop(
+                    params["pid"].as_u64().unwrap_or(0) as u32,
+                    params["chat"].as_str().map(str::to_owned),
+                    params["focused"].as_bool().unwrap_or(false),
+                    None,
+                )
+                .await;
+            activation["revision"] = json!(service.revision());
+            Ok(activation)
+        }
         "brazap/settings" => service.settings_view().await,
         "brazap/settings/save" => match serde_json::from_value(params) {
             Ok(settings) => match service.save_settings(settings).await {

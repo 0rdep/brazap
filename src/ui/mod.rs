@@ -888,6 +888,9 @@ async fn worker(
     let mut snapshot_retry_at = None;
     let mut snapshot_failures = 0u32;
     let mut snapshot_loaded = false;
+    // A complete, accepted local snapshot can be reused until the service
+    // changes. Bound the interval for clock-based state such as timed mutes.
+    let mut local_snapshot: Option<(u64, Instant)> = None;
     let (snapshot_done, mut snapshot_results) = tokio::sync::mpsc::unbounded_channel::<(
         u64,
         Option<String>,
@@ -912,9 +915,9 @@ async fn worker(
                 if snapshot_pending { refresh_again=true; } else { interval.reset_immediately(); }
             }
             command=commands.recv()=>{
-                if network && matches!(&command,Some(Command::Refresh|Command::Focused(_)|Command::Visible(_)|Command::Viewing(_)|Command::Select(..)|Command::Deselect)) {
+                if matches!(&command,Some(Command::Refresh|Command::Focused(_)|Command::Visible(_)|Command::Viewing(_)|Command::Select(..)|Command::Deselect)) {
                     refresh_again|=snapshot_pending;
-                    force_refresh|=matches!(&command,Some(Command::Refresh));
+                    force_refresh|=!network || matches!(&command,Some(Command::Refresh));
                 }
                 match command {
                     Some(Command::LinkDevice(_))=>continue,
@@ -1230,6 +1233,7 @@ async fn worker(
                     }
                     Some(Command::Preferences(action,args))=>{
                         if action=="logout" {
+                            local_snapshot=None;
                             snapshot_generation=snapshot_generation.wrapping_add(1);
                             selected=None;
                             viewing=None;
@@ -1367,6 +1371,14 @@ async fn worker(
                     Ok(Some(mut snapshot))=>{
                         if network {
                             desktop_calls.observe(&mut snapshot.live_call);
+                        } else {
+                            // Keep active calls, typing expiry and startup on the
+                            // original cadence, even between revision changes.
+                            local_snapshot = (snapshot.connection.phase == Phase::Connected
+                                && !snapshot.connection.initial_sync
+                                && snapshot.live_call.as_ref().is_none_or(|call| call.ended())
+                                && snapshot.presence.as_ref().is_none_or(|p| p.activity.is_empty()))
+                                .then_some((snapshot.revision, started));
                         }
                         snapshot_retry_at=None;
                         snapshot_failures=0;
@@ -1434,7 +1446,7 @@ async fn worker(
             _=interval.tick()=>{
                 // Hidden in the tray or minimized: the heartbeat keeps its 700 ms
                 // pace (the service's activation lease is five seconds), while
-                // the full snapshot refreshes about every 3.5 seconds.
+                // we check for a new snapshot about every 3.5 seconds.
                 if !visible && !network {
                     hidden_ticks=hidden_ticks.wrapping_add(1);
                     if hidden_ticks%5!=0 {
@@ -1452,6 +1464,8 @@ async fn worker(
                 snapshot_pending=true;
                 let force=std::mem::take(&mut force_refresh)||snapshot_failures>0;
                 let generation=snapshot_generation;
+                let owned=instance.owned.clone();
+                let previous=local_snapshot.filter(|(_,at)| !force && at.elapsed()<Duration::from_secs(15));
                 let remote=remote.clone();let done=snapshot_done.clone();let requested=selected.clone();let viewing=viewing.clone();let events=events.clone();let wake=wake.clone();
                 // Keep the worker available for chat selection and page loads
                 // while the complete sidebar snapshot is being assembled.
@@ -1477,12 +1491,24 @@ async fn worker(
                         let _=done.send((generation,requested,started,result));
                         return;
                     }
-                    if let Ok(Ok(activation)) = tokio::time::timeout(Duration::from_secs(3), remote.request("brazap/desktop",json!({"pid":std::process::id(),"chat":viewing,"focused":focused}))).await
-                        && activation["activate"].as_bool() == Some(true) {
-                        emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
+                    if let Ok(Ok(activation)) = tokio::time::timeout(Duration::from_secs(3), remote.request("brazap/desktop",json!({"pid":std::process::id(),"chat":viewing,"focused":focused}))).await {
+                        if activation["activate"]==true {
+                            emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
+                        }
+                        // Older services omit the revision and keep the full poll.
+                        if previous.is_some_and(|(revision,_)| activation["revision"].as_u64()==Some(revision)) {
+                            let _=done.send((generation,requested,Instant::now(),Ok(None)));
+                            return;
+                        }
                     }
                     let started=Instant::now();
-                    let result=match tokio::time::timeout(Duration::from_secs(15),remote.snapshot(requested.as_deref())).await {
+                    let fetch=async {
+                        match owned {
+                            Some(service) => service.snapshot(requested.clone()).await,
+                            None => remote.snapshot(requested.as_deref()).await,
+                        }
+                    };
+                    let result=match tokio::time::timeout(Duration::from_secs(15),fetch).await {
                         Ok(result)=>result.map(Some).map_err(|error|format!("{error:#}")),
                         Err(error)=>Err(error.to_string()),
                     };
