@@ -132,7 +132,7 @@ impl State {
             .snapshot
             .live_call
             .as_ref()
-            .filter(|c| !c.ended() && hidden)
+            .filter(|c| !c.ended() && c.phase != "elsewhere" && hidden)
         else {
             floating.hide();
             return;

@@ -749,7 +749,7 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>) -> El {
             }
             names
         });
-    let header = if jid.ends_with("@g.us") || s.config.connect.is_some() {
+    let header = if jid.ends_with("@g.us") {
         header
     } else {
         header

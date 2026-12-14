@@ -853,6 +853,7 @@ async fn worker(
     let sticker_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let mut assets = tokio::task::JoinSet::new();
     let network = config.connect.is_some();
+    let desktop_calls = Arc::new(crate::calling::DesktopCalls::default());
     let mut interval = tokio::time::interval(if network {
         Duration::from_secs(10)
     } else {
@@ -1008,6 +1009,23 @@ async fn worker(
                     }
                     Some(Command::Call(name,args))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
+                        if network {
+                            let calls=desktop_calls.clone();
+                            let demo=config.demo;
+                            assets.spawn(async move{
+                                let mut granted=None;
+                                let result=calls.action(&remote,name,args,demo,|id|{
+                                    granted=Some(id);
+                                    emit(&events,&wake,Event::Call(Ok(Value::Null)));
+                                }).await;
+                                if let Some(id)=&granted && result.is_err(){
+                                    emit(&events,&wake,Event::Call(Ok(json!({"disconnected":id}))));
+                                }else if granted.is_none(){
+                                    emit(&events,&wake,Event::Call(result.map(|_|Value::Null).map_err(|e|e.to_string())));
+                                }
+                            });
+                            continue;
+                        }
                         assets.spawn(async move {
                             let result=remote.call(name,args).await.map_err(|e|format!("{e:#}"));
                             emit(&events,&wake,Event::Call(result));
@@ -1346,7 +1364,10 @@ async fn worker(
                 if generation != snapshot_generation || requested != selected { force_refresh=true;interval.reset_immediately();continue; }
                 match result {
                     Ok(None)=>continue,
-                    Ok(Some(snapshot))=>{
+                    Ok(Some(mut snapshot))=>{
+                        if network {
+                            desktop_calls.observe(&mut snapshot.live_call);
+                        }
                         snapshot_retry_at=None;
                         snapshot_failures=0;
                         snapshot_loaded=true;
@@ -1369,7 +1390,7 @@ async fn worker(
                     },
                 }
             },
-            _=call_tick.tick(), if preview_call.as_ref().is_some_and(|c| !c.ended() && (c.camera || c.peer_camera))=>{
+            _=call_tick.tick(), if preview_call.as_ref().is_some_and(|c| !c.ended() && (c.camera || (c.phase=="active" && c.peer_camera)))=>{
                 use std::sync::atomic::Ordering;
                 let Some(call)=preview_call.clone() else { continue };
                 if preview_id != call.id {
@@ -1378,12 +1399,18 @@ async fn worker(
                 }
                 if frames_in_flight.swap(true,Ordering::AcqRel) { continue; }
                 let (remote,events,wake,sequences,frame_pending,in_flight)=(remote.clone(),events.clone(),wake.clone(),sequences.clone(),frame_pending.clone(),frames_in_flight.clone());
+                let calls=desktop_calls.clone();
                 assets.spawn(async move {
                     for (index,local) in [false,true].into_iter().enumerate() {
                         if frame_pending[index].load(Ordering::Acquire) { continue; }
                         let after=sequences.lock().unwrap_or_else(|e|e.into_inner())[index];
-                        let Ok(value)=remote.request("brazap/call/frame",json!({"id":call.id,"local":local,"after":after})).await else { continue };
-                        let Ok(Some(frame))=serde_json::from_value::<Option<crate::calling::PreviewFrame>>(value["frame"].clone()) else { continue };
+                        let frame=if network{
+                            calls.preview(&call.id,local,after)
+                        }else{
+                            let Ok(value)=remote.request("brazap/call/frame",json!({"id":call.id,"local":local,"after":after})).await else { continue };
+                            serde_json::from_value(value["frame"].clone()).ok().flatten()
+                        };
+                        let Some(frame)=frame else{continue};
                         // Sequences are process-wide, so a reply that outlives its call is harmless.
                         sequences.lock().unwrap_or_else(|e|e.into_inner())[index]=frame.sequence;
                         use base64::Engine;
@@ -2121,7 +2148,7 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
         .snapshot
         .live_call
         .as_ref()
-        .is_some_and(|c| !c.ended())
+        .is_some_and(|c| !c.ended() && c.phase != "elsewhere")
         && elapsed >= state.call.next_tick
     {
         state.call.next_tick = elapsed + 1.0;
@@ -2593,6 +2620,19 @@ impl State {
 
     fn receive_call_result(&mut self, result: Result<Value, String>) {
         self.call.pending = false;
+        if let Ok(data) = &result
+            && let Some(id) = data["disconnected"].as_str()
+            && self
+                .snapshot
+                .live_call
+                .as_ref()
+                .is_some_and(|c| c.id == id && !c.ended())
+        {
+            // A revoked desktop may never receive the terminal snapshot.
+            let previous = self.snapshot.live_call.take();
+            self.update_call(previous.as_ref(), None);
+            self.error = Some("Could not connect the call. Please try again.".into());
+        }
         if let Err(error) = result {
             log::warn!("Call action failed: {error}");
             let message = if locale::has_key(&error) {
@@ -2902,7 +2942,7 @@ impl State {
                 .snapshot
                 .live_call
                 .as_ref()
-                .is_none_or(|_| self.call.minimized)
+                .is_none_or(|c| c.phase == "elsewhere" || self.call.minimized)
         {
             self.selected.clone()
         } else {
@@ -3950,7 +3990,11 @@ impl State {
 }
 
 fn state_call_open(s: &State) -> bool {
-    s.snapshot.live_call.is_some() && !s.call.minimized
+    s.snapshot
+        .live_call
+        .as_ref()
+        .is_some_and(|c| c.phase != "elsewhere")
+        && !s.call.minimized
 }
 
 #[cfg(target_os = "windows")]

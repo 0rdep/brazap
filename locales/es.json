@@ -1,4 +1,5 @@
 {
+  "Call on another device": "Llamada en otro dispositivo",
   "Connection mode": "Modo de conexión",
   "Local": "Local",
   "Remote server": "Servidor remoto",
@@ -21,7 +22,6 @@
   "Device code": "Código del dispositivo",
   "Approve device": "Aprobar dispositivo",
   "Cannot reach the Brazap server. Check the connection and try again.": "No se pudo acceder al servidor de Brazap. Comprueba la conexión e inténtalo de nuevo.",
-  "Voice and video calls are unavailable in remote mode.": "Las llamadas de voz y vídeo no están disponibles en modo remoto.",
   "Connect with OAuth. Approve only requests whose code matches the browser.": "Conéctate con OAuth. Aprueba solo las solicitudes cuyo código coincida con el del navegador.",
   "Add this address to your agent’s MCP settings.": "Añade esta dirección a la configuración MCP de tu agente.",
   "Forward the MCP port over SSH on the agent's computer. Approve new agents here. Agents cannot use server file paths.": "Reenvía el puerto MCP por SSH en el equipo del agente. Aprueba nuevos agentes aquí. Los agentes no pueden usar rutas de archivos del servidor.",

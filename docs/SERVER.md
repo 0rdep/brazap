@@ -253,7 +253,7 @@ reach this loopback URL needs a tunnel-capable host or connector.
 | Sync | A revision subscription coalesces bursts for 65 ms and renews after 25 s. A 10 s heartbeat skips unchanged archive reads, with a 60 s reconciliation. The dedicated sync channel sends changed fields and reuses list rows by index, compressing frames ≥1 KiB. Reconnection starts a fresh baseline. Actual changes still rebuild a snapshot on the VPS. |
 | Files | The desktop sends a basename and streams file bytes independently of JSON frames. Private temporary staging is removed on completion; downloads replace the chosen local file only after all bytes arrive. MCP tools accepting filesystem paths are unavailable in server mode. |
 | Permissions | Desktop owner RPC is separate from the OAuth MCP surface. A tunnel gives network reachability, not a grant. MCP discovery and calls use the same scoped tool filter. |
-| Desktop hardware | Playback, recording and file pickers stay local. Calls using microphone/camera and native incoming notifications are not relayed. Settings, retention and transcription belong to the server. |
+| Desktop hardware | Playback, recording and file pickers stay local. [Direct 1:1 calls](CALLING.md#remote-desktop-preview) use the answering computer's microphone, speaker and optional camera. Native incoming notifications are not relayed. Settings, retention and transcription belong to the server. |
 
 Focus and read leases expire per connection after 25 seconds. The WhatsApp
 account still shares a single contact presence subscription and activation

@@ -32,6 +32,34 @@ Native builds and offline previews do not establish
 real-device interoperability; validate an incoming and outgoing call with a
 second WhatsApp device before relying on it.
 
+## Remote desktop preview
+
+Use matching desktop and server builds with **Connection mode → Remote server**
+or `--connect SSH_HOST`. The server owns WhatsApp signaling. An incoming 1:1
+call appears on connected desktops; only the first to answer gets the call.
+Declining while it is still ringing declines for everyone. An outbound call
+belongs to the computer that started it. Other computers show a status only.
+
+The owner opens a dedicated authenticated control stream over WSS or SSH.
+The server grants the call before that desktop opens its microphone and,
+only if selected, camera. The desktop runs the codecs and connects directly
+to the WhatsApp media relay, **not necessarily to the other person's device**.
+Previews stay local. The server and TLS terminator are trusted: signaling
+includes per-call secrets. Do not log stream contents. No permanent WhatsApp
+credentials are needed on the desktop.
+
+Allow outbound UDP on the desktop. If the relay cannot be reached from that
+network, the call fails; there is no automatic media tunnel through the VPS.
+Losing the control stream, revoking the owner's WSS credential or closing the
+owner process ends the session. There is no automatic handoff to another
+microphone. Server MCP clients can inspect call state but cannot operate the
+desktop's hardware.
+
+This path is experimental. Demo mode exercises ownership and synthetic video
+without contacting WhatsApp or opening real devices. Validate both directions
+with a consenting contact before relying on it, particularly when the VPS
+and the desktop use different public IPs.
+
 ## Local agents
 
 `get_current_call`, `start_call`, `answer_call`, `end_call`, `mute_call`, and

@@ -98,6 +98,14 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
+    if service.config.server
+        && matches!(
+            name,
+            "start_call" | "answer_call" | "camera_call" | "mute_call" | "end_call"
+        )
+    {
+        anyhow::bail!("Use the desktop call channel");
+    }
     match name {
         "sticker_catalog" | "sync_stickers" => Ok(json!({
             "stickers": service.sticker_catalog(name == "sync_stickers").await?,
@@ -1002,6 +1010,7 @@ pub(crate) fn tools_for_host(server: bool) -> Value {
                         | "save_gif"
                         | "start_call"
                         | "answer_call"
+                        | "end_call"
                         | "mute_call"
                         | "camera_call"
                 )

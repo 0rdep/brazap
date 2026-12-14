@@ -64,7 +64,12 @@ impl State {
             self.pause_resume_recording();
             return;
         }
-        if self.snapshot.live_call.as_ref().is_some_and(|c| !c.ended()) {
+        if self
+            .snapshot
+            .live_call
+            .as_ref()
+            .is_some_and(|c| !c.ended() && c.phase != "elsewhere")
+        {
             self.error = Some("End the call before recording a voice message.".into());
             return;
         }
@@ -266,7 +271,7 @@ impl State {
                 .snapshot
                 .live_call
                 .as_ref()
-                .is_some_and(|call| !call.ended())
+                .is_some_and(|call| !call.ended() && call.phase != "elsewhere")
         {
             return false;
         }

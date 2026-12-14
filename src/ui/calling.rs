@@ -80,10 +80,6 @@ impl State {
         self.call_action("start_call", json!({"chat":chat,"video":video}));
     }
     pub(super) fn call_action(&mut self, action: &'static str, args: Value) {
-        if self.config.connect.is_some() && matches!(action, "start_call" | "answer_call") {
-            self.error = Some("Voice and video calls are unavailable in remote mode.".into());
-            return;
-        }
         if self.call.pending && !matches!(action, "end_call" | "dismiss_call") {
             return;
         }
@@ -425,6 +421,21 @@ fn picture_in_picture(s: &State, call: &LiveCall, caption: String) -> El {
 
 pub(super) fn overlay(s: &State) -> Option<El> {
     let call = s.snapshot.live_call.as_ref()?;
+    if call.phase == "elsewhere" {
+        return Some(
+            row()
+                .pin(None, Some(84.0), Some(24.0), None)
+                .center_y()
+                .gap(10.0)
+                .padding(14.0)
+                .radius(18.0)
+                .fill(PANEL)
+                .border(1.0, MINT.alpha(0.3))
+                .backdrop_blur(18.0)
+                .child(icon(&PHONE, 18.0).color(MINT))
+                .child(label(locale::tr("Call on another device"), 13.0, MUTED)),
+        );
+    }
     let id = call.id.clone();
     let caption = status(call);
     if s.call.minimized {

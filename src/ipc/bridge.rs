@@ -72,6 +72,23 @@ pub(super) async fn serve(
     let session = uuid::Uuid::new_v4().to_string();
     while let Some(header) = read_message(&mut input).await? {
         let method = header["method"].as_str().context("Missing method")?;
+        // Upgrade just this authenticated channel. Neither direction may outlive
+        // the other: device revocation/SSH EOF must release the call immediately.
+        if method == "brazap/direct-call/1" {
+            let local = match &remote.0 {
+                super::Transport::Local(local) => local,
+                #[cfg(feature = "desktop")]
+                super::Transport::Network(_) => anyhow::bail!("Expected local server"),
+            };
+            let mut ipc = tokio::net::TcpStream::connect(local.address).await?;
+            write_message(&mut ipc, &json!({"token":local.token,"direct_call":true})).await?;
+            let (mut rx, mut tx) = ipc.split();
+            tokio::select! {
+                r=tokio::io::copy(&mut input,&mut tx)=>{r?;},
+                r=tokio::io::copy(&mut rx,&mut output)=>{r?;},
+            }
+            return Ok(());
+        }
         ensure!(
             method.starts_with("brazap/") || method == "ping",
             "Expected desktop RPC"

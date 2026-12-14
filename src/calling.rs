@@ -1,19 +1,22 @@
-//! Live calls share the same WhatsApp client as messages and MCP. Device workers
-//! are owned by the service; closing a dialog never abandons a live call.
+//! Live calls share the same WhatsApp client as messages and MCP. In remote
+//! mode only the desktop holding the call stream owns the device workers.
 use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
+#[cfg(feature = "desktop")]
+use whatsapp_rust::Client;
 use whatsapp_rust::{
-    Client,
     voip::{CallHandle, VideoUpgradeToken},
     wacore::types::call::{CallAction, IncomingCall},
 };
 
 use crate::{model::now, service::Service};
-#[cfg(feature = "desktop")]
 use whatsapp_rust::voip::{CallEvent, VideoState};
+mod direct;
+#[cfg(feature = "desktop")]
+pub(crate) use direct::desktop::DesktopCalls;
 
 #[cfg(feature = "desktop")]
 mod media;
@@ -73,6 +76,7 @@ struct Session {
 
 #[derive(Default)]
 pub struct Calls {
+    pub(crate) backend: Arc<direct::Backend>,
     session: Mutex<Option<Session>>,
     control: Mutex<()>,
 }
@@ -167,6 +171,7 @@ impl Service {
     }
 
     pub async fn start_call(self: &Arc<Self>, chat: String, video: bool) -> Result<LiveCall> {
+        ensure!(!self.config.server, "Use the desktop call channel");
         #[cfg(not(feature = "desktop"))]
         {
             let _ = (chat, video);
@@ -203,6 +208,7 @@ impl Service {
     }
 
     pub async fn answer_call(self: &Arc<Self>, id: String, video: bool) -> Result<()> {
+        ensure!(!self.config.server, "Use the desktop call channel");
         #[cfg(not(feature = "desktop"))]
         {
             let _ = (id, video);
@@ -240,6 +246,10 @@ impl Service {
     }
 
     pub async fn end_call(&self, id: &str) -> Result<()> {
+        self.end_session(id, false, None).await
+    }
+
+    async fn end_session(&self, id: &str, ringing_only: bool, error: Option<String>) -> Result<()> {
         let (handle, offer) = {
             let mut state = self.live_calls.session.lock().await;
             let session = state
@@ -249,6 +259,11 @@ impl Service {
             if session.view.ended() {
                 return Ok(());
             }
+            ensure!(
+                !ringing_only || session.view.phase == "ringing",
+                "Call is no longer ringing"
+            );
+            session.view.phase = "ending".into();
             session.view.outcome = Some(
                 if session.view.connected_at.is_some() {
                     "completed"
@@ -263,7 +278,7 @@ impl Service {
         };
         // Invalidate local work before awaiting network; late startup completion
         // must terminate its own handle instead of reviving the cancelled call.
-        self.finish_call(id, None).await;
+        self.finish_call(id, error).await;
         if let Some(handle) = handle {
             let result = handle.terminate().await;
             ensure!(
@@ -770,6 +785,11 @@ impl Service {
             self.archive.journal_live_call(&s.view).await?;
         }
         self.changed();
+        self.monitor_call(id, handle);
+        Ok(())
+    }
+
+    fn monitor_call(self: &Arc<Self>, id: &str, handle: Option<CallHandle>) {
         let weak = Arc::downgrade(self);
         let id = id.to_string();
         tokio::spawn(async move {
@@ -830,7 +850,9 @@ impl Service {
                                     log::warn!("Could not save connected call: {e}");
                                 }
                             }
-                            CallEvent::VideoKeyframeNeeded => {
+                            CallEvent::VideoKeyframeNeeded =>
+                            {
+                                #[cfg(feature = "desktop")]
                                 if let Some(v) = &s.video {
                                     v.keyframe();
                                 }
@@ -876,22 +898,31 @@ impl Service {
                             break;
                         }
                     }
-                    let fallback = s.view.camera && s.video.as_ref().is_some_and(|v| v.is_black());
-                    if s.view.camera_fallback != fallback {
-                        s.view.camera_fallback = fallback;
-                        service.changed();
-                    }
-                    if let (Some(video), Some(handle)) = (&s.video, &handle) {
-                        if video.needs_keyframe() {
-                            handle.request_peer_keyframe(
-                                whatsapp_rust::voip::KeyframeUrgency::Immediate,
-                            );
+                    #[cfg(feature = "desktop")]
+                    if !service.config.server {
+                        let fallback =
+                            s.view.camera && s.video.as_ref().is_some_and(|v| v.is_black());
+                        if s.view.camera_fallback != fallback {
+                            s.view.camera_fallback = fallback;
+                            service.changed();
+                        }
+                        if let (Some(video), Some(handle)) = (&s.video, &handle) {
+                            if video.needs_keyframe() {
+                                handle.request_peer_keyframe(
+                                    whatsapp_rust::voip::KeyframeUrgency::Immediate,
+                                );
+                            }
                         }
                     }
-                    s.audio
+                    #[cfg(feature = "desktop")]
+                    let failure = s
+                        .audio
                         .as_ref()
                         .and_then(|a| a.error())
-                        .or_else(|| s.video.as_ref().and_then(|v| v.error()))
+                        .or_else(|| s.video.as_ref().and_then(|v| v.error()));
+                    #[cfg(not(feature = "desktop"))]
+                    let failure: Option<String> = None;
+                    failure
                 };
                 if let Some(error) = failure {
                     service.finish_call(&id, Some(error)).await;
@@ -910,6 +941,5 @@ impl Service {
                 }
             }
         });
-        Ok(())
     }
 }

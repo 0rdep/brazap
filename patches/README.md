@@ -69,6 +69,10 @@ not add tests unless explicitly requested, as required by `AGENTS.md`.
 
 ## whatsapp-rust build patch
 
+For remote 1:1 calls the patch forwards `ClientBuilder`'s media backend
+injection through `BotBuilder` and exposes the existing `build_engine` so
+the desktop can use the same codec setup without a second WhatsApp client.
+
 `whatsapp-rust.patch` exposes an awaited callback for a full app-state
 snapshot recovered from the primary phone. Brazap uses it to commit recovered
 chat locks before declaring their state ready and resuming MCP event delivery.

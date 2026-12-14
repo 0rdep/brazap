@@ -69,7 +69,7 @@ pub(super) fn close(s: &mut State, _: &mut Tx) {
     if s.snapshot
         .live_call
         .as_ref()
-        .is_some_and(|call| !call.ended())
+        .is_some_and(|call| !call.ended() && call.phase != "elsewhere")
     {
         s.minimize_call();
     }

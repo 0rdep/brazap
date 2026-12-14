@@ -1,4 +1,5 @@
 {
+  "Call on another device": "Call on another device",
   "Connection mode": "Connection mode",
   "Local": "Local",
   "Remote server": "Remote server",
@@ -21,7 +22,6 @@
   "Device code": "Device code",
   "Approve device": "Approve device",
   "Cannot reach the Brazap server. Check the connection and try again.": "Cannot reach the Brazap server. Check the connection and try again.",
-  "Voice and video calls are unavailable in remote mode.": "Voice and video calls are unavailable in remote mode.",
   "Connect with OAuth. Approve only requests whose code matches the browser.": "Connect with OAuth. Approve only requests whose code matches the browser.",
   "Add this address to your agent’s MCP settings.": "Add this address to your agent’s MCP settings.",
   "Forward the MCP port over SSH on the agent's computer. Approve new agents here. Agents cannot use server file paths.": "Forward the MCP port over SSH on the agent's computer. Approve new agents here. Agents cannot use server file paths.",

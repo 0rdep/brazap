@@ -93,6 +93,13 @@ pub struct Instance {
 }
 
 impl Remote {
+    #[cfg(feature = "desktop")]
+    pub(crate) async fn call_channel(&self) -> Result<tokio::io::DuplexStream> {
+        let Transport::Network(client) = &self.0 else {
+            anyhow::bail!("Expected remote desktop")
+        };
+        tokio::time::timeout(Duration::from_secs(15), client.call_channel()).await?
+    }
     pub fn load(config: &Config) -> Result<Self> {
         #[cfg(feature = "desktop")]
         if let Some(host) = &config.connect {
@@ -306,6 +313,9 @@ async fn connection(stream: TcpStream, service: Arc<Service>, token: String) -> 
             envelope.get("mcp").is_none(),
             "The stdio bridge was removed. Connect to the MCP HTTP endpoint instead."
         );
+        if service.config.server && envelope["direct_call"] == true {
+            return service.serve_direct_call(stream).await;
+        }
         let request = envelope
             .get("message")
             .cloned()

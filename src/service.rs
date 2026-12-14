@@ -378,7 +378,13 @@ impl Service {
             cache.original_message_resolver = Some(Arc::new(crate::edits::SecretResolver {
                 archive: self.archive.clone(),
             }));
-            let built = Bot::builder()
+            let builder = Bot::builder();
+            let builder = if self.config.server {
+                builder.with_voip_media_backend_arc(self.live_calls.backend.clone())
+            } else {
+                builder
+            };
+            let built = builder
                 .with_device_props(props)
                 .with_cache_config(cache)
                 // Presence follows the window's focus (see `sync_presence`), not the connection.

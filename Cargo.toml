@@ -1,6 +1,6 @@
 [package]
 name = "brazap"
-version = "0.1.37-dev.1"
+version = "0.1.37-dev.2"
 edition = "2024"
 rust-version = "1.99.1"
 description = "A native WhatsApp desktop client with a local MCP interface"
@@ -13,7 +13,7 @@ memory-profiling = []
 # Parakeet from GGUF files).
 transcription = ["dep:transcribe-cpp", "dep:transcribe-cpp-sys", "dep:symphonia", "dep:opuscule"]
 media = ["dep:symphonia", "dep:opus", "dep:ogg", "dep:openh264", "dep:mp4", "dep:webp-animation", "dep:libwebp-sys2", "dep:fast_image_resize", "tokio/process"]
-desktop = ["media", "dep:rune", "dep:rune-kit", "dep:qrcode", "dep:windows", "dep:windows-core", "dep:opuscule", "dep:cpal", "dep:nokhwa", "dep:ringbuf"]
+desktop = ["media", "whatsapp-rust/voip", "dep:rune", "dep:rune-kit", "dep:qrcode", "dep:windows", "dep:windows-core", "dep:opuscule", "dep:cpal", "dep:nokhwa", "dep:ringbuf"]
 
 [dependencies]
 anyhow = "1"
@@ -63,7 +63,7 @@ transcribe-cpp = { version = "=0.4.1", optional = true }
 # crate builds transcribe.cpp 0.4.2), so the sys crate is pinned with them.
 transcribe-cpp-sys = { version = "=0.4.1", optional = true }
 ureq = "3.5"
-whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "b84f2af3d4029612a3c0cd45823bced1ee4614eb", features = ["voip"] }
+whatsapp-rust = { git = "https://github.com/oxidezap/whatsapp-rust", rev = "b84f2af3d4029612a3c0cd45823bced1ee4614eb", features = ["voip-control"] }
 rune = { git = "https://github.com/anomalyco/rune", rev = "698d8f1e058b4158dadcfe0a8534d49352c43f28", default-features = false, features = ["accessibility", "embedded-fonts", "native-file-dialog", "wayland-csd-frame", "x11"], optional = true }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "698d8f1e058b4158dadcfe0a8534d49352c43f28", optional = true }
 

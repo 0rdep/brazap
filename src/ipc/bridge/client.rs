@@ -23,6 +23,24 @@ struct Channel {
 }
 
 impl Client {
+    pub(crate) async fn call_channel(&self) -> Result<tokio::io::DuplexStream> {
+        let mut channel = self.connect(false).await?;
+        write_message(
+            &mut channel.output,
+            &json!({"method":"brazap/direct-call/1"}),
+        )
+        .await?;
+        let (pipe, mut socket) = tokio::io::duplex(32768);
+        tokio::spawn(async move {
+            let _ssh = channel.process;
+            let (mut read, mut write) = tokio::io::split(&mut socket);
+            tokio::select! {
+                _=tokio::io::copy(&mut read,&mut channel.output)=>{},
+                _=tokio::io::copy(&mut channel.input,&mut write)=>{},
+            }
+        });
+        Ok(pipe)
+    }
     pub(crate) fn new(host: &str, config: &Config) -> Result<Self> {
         Ok(Self {
             host: host.into(),
