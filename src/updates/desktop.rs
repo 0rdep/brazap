@@ -54,15 +54,8 @@ pub(crate) async fn follow(
             let result = tokio::task::spawn_blocking(move || {
                 let mut state = UpdateState::idle(channel);
                 state.status = "checking".into();
-                // A server version is only a hint. Download exclusively from
-                // our release feed and verify against its checksum manifest.
-                state.latest = target.latest;
-                if !state.newer_than(env!("CARGO_PKG_VERSION")) {
-                    state.latest = Some(target.current);
-                }
-                if !state.newer_than(env!("CARGO_PKG_VERSION")) {
-                    state.latest = None;
-                }
+                // A new server revision triggers a check. Only the desktop's
+                // own published package can populate its update offer.
                 send(state.clone());
                 match check(&config, channel, true, |progress| {
                     state = progress;

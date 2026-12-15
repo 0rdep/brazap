@@ -186,7 +186,7 @@ impl Client {
                 .await?
                 .context("Brazap connection closed")?;
             if let Some(error) = reply["error"].as_str() {
-                anyhow::bail!("{error}");
+                return Err(crate::ipc::RemoteRejection(error.into()).into());
             }
             if sync {
                 if let Some(length) = reply["zlib"].as_u64() {

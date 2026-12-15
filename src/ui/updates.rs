@@ -1,11 +1,72 @@
 use super::{Command, State, locale, view::*};
 use rune::{El, Icon, LiveRegion, LoopSpec, Tx, icon, row};
+use std::time::{Duration, Instant};
 
 const UPDATE: Icon = Icon {
     name: "install-update",
     view: 24.0,
     body: r#"<path d="M12 16V4m-4 4 4-4 4 4M5 15v5h14v-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+pub(super) struct Pending {
+    instance: String,
+    pub(super) version: String,
+    channel: crate::updates::UpdateChannel,
+    desktop: bool,
+    deadline: Instant,
+    refresh: Instant,
+}
+
+const UNCONFIRMED: &str =
+    "Could not confirm the server update. Check the connection and try again.";
+
+// Keep using the normal authenticated sync path. No extra socket or second
+// install request is necessary even if the restart cut off the response.
+pub(super) fn poll_server(s: &mut State, tx: &mut Tx) -> bool {
+    let Some(pending) = &mut s.updating_server else {
+        return false;
+    };
+    let now = Instant::now();
+    if now >= pending.deadline {
+        s.updating_server = None;
+        s.error = Some(UNCONFIRMED.into());
+        return true;
+    }
+    if now >= pending.refresh {
+        let _ = s.tx.send(Command::Refresh);
+        pending.refresh = now + Duration::from_secs(3);
+    }
+    tx.wake_after(pending.refresh.min(pending.deadline) - now);
+    false
+}
+
+pub(super) fn confirm_server(
+    s: &mut State,
+    snapshot: &crate::model::Snapshot,
+    tx: &mut Tx,
+) -> bool {
+    let Some(pending) = &s.updating_server else {
+        return false;
+    };
+    if snapshot
+        .server_instance
+        .as_ref()
+        .is_none_or(|id| id == &pending.instance)
+    {
+        return false;
+    }
+    let pending = s.updating_server.take().unwrap();
+    if Instant::now() >= pending.deadline
+        || snapshot.updates.current != pending.version
+        || snapshot.settings.update_channel != pending.channel
+        || snapshot.updates.channel != pending.channel
+    {
+        s.error = Some(UNCONFIRMED.into());
+    } else if pending.desktop {
+        install(s, tx, pending.channel, Some(&pending.version));
+    }
+    true
+}
 
 /// The dock below the scrolling sidebar list, visible only for a newer release.
 pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
@@ -36,8 +97,8 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
     let ready = local.is_some_and(|u| u.ready_for(env!("CARGO_PKG_VERSION")));
     let both = server_ready && ready && local.is_some_and(|u| u.latest == server.latest);
     let server_only =
-        server_ready && !both && local.is_none_or(|u| u.manual || u.status == "error");
-    let update = if server_only || (local.is_none() && server_new) {
+        server_ready && !both && (ready || local.is_none_or(|u| u.manual || u.status == "error"));
+    let update = if s.updating_server.is_some() || server_only || (local.is_none() && server_new) {
         server
     } else if remote && local.is_none() && server.server_ready.is_none() {
         // Older servers have no install method. Use the local release
@@ -55,7 +116,7 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
         } else {
             update.manual && !ready
         };
-    let downloading = s.updating_server
+    let downloading = s.updating_server.is_some()
         || waiting_for_server
         || waiting_for_desktop
         || (!install_server
@@ -76,7 +137,7 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
     } else {
         "Retry update"
     };
-    let status = locale::tr(if s.updating_server {
+    let status = locale::tr(if s.updating_server.is_some() {
         "Restarting server…"
     } else if downloading {
         "Downloading update…"
@@ -128,7 +189,11 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
         .role("button")
         .press_on_return()
         .label(locale::tr(action))
-        .help(if install_server {
+        .help(if both {
+            locale::tr(
+                "Brazap will restart this device’s app after it reconnects to the updated server.",
+            )
+        } else if install_server {
             locale::tr(
                 "The server will restart. Other devices will reconnect and offer the update.",
             )
@@ -154,11 +219,31 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
         );
     if install_server {
         let version = server.latest.clone()?;
-        button = button.on_press(move |s: &mut State| {
-            if !s.updating_server {
-                s.updating_server =
-                    s.tx.send(Command::UpdateServer(version.clone(), both))
-                        .is_ok();
+        let instance = s.snapshot.server_instance.clone()?;
+        button = button.on_press_tx(move |s: &mut State, tx| {
+            if s.updating_server.is_none()
+                && s.tx.send(Command::UpdateServer(version.clone())).is_ok()
+            {
+                let now = Instant::now();
+                if matches!(
+                    s.error.as_deref(),
+                    Some(
+                        UNCONFIRMED
+                            | super::SSH_LOAD_ERROR
+                            | "Could not update the server. Try again."
+                    )
+                ) {
+                    s.error = None;
+                }
+                s.updating_server = Some(Pending {
+                    instance: instance.clone(),
+                    version: version.clone(),
+                    channel,
+                    desktop: both,
+                    deadline: now + Duration::from_secs(120),
+                    refresh: now + Duration::from_secs(2),
+                });
+                tx.wake_after(Duration::from_secs(2));
             }
         });
     } else if ready {
@@ -187,7 +272,16 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
 }
 
 pub(super) fn restart(s: &mut State, tx: &mut Tx) {
-    match crate::updates::install(&s.config, s.snapshot.settings.update_channel) {
+    install(s, tx, s.snapshot.settings.update_channel, None);
+}
+
+fn install(
+    s: &mut State,
+    tx: &mut Tx,
+    channel: crate::updates::UpdateChannel,
+    expected: Option<&str>,
+) {
+    match crate::updates::install(&s.config, channel, expected) {
         Ok(()) => tx.quit(),
         Err(error) => {
             log::warn!("Could not install update: {error:#}");

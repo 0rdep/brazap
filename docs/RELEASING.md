@@ -19,9 +19,12 @@ Release binaries and update metadata live in the public
 
 The [Release workflow](../.github/workflows/release.yml) builds Windows x64,
 Linux x64 and macOS ARM64, then packages each build with the scripts
-below. Publishing waits for all three builds and uploads their executables,
-installers, packages, update archives, license notices and `checksums.sha256`
-together.
+below. Each [platform workflow](../.github/workflows/release-platform.yml)
+runs its own publisher on Ubuntu after packaging. The first successful platform
+opens the release. Other platforms join the same tag as they finish. Only the
+publish jobs queue behind each other. A slow or failed build leaves the other
+platforms available. Re-run failed jobs on the same commit to finish a release.
+The repository must allow adding assets to published releases.
 A tag/package mismatch fails before building. Pre-release tags produce GitHub
 pre-releases and do not replace the latest stable release.
 
@@ -34,7 +37,7 @@ cache from the previous `main` build instead of compiling every dependency again
 
 Bump the dev version and lockfile, add matching release notes and push to
 `dev`. Run the Release workflow on that branch. Omit the input for a build
-only, or set the exact dev tag to publish after all three jobs succeed:
+only, or set the exact dev tag to start publishing as builds finish:
 
 ```sh
 gh workflow run release.yml --ref dev
@@ -148,9 +151,13 @@ Keep these names aligned with `src/updates.rs`:
 | `aarch64-apple-darwin` | `brazap-macos-aarch64.dmg` | `brazap-macos-aarch64.app.zip` (app), `brazap-macos-aarch64` (standalone) |
 
 Releases up to v0.1.21 only know the standalone executable names, so keep
-publishing them. `checksums.sha256` uses the standard `sha256sum` format, with
-one entry for each `brazap-*` asset. Do not rename or replace a published
-version's assets; publish a new version instead.
+publishing them. [The publisher](../scripts/publish-platform.py) verifies
+GitHub's SHA-256 digests against the local packages. It uploads
+`checksums-<platform>.sha256` last for each platform. Clients wait for this
+file and the correct package for their installation. The publisher rebuilds
+`checksums.sha256` from all completed platforms for older clients. Both use
+standard `sha256sum` format. Only the combined index changes. Never replace
+a published binary or platform manifest. Publish a new version for corrections.
 
 ## Update behavior
 

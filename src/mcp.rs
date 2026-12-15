@@ -1244,6 +1244,8 @@ pub async fn handle(
                 .and_then(|asset| Ok(serde_json::to_value(asset)?)),
             Err(error) => Err(error.into()),
         },
+        "brazap/delivery_status" => service.delivery_status(params).await,
+        "brazap/deliver" => service.deliver(params).await,
         "brazap/call" => match text_arg(&params, "name") {
             Ok(name) => {
                 call(

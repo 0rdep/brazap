@@ -121,6 +121,8 @@ pub struct Service {
     pub(crate) client: RwLock<Option<Arc<Client>>>,
     revision: tokio::sync::watch::Sender<u64>,
     status_timer: std::sync::Mutex<Option<(i64, tokio::task::JoinHandle<()>)>>,
+    pub(crate) delivery_session: RwLock<String>,
+    pub(crate) delivery_wake: Arc<Notify>,
     server_instance: Option<String>,
     pub(crate) restart: Notify,
     phone: Mutex<Option<String>>,
@@ -195,6 +197,8 @@ impl Service {
             tokio::task::spawn_blocking(move || crate::updates::restored(&config, channel)).await?
         };
         Ok(Arc::new(Self {
+            delivery_session: RwLock::new(crate::delivery::session(&archive, has_session).await?),
+            delivery_wake: Default::default(),
             devices: crate::ipc::devices::Devices::load(&archive, config.server).await?,
             live_calls: Default::default(),
             read_slots: Semaphore::new(2),
@@ -329,6 +333,7 @@ impl Service {
         if !self.config.demo || std::env::var("BRAZAP_DEMO_UPDATE").as_deref() == Ok("check") {
             self.spawn_update_checker();
         }
+        self.resume_delivery();
         self.spawn_transcriber();
         if self.config.demo {
             while !self.stopping.load(Ordering::Relaxed) {
@@ -711,6 +716,7 @@ impl Service {
 
     async fn reset_unlinked_session(&self) -> Result<()> {
         self.connection.write().await.has_session = false;
+        self.rotate_delivery_session().await?;
         self.archive.clear_read_sync().await?;
         self.chat_locks_ready.store(false, Ordering::Release);
         let _sticker_sync = self.sticker_sync_lock.lock().await;
@@ -907,6 +913,7 @@ impl Service {
                                 result => log::debug!("Phone contact snapshot not ready: {result:?}"),
                             }
                         }
+                        service.delivery_wake.notify_one();
                         service.flush_read_sync().await;
                         let stickers = service.clone();
                         tokio::spawn(async move { stickers.flush_sticker_sync().await });
@@ -1618,6 +1625,7 @@ impl Service {
             return Ok(None);
         }
         Ok(Some(Snapshot {
+            delivery_scope: self.delivery_scope().await,
             chats,
             connection,
             settings: self.settings.read().await.clone(),
@@ -1681,12 +1689,14 @@ impl Service {
         let statuses = self.archive.statuses().await?;
         self.schedule_status_expiry(statuses.first());
         Ok(Snapshot {
+            offline: false,
             statuses,
             updates,
             connection: self.connection.read().await.clone(),
             chats,
             messages,
             selected_chat,
+            delivery_scope: self.delivery_scope().await,
             server_instance: self.server_instance.clone(),
             revision,
             calls: self.archive.calls().await?,
@@ -2642,6 +2652,14 @@ impl Service {
         }
         if self.archive.store_message_batch(rows, true).await? {
             self.mcp_events_changed.notify_waiters();
+        }
+        for inbound in batch {
+            if !inbound.info.source.is_group && self.is_fresh_incoming(&inbound.info) {
+                self.presence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .received(&inbound.info.source.sender);
+            }
         }
         Ok(())
     }

@@ -583,6 +583,47 @@ fn connection_status(s: &State) -> Option<El> {
     let queued = offline
         .map(|backlog| backlog.messages)
         .filter(|&count| count > 0);
+    let pending = s.queued.len();
+    if s.offline || pending > 0 {
+        let disconnected = s.offline || connection.phase != crate::model::Phase::Connected;
+        let caption = if pending == 0 {
+            locale::tr("Offline · Reconnecting…")
+        } else {
+            locale::format(
+                if disconnected {
+                    "Offline · Pending: {count}"
+                } else {
+                    "Sending · Pending: {count}"
+                },
+                &[("count", pending.to_string())],
+            )
+        };
+        let mut glyph = icon(&SYNC, 14.0).color(MINT);
+        if !disconnected {
+            glyph = glyph.looping(rune::LoopSpec::rotation(1.6).fps(24.0));
+        }
+        return Some(
+            row()
+                .key("outbox-status")
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(9.0)
+                .fill(MINT.alpha(0.07))
+                .role("button")
+                .press_on_return()
+                .label(&caption)
+                .help(locale::tr("Try again"))
+                .cursor(rune::Cursor::Pointer)
+                .on_press(|s: &mut State| {
+                    let _ = s.tx.send(super::Command::Refresh);
+                })
+                .child(glyph)
+                .child(label(caption, 12.0, INK).min_w(0.0).grow(1.0).wrap()),
+        );
+    }
     let status = if !connection.syncing {
         match connection.phase {
             crate::model::Phase::Reconnecting => locale::tr("Reconnecting to WhatsApp…"),

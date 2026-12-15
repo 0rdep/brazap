@@ -10,7 +10,7 @@ use rune::{
 use rune_kit::glyphs;
 
 use super::{Command, Section, State, locale, view::*};
-use crate::model::{Member, Message, Phase};
+use crate::model::{Member, Message};
 
 const MAX_FILES: usize = 20;
 /// Videos up to this size are read to draw a poster before sending.
@@ -89,6 +89,7 @@ impl Panel {
 }
 
 pub(super) struct Upload {
+    pub preview: Message,
     pub id: String,
     pub path: String,
     pub kind: String,
@@ -467,14 +468,19 @@ impl State {
     }
 
     pub(super) fn send_attachments(&mut self, tx: &mut Tx) {
+        if !self.can_compose() {
+            return;
+        }
+        if self.attachments.as_ref().is_some_and(|p| p.view_once)
+            && (self.offline || self.snapshot.connection.phase != crate::model::Phase::Connected)
+        {
+            self.error = Some("View-once media requires a connection.".into());
+            return;
+        }
         let Some(panel) = &mut self.attachments else {
             return;
         };
-        if self.busy
-            || self.snapshot.connection.phase != Phase::Connected
-            || panel.items.is_empty()
-            || panel.items.iter().any(|i| i.prepared.is_none())
-        {
+        if self.busy || panel.items.is_empty() || panel.items.iter().any(|i| i.prepared.is_none()) {
             return;
         }
         if let Some(item) = panel
@@ -487,8 +493,8 @@ impl State {
         }
         let panel = self.attachments.take().unwrap();
         let view_once = panel.view_once && panel.view_once_allowed();
-        let album = panel.album().then(crate::outbox::new_id);
-        let batch = crate::outbox::new_id();
+        let album = panel.album().then(crate::outbox::desktop_id);
+        let batch = crate::outbox::desktop_id();
         let timestamp = crate::model::now();
         // Keep the draft until the service accepts each item. Nothing is written
         // to SQLite from here: the source files stay in their prepared temp paths.
@@ -550,8 +556,9 @@ impl State {
                 self.images.insert(key.clone(), image);
                 self.image_order.push_back(key);
             }
-            messages.push((message, target.clone()));
+            messages.push((message.clone(), target.clone()));
             uploads.push(Upload {
+                preview: message,
                 id,
                 path: prepared.path.to_string_lossy().into_owned(),
                 kind: prepared.kind.into(),
@@ -577,8 +584,7 @@ impl State {
         self.trim_images();
         self.show_pending(messages, tx);
         if self
-            .tx
-            .send(Command::SendAttachments(
+            .dispatch(Command::SendAttachments(
                 sending.panel.chat.clone(),
                 album,
                 timestamp,
@@ -981,7 +987,7 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
     let ready = !s.busy
         && !panel.items.is_empty()
         && panel.items.iter().all(|i| i.prepared.is_some())
-        && s.snapshot.connection.phase == Phase::Connected;
+        && s.can_compose();
     let view_once_allowed = panel.view_once_allowed();
     let view_once = panel.view_once && view_once_allowed;
     let status = if view_once {

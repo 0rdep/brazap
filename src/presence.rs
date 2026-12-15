@@ -40,6 +40,11 @@ impl Watch {
             false
         }
     }
+    pub(crate) fn received(&mut self, jid: &whatsapp_rust::Jid) {
+        if self.matches(jid) {
+            self.activity = None;
+        }
+    }
     fn matches(&self, jid: &whatsapp_rust::Jid) -> bool {
         let jid = jid.to_non_ad().to_string();
         self.chat

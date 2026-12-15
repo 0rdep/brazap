@@ -10,6 +10,7 @@ pub(crate) mod chat_sync_policy;
 pub mod compaction;
 pub mod config;
 pub mod content;
+mod delivery;
 pub(crate) mod demo;
 pub mod diagnostics;
 pub(crate) mod edits;

@@ -24,6 +24,21 @@ pub(crate) fn new_id() -> String {
     whatsapp_rust::wacore::request::RequestUtils::message_id_at(None, now() as u64)
 }
 
+/// Same-second ties are sorted by ID in both SQLite and the timeline.
+/// Reserve the last byte for an attachment's position within an album.
+#[cfg(feature = "desktop")]
+pub(crate) fn desktop_id() -> String {
+    static BATCH: std::sync::Mutex<(i64, String, u16)> =
+        std::sync::Mutex::new((0, String::new(), 0));
+    let mut batch = BATCH.lock().unwrap_or_else(|e| e.into_inner());
+    let second = now();
+    if batch.0 != second || batch.1.is_empty() || batch.2 >= 255 {
+        *batch = (second, new_id(), 0);
+    }
+    batch.2 += 1;
+    format!("{}{:02X}00", &batch.1[..batch.1.len() - 4], batch.2)
+}
+
 /// The identity assigned at Send, before the desktop calls the service.
 #[derive(serde::Deserialize)]
 pub(crate) struct SendIdentity {

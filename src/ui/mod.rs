@@ -17,6 +17,7 @@ mod locale;
 mod mcp;
 mod media;
 mod mentions;
+mod offline;
 mod phone;
 mod picker;
 mod preferences;
@@ -75,6 +76,8 @@ struct UiWake {
 }
 
 enum Command {
+    Durable(String, Box<Command>),
+    Revise(String, Option<String>),
     Deselect,
     ManageChat(u64, String, chat_actions::Change),
     /// A sticker from the picker for a chat: its upload runs beside other work.
@@ -92,7 +95,7 @@ enum Command {
     NextAudio(u64, Message),
     Refresh,
     Update,
-    UpdateServer(String, bool),
+    UpdateServer(String),
     Call(&'static str, Value),
     Search(search::Request),
     Members(String),
@@ -130,7 +133,7 @@ enum Command {
     /// Whether the window is on screen; hidden windows refresh less often.
     Visible(bool),
     Tool(&'static str, Value),
-    Send(Message, Option<MessageCursor>),
+    Send(Message, Option<MessageCursor>, bool),
     /// Edit one of your messages: the message as shown before and its new text.
     Edit(Message, String),
     Forward(String, String, Vec<MessageCursor>),
@@ -145,6 +148,8 @@ enum Command {
     Newer(String, MessageCursor, u64),
 }
 enum Event {
+    Queued(Vec<(offline::Job, bool)>),
+    Cancelled(String),
     LinkDevice(String, bool),
     /// A reaction's send finished: its message and the outcome.
     Reacted((String, String), Result<(), String>),
@@ -167,8 +172,8 @@ enum Event {
     Conversation(String, u64, Result<MessagePage, String>),
     SnapshotFailed(String),
     Update(Result<crate::updates::UpdateState, String>),
+    ServerUpdateRejected(String),
     DesktopUpdate(crate::updates::UpdateState),
-    ServerUpdate(Result<(), String>, bool),
     Search(search::Request, Result<SearchResults, String>),
     Members(String, Result<Vec<crate::model::Member>, String>),
     Stickers(bool, Result<picker::Catalog, String>),
@@ -228,7 +233,7 @@ pub(super) struct State {
     config: Config,
     preferences: preferences::Panel,
     desktop_update: Option<crate::updates::UpdateState>,
-    updating_server: bool,
+    updating_server: Option<updates::Pending>,
     mcp: mcp::Panel,
     picker: picker::Panel,
     contact: Option<Message>,
@@ -307,6 +312,8 @@ pub(super) struct State {
     pending_sends: HashMap<String, (Message, Option<MessageCursor>)>,
     /// Your reactions shown before a snapshot carries them, by chat and message id.
     pending_reactions: HashMap<(String, String), (String, std::time::Instant)>,
+    queued_reactions: HashSet<(String, String)>,
+    queued_edits: HashMap<(String, String), String>,
     /// Each group's members for `@` mentions, asked for once per session.
     members: HashMap<String, Vec<crate::model::Member>>,
     members_pending: HashSet<String>,
@@ -358,6 +365,8 @@ pub(super) struct State {
     scroll_thumb: rune::Live<[f32; 4]>,
     scroll_metrics: rune::Live<[f32; 2]>,
     busy: bool,
+    queued: HashMap<String, bool>,
+    offline: bool,
     authenticated: bool,
     focused: bool,
     /// The modifiers held down now, refreshed by `App::on_modifiers` wherever focus is and
@@ -474,7 +483,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         config: ui_config,
         preferences: Default::default(),
         desktop_update: None,
-        updating_server: false,
+        updating_server: None,
         mcp: Default::default(),
         picker: Default::default(),
         contact: None,
@@ -547,6 +556,8 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         drafts: HashMap::new(),
         pending_sends: HashMap::new(),
         pending_reactions: HashMap::new(),
+        queued_reactions: HashSet::new(),
+        queued_edits: HashMap::new(),
         members: HashMap::new(),
         members_pending: HashSet::new(),
         mention_index: 0,
@@ -584,6 +595,8 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         scroll_thumb: rune::Live::new([0.0; 4]),
         scroll_metrics: rune::Live::new([0.0; 2]),
         busy: false,
+        queued: Default::default(),
+        offline: false,
         authenticated: false,
         focused: true,
         held_mods: rune::Mods::default(),
@@ -609,6 +622,11 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         qr_payload: None,
         wake,
     };
+    if state.config.connect.is_some()
+        && let Ok(Some(local)) = crate::settings::DesktopSettings::load(&state.config)
+    {
+        local.overlay(&mut state.preferences.value);
+    }
     let spec = AppSpec {
         fonts: fonts::registered(),
         families: (
@@ -766,6 +784,10 @@ fn emit(sender: &mpsc::Sender<Event>, wake: &Arc<std::sync::Mutex<UiWake>>, even
     }
 }
 
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((1u64 << failures.saturating_sub(1).min(4)).min(15))
+}
+
 async fn worker(
     config: Config,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -774,32 +796,26 @@ async fn worker(
     initial_chat: Option<String>,
     ready: Arc<tokio::sync::Notify>,
 ) {
-    let device_id = if config
+    let wss = config
         .connect
         .as_deref()
-        .is_some_and(|host| host.starts_with("wss://"))
-    {
-        match ipc::devices::local_id(&config) {
-            Ok(id) => Some(id),
+        .is_some_and(|host| host.starts_with("wss://"));
+    let (instance, device_id) = loop {
+        let open = async {
+            let id = wss.then(|| ipc::devices::local_id(&config)).transpose()?;
+            let instance = ipc::open_or_connect(config.clone(), Some(ready.clone())).await?;
+            Ok::<_, anyhow::Error>((instance, id))
+        };
+        match open.await {
+            Ok(pair) => break pair,
             Err(error) => {
-                log::warn!("Cannot store device credential: {error}");
-                emit(&events, &wake, Event::SnapshotFailed(SSH_LOAD_ERROR.into()));
-                return;
-            }
-        }
-    } else {
-        None
-    };
-    let instance = loop {
-        match ipc::open_or_connect(config.clone(), Some(ready.clone())).await {
-            Ok(instance) => break instance,
-            Err(error) => {
-                log::warn!("Could not start the local service: {error:#}");
-                emit(
-                    &events,
-                    &wake,
-                    Event::SnapshotFailed("Could not start the local service. Try again.".into()),
-                );
+                log::warn!("Could not open service: {error:#}");
+                let message = if wss {
+                    "Could not read or save this device’s key. Check folder permissions and try again."
+                } else {
+                    "Could not start the local service. Try again."
+                };
+                emit(&events, &wake, Event::SnapshotFailed(message.into()));
                 loop {
                     match commands.recv().await {
                         Some(Command::Refresh) => break,
@@ -811,39 +827,32 @@ async fn worker(
         }
     };
     let remote = instance.remote.clone();
-    // Reuse the authenticated channel for the change subscription. A network
-    // failure is not a rejection of the device credential.
-    if let Some(id) = device_id {
-        let mut attempted = false;
-        loop {
-            match tokio::time::timeout(Duration::from_secs(15), remote.request("ping", json!({})))
-                .await
-            {
-                Ok(Ok(_)) => break,
-                Ok(Err(error)) if error.is::<ipc::devices::NotLinked>() => {
-                    emit(&events, &wake, Event::LinkDevice(id.clone(), attempted));
-                }
-                _ => emit(&events, &wake, Event::SnapshotFailed(SSH_LOAD_ERROR.into())),
-            }
-            loop {
-                match commands.recv().await {
-                    Some(Command::LinkDevice(code)) => {
-                        attempted = true;
-                        if !code.is_empty() {
-                            let _ = ipc::devices::pair(&config, &code).await;
-                        }
-                        break;
-                    }
-                    Some(Command::Refresh) => break,
-                    Some(_) => {}
-                    None => return,
-                }
-            }
+    let mut queue = match offline::Queue::open(&config, events.clone(), wake.clone()) {
+        Ok(q) => Some(q),
+        Err(e) => {
+            log::warn!("Offline queue unavailable: {e:#}");
+            None
         }
-    }
+    };
+    let mut deliveries = tokio::task::JoinSet::new();
+    let mut denied = false;
+    let mut attempted = false;
+    let mut retry_queue = tokio::time::interval(Duration::from_secs(1));
+    retry_queue.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     if let Some(service) = &instance.owned {
         match service.desktop_bootstrap().await {
-            Ok(Some(snapshot)) => emit(&events, &wake, Event::Snapshot(snapshot, Instant::now())),
+            Ok(Some(mut snapshot)) => {
+                if let Some(q) = queue.as_mut() {
+                    if let Err(e) = q.observe(&snapshot) {
+                        log::warn!("Offline storage: {e:#}");
+                        snapshot.delivery_scope = None;
+                    }
+                    q.connected = false;
+                } else {
+                    snapshot.delivery_scope = None;
+                }
+                emit(&events, &wake, Event::Snapshot(snapshot, Instant::now()))
+            }
             Ok(None) => {}
             Err(error) => log::debug!("Could not read the initial chat list: {error:#}"),
         }
@@ -918,7 +927,7 @@ async fn worker(
         u64,
         Option<String>,
         Instant,
-        Result<Option<Snapshot>, String>,
+        Result<Option<Snapshot>, anyhow::Error>,
     )>();
     let mut snapshot_generation = 0u64;
     let mut snapshot_pending = false;
@@ -934,7 +943,18 @@ async fn worker(
     let frames_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         tokio::select! {
-            Some(())=changes.recv(),if network=>{
+            _=retry_queue.tick(),if queue.as_ref().is_some_and(|q|q.pending && q.connected && q.online)=>{
+                if let Some(q)=queue.as_mut() && let Err(e)=q.start(&remote,&mut deliveries) {log::warn!("Delivery: {e:#}");}
+            }
+            Some(result)=deliveries.join_next(),if !deliveries.is_empty()=>{
+                if let Ok((scope,job,outcome))=result && let Some(q)=queue.as_mut(){
+                    if let Err(e)=q.finish(scope,job,outcome){log::warn!("Delivery result: {e:#}");}
+                    if let Err(e)=q.start(&remote,&mut deliveries){log::warn!("Delivery: {e:#}");}
+                    force_refresh=true;
+                    interval.reset_immediately();
+                }
+            }
+            Some(())=changes.recv(),if network && !denied=>{
                 if snapshot_pending { refresh_again=true; } else { interval.reset_immediately(); }
             }
             command=commands.recv()=>{
@@ -943,7 +963,24 @@ async fn worker(
                     force_refresh|=!network || matches!(&command,Some(Command::Refresh));
                 }
                 match command {
-                    Some(Command::LinkDevice(_))=>continue,
+                    Some(Command::LinkDevice(code))=>{
+                        attempted=true;
+                        if !code.is_empty(){let _=ipc::devices::pair(&config,&code).await;}
+                        denied=false;force_refresh=true;snapshot_retry_at=None;interval.reset_immediately();continue;
+                    }
+                    Some(Command::Durable(scope,command))=>{
+                        if let Some(q)=queue.as_mut(){
+                            if let Err(e)=q.accept(scope,*command).await { log::warn!("Queue: {e:#}");}
+                            if let Err(e)=q.start(&remote,&mut deliveries){log::warn!("Delivery: {e:#}");}
+                        }
+                        continue;
+                    }
+                    Some(Command::Revise(id,text))=>{
+                        if let Some(q)=queue.as_mut() && q.revise(id,text).is_err(){
+                            emit(&events,&wake,Event::Done(Err("This message is already being sent.".into())));
+                        }
+                        continue;
+                    }
                     Some(Command::Deselect)=>{
                         selected=None;viewing=None;snapshot_generation=snapshot_generation.wrapping_add(1);
                         snapshot_retry_at=None;interval.reset_immediately();continue;
@@ -1025,12 +1062,22 @@ async fn worker(
                         interval.reset_immediately();
                         continue;
                     }
-                    Some(Command::UpdateServer(version,desktop))=>{
+                    Some(Command::UpdateServer(version))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let result=remote.request("brazap/updates/install",json!({"version":version})).await
-                                .and_then(|v| {anyhow::ensure!(v["restarting"] == true, "Update refused"); Ok(())}).map_err(|e|format!("{e:#}"));
-                            emit(&events,&wake,Event::ServerUpdate(result,desktop));
+                            // The connection may drop before the acknowledgement. Never replay
+                            // the install request. Only a fresh sync can confirm success.
+                            let request=remote.request("brazap/updates/install",json!({"version":version}));
+                            match tokio::time::timeout(Duration::from_secs(60),request).await {
+                                Ok(Ok(value)) if value["restarting"] == true => return,
+                                Ok(Err(error)) if !error.is::<ipc::RemoteRejection>() => {
+                                    log::warn!("Lost server update response: {error:#}");
+                                    return;
+                                }
+                                Err(_) => return,
+                                response => log::warn!("Server refused update: {response:?}"),
+                            }
+                            emit(&events,&wake,Event::ServerUpdateRejected(version));
                         });continue;
                     }
                     Some(Command::Update)=>{
@@ -1265,6 +1312,7 @@ async fn worker(
                     }
                     Some(Command::Preferences(action,args))=>{
                         if action=="logout" {
+                            if let Some(q)=queue.as_mut(){let _=q.clear();}
                             local_snapshot=None;
                             snapshot_generation=snapshot_generation.wrapping_add(1);
                             selected=None;
@@ -1302,6 +1350,11 @@ async fn worker(
                     Some(Command::Select(chat,generation))=>{
                         selected=Some(chat.clone());
                         snapshot_retry_at=None;
+                        if network && let Some(q)=queue.as_mut() && !q.online
+                            && let Ok(Some(snapshot))=q.cached(Some(&chat)){
+                            emit(&events,&wake,Event::Snapshot(snapshot,Instant::now()));
+                            interval.reset_immediately();continue;
+                        }
                         let reader=remote.clone();let loaded=events.clone();let ready=wake.clone();let requested=chat.clone();
                         assets.spawn(async move {
                             let result=reader.call("read_messages",json!({"chat":requested,"limit":crate::history::CHAT_PAGE_SIZE})).await
@@ -1332,7 +1385,7 @@ async fn worker(
                             emit(&events,&wake,Event::Done(result));
                         });continue;
                     }
-                    Some(Command::Send(message,reply))=>{
+                    Some(Command::Send(message,reply,_))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
                             let result=remote.call("send_message",json!({"chat":message.chat,"text":message.text,"reply_to":reply,"message_id":message.id,"timestamp":message.timestamp,"mentions":message.mentions.iter().map(|m|m.jid.as_str()).collect::<Vec<_>>(),"mention_everyone":message.mentions_everyone})).await
@@ -1401,6 +1454,9 @@ async fn worker(
                 match result {
                     Ok(None)=>continue,
                     Ok(Some(mut snapshot))=>{
+                        if let Some(q)=queue.as_mut() {
+                            if let Err(e)=q.observe(&snapshot){ log::warn!("Offline storage: {e:#}"); q.online=false; snapshot.delivery_scope=None; }
+                        }else{snapshot.delivery_scope=None;}
                         if follow_updates {
                             crate::updates::desktop::Target::observe(&update_target,&snapshot,snapshot_failures>0);
                         }
@@ -1422,14 +1478,27 @@ async fn worker(
                         emit(&events,&wake,Event::Snapshot(snapshot,started));
                     },
                     Err(error)=>{
+                        if let Some(q)=queue.as_mut(){q.online=false;}
+                        if error.is::<ipc::devices::NotLinked>() && let Some(id)=device_id.as_ref(){
+                            if let Some(q)=queue.as_mut(){let _=q.clear();}
+                            selected=None;viewing=None;denied=true;
+                            emit(&events,&wake,Event::LinkDevice(id.clone(),attempted));
+                            continue;
+                        }
+                        if network && !snapshot_loaded && let Some(q)=queue.as_mut()
+                            && let Ok(Some(snapshot))=q.cached(selected.as_deref()){
+                            snapshot_loaded=true;
+                            emit(&events,&wake,Event::Snapshot(snapshot,started));
+                            let _=q.report();
+                        }
                         log::warn!("Could not load snapshot: {error}");
                         snapshot_failures=snapshot_failures.saturating_add(1);
                         // A request spanning suspend can expire as soon as the
                         // machine wakes. Keep the cached conversation and give
                         // a fresh request a chance before showing an error.
-                        let delay=if snapshot_failures==1 {1} else {10};
-                        snapshot_retry_at=Some(tokio::time::Instant::now()+Duration::from_secs(delay));
-                        if network {interval.reset_after(Duration::from_secs(delay));}
+                        let delay=retry_delay(snapshot_failures);
+                        snapshot_retry_at=Some(tokio::time::Instant::now()+delay);
+                        if network {interval.reset_after(delay);}
                         if !snapshot_loaded || snapshot_failures>1 {
                             let message = if config.connect.is_some() { SSH_LOAD_ERROR } else { SNAPSHOT_LOAD_ERROR };
                             emit(&events,&wake,Event::SnapshotFailed(message.into()));
@@ -1478,7 +1547,7 @@ async fn worker(
                     in_flight.store(false,Ordering::Release);
                 });
             },
-            _=interval.tick()=>{
+            _=interval.tick(),if !denied=>{
                 // Hidden in the tray or minimized: the heartbeat keeps its 700 ms
                 // pace (the service's activation lease is five seconds), while
                 // we check for a new snapshot about every 3.5 seconds.
@@ -1520,8 +1589,8 @@ async fn worker(
                             Ok::<Option<Snapshot>,anyhow::Error>(serde_json::from_value(value["snapshot"].take())?)
                         };
                         let result=match tokio::time::timeout(Duration::from_secs(18),fetch).await{
-                            Ok(result)=>result.map_err(|e|format!("{e:#}")),
-                            Err(error)=>Err(error.to_string()),
+                            Ok(result)=>result,
+                            Err(error)=>Err(error.into()),
                         };
                         let _=done.send((generation,requested,started,result));
                         return;
@@ -1544,8 +1613,8 @@ async fn worker(
                         }
                     };
                     let result=match tokio::time::timeout(Duration::from_secs(15),fetch).await {
-                        Ok(result)=>result.map(Some).map_err(|error|format!("{error:#}")),
-                        Err(error)=>Err(error.to_string()),
+                        Ok(result)=>result.map(Some),
+                        Err(error)=>Err(error.into()),
                     };
                     let _=done.send((generation,requested,started,result));
                 });
@@ -1615,7 +1684,7 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     );
     MESSAGE_COUNT.store(state.timeline.len(), Relaxed);
     crate::diagnostics::IMAGE_TEXTURES.set(IMAGE_BYTES.load(Relaxed) as usize);
-    let mut changed = false;
+    let mut changed = updates::poll_server(state, tx);
     while let Ok(event) = state.rx.try_recv() {
         match event {
             Event::MediaCopied(generation, result) => {
@@ -1742,7 +1811,20 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                     changed = true;
                 }
             }
+            Event::Queued(jobs) => {
+                state.queued(jobs);
+                changed = true;
+            }
+            Event::Cancelled(id) => {
+                state.drop_local_send(&id);
+                changed = true;
+            }
             Event::LinkDevice(id, failed) => {
+                state.authenticated = false;
+                state.offline = false;
+                state.snapshot = Snapshot::default();
+                state.selected = None;
+                state.clear_delivery_state();
                 state.sync_id = Some(id);
                 state.linking = false;
                 state.startup_error = failed
@@ -1751,12 +1833,35 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             }
             Event::SnapshotFailed(error) => {
                 state.linking = false;
+                if state.authenticated
+                    && error == SSH_LOAD_ERROR
+                    && state.snapshot.delivery_scope.is_some()
+                {
+                    state.offline = true;
+                    changed = true;
+                    continue;
+                }
+                if state.updating_server.is_some() && error == SSH_LOAD_ERROR {
+                    continue;
+                }
                 if state.authenticated || state.qr.is_some() {
                     state.error = Some(error);
                 } else {
                     state.startup_error = Some(error);
                 }
                 changed = true;
+            }
+            Event::ServerUpdateRejected(version) => {
+                if state
+                    .updating_server
+                    .as_ref()
+                    .is_some_and(|p| p.version == version)
+                {
+                    state.updating_server = None;
+                    state.error = Some("Could not update the server. Try again.".into());
+                    let _ = state.tx.send(Command::Refresh);
+                    changed = true;
+                }
             }
             Event::DesktopUpdate(update) => {
                 if update.channel == state.snapshot.settings.update_channel {
@@ -1776,18 +1881,6 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                     state.desktop_update = Some(update);
                     changed = true;
                 }
-            }
-            Event::ServerUpdate(result, desktop) => {
-                match result {
-                    Ok(()) if desktop => updates::restart(state, tx),
-                    Ok(()) => {}
-                    Err(error) => {
-                        state.updating_server = false;
-                        log::warn!("Server update failed: {error}");
-                        state.error = Some("Could not update the server. Try again.".into());
-                    }
-                }
-                changed = true;
             }
             Event::Update(result) => {
                 match result {
@@ -2037,6 +2130,9 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Event::Edited(original, result) => {
+                state
+                    .queued_edits
+                    .remove(&(original.chat.clone(), original.id.clone()));
                 let message = match result {
                     Ok(message) => message,
                     Err(error) => {
@@ -2458,6 +2554,16 @@ fn receive_snapshot(
         return false;
     }
     let mut recovered = state.startup_error.take().is_some();
+    recovered |= state.offline != snapshot.offline;
+    state.offline = snapshot.offline;
+    if !snapshot.offline {
+        recovered |= updates::confirm_server(state, &snapshot, tx);
+    }
+    if state.snapshot.delivery_scope.is_some()
+        && state.snapshot.delivery_scope != snapshot.delivery_scope
+    {
+        state.clear_delivery_state();
+    }
     if state.sync_id.take().is_some() {
         state.sync_edit = TextEdit::new("");
         state.linking = false;
@@ -2467,7 +2573,6 @@ fn receive_snapshot(
         && state.snapshot.server_instance.is_some()
         && state.snapshot.server_instance != snapshot.server_instance
     {
-        state.updating_server = false;
         state.preferences.settings_revision = 0;
         state.preferences.mcp_override = None;
         state.mcp = Default::default();
@@ -2872,14 +2977,26 @@ impl State {
                 .filter(|(m, _)| self.selected.as_deref() == Some(&m.chat))
                 .map(|(m, _)| m.clone()),
         );
-        // Your reaction stays as you set it until a snapshot carries it (or 20 s pass).
-        self.pending_reactions
-            .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(20));
+        // Keep pending changes visible through older cached snapshots.
+        self.pending_reactions.retain(|key, (_, at)| {
+            self.queued_reactions.contains(key) || at.elapsed() < Duration::from_secs(20)
+        });
         for message in &mut incoming {
             let key = (message.chat.clone(), message.id.clone());
+            if message.from_me
+                && message.deleted_at.is_none()
+                && let Some(text) = self.queued_edits.get(&key)
+            {
+                message.text.clone_from(text);
+                message.mentions.clear();
+                message.link_preview = None;
+                message.edited = true;
+            }
             if let Some((emoji, _)) = self.pending_reactions.get(&key) {
                 let mine = message.reactions.iter().find(|r| r.sender == "self");
-                if mine.map(|r| r.emoji.as_str()).unwrap_or("") == emoji {
+                if !self.queued_reactions.contains(&key)
+                    && mine.map(|r| r.emoji.as_str()).unwrap_or("") == emoji
+                {
                     self.pending_reactions.remove(&key);
                 } else {
                     react_locally(message, emoji);
@@ -3193,13 +3310,13 @@ impl State {
     /// Sends a sticker without holding up anything else, so several can go out in a row.
     /// It shows in the chat at once, drawn from the picker's copy, while it uploads.
     fn send_sticker(&mut self, chat: String, hash: String, tx: &mut Tx) {
-        if self.snapshot.connection.phase != Phase::Connected {
+        if !self.can_compose() {
             return;
         }
         self.error = None;
         let reply = self.reply.take().filter(|r| r.chat == chat);
         let message = Message {
-            id: crate::outbox::new_id(),
+            id: crate::outbox::desktop_id(),
             chat: chat.clone(),
             sender: "self".into(),
             from_me: true,
@@ -3214,8 +3331,7 @@ impl State {
         let id = message.id.clone();
         self.show_pending([(message, target.clone())], tx);
         if self
-            .tx
-            .send(Command::SendSticker(chat, hash, id.clone(), target))
+            .dispatch(Command::SendSticker(chat, hash, id.clone(), target))
             .is_err()
         {
             self.fail_local_send(&id, "The local service stopped".into());
@@ -3315,6 +3431,10 @@ impl State {
         if text == original.text {
             return;
         }
+        if original.status == "sending" {
+            let _ = self.tx.send(Command::Revise(original.id, Some(text)));
+            return;
+        }
         if let Some(reason) = original.edit_blocker(crate::model::now()) {
             self.error = Some(reason.into());
             return;
@@ -3328,7 +3448,10 @@ impl State {
         edited.edited_at = Some(crate::model::now());
         self.merge_messages(vec![edited]);
         self.error = None;
-        if self.tx.send(Command::Edit(original.clone(), text)).is_err() {
+        if self
+            .dispatch(Command::Edit(original.clone(), text))
+            .is_err()
+        {
             self.merge_messages(vec![original]);
             self.error = Some("The local service stopped".into());
         }
@@ -3339,7 +3462,7 @@ impl State {
             return;
         }
         if self.busy
-            || self.snapshot.connection.phase != Phase::Connected
+            || !self.can_compose()
             || self.recording.is_some()
             || self.attachments.is_some()
             || self.draft.text.trim().is_empty()
@@ -3351,7 +3474,7 @@ impl State {
             let draft = self.draft.text.clone();
             let (text, mentions, mentions_everyone) = self.outgoing_text(&chat, &draft);
             let message = Message {
-                id: crate::outbox::new_id(),
+                id: crate::outbox::desktop_id(),
                 chat: chat.clone(),
                 sender: "self".into(),
                 from_me: true,
@@ -3370,11 +3493,14 @@ impl State {
             self.drafts.remove(&chat);
             self.error = None;
             self.show_pending([(message.clone(), target.clone())], tx);
-            self.queue_text(message, target);
+            self.queue_text(message, target, false);
         }
     }
-    fn queue_text(&mut self, message: Message, reply: Option<MessageCursor>) {
-        if self.tx.send(Command::Send(message.clone(), reply)).is_err() {
+    fn queue_text(&mut self, message: Message, reply: Option<MessageCursor>, retry: bool) {
+        if self
+            .dispatch(Command::Send(message.clone(), reply, retry))
+            .is_err()
+        {
             self.fail_local_send(&message.id, "The local service stopped".into());
         }
     }
@@ -3391,7 +3517,7 @@ impl State {
             .insert(message.id.clone(), (message.clone(), reply.clone()));
         self.merge_messages(vec![message.clone()]);
         self.error = None;
-        self.queue_text(message, reply);
+        self.queue_text(message, reply, true);
     }
 }
 

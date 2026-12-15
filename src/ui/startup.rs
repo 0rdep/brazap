@@ -1,6 +1,6 @@
 use super::{State, locale, view::*};
 use crate::model::Phase;
-use rune::{Align, Easing, El, LoopSpec, Side, col, el};
+use rune::{Align, Easing, El, LoopSpec, col, el};
 use serde_json::json;
 
 /// build.rs prefixes each embedded RGBA image with its two little-endian dimensions.
@@ -42,7 +42,7 @@ pub(super) fn loading(s: &State) -> bool {
 }
 
 pub(super) fn sync_art(s: &mut State) -> bool {
-    if !loading(s) {
+    if !loading(s) || failure(s).is_some() {
         let changed = !s.startup_art.is_empty();
         s.startup_art.clear();
         return changed;
@@ -67,8 +67,93 @@ pub(super) fn sync_art(s: &mut State) -> bool {
     !s.startup_art.is_empty()
 }
 
-pub(super) fn view(s: &State, reduced_motion: bool) -> El {
+pub(super) fn failure(s: &State) -> Option<&str> {
     let connection = &s.snapshot.connection;
+    s.startup_error.as_deref().or_else(|| {
+        (connection.phase == Phase::Error)
+            .then_some(connection.notice.as_deref())
+            .flatten()
+    })
+}
+
+fn recovery(s: &State, error: &str) -> El {
+    let remote = error == super::SSH_LOAD_ERROR;
+    let heading = locale::tr(if remote {
+        "Server unavailable"
+    } else {
+        "Could not connect"
+    });
+    let detail = locale::tr(if remote {
+        "Brazap will retry automatically. Check your network or wait for the server to restart."
+    } else {
+        error
+    });
+    let mut panel = col()
+        .key("startup-error")
+        .w(420.0)
+        .padding(28.0)
+        .gap(16.0)
+        .center_y()
+        .radius(22.0)
+        .fill(PANEL)
+        .border(1.0, BORDER)
+        .child(
+            logo(s, 64.0)
+                .matched(BRAND_HERO)
+                .motion(rune::tok::motion::REFLOW),
+        )
+        .child(
+            title(heading.clone(), 22.0)
+                .w_full()
+                .align(Align::Center)
+                .wrap()
+                .role("alert")
+                .live_region(rune::LiveRegion::Assertive)
+                .label(format!("{heading}. {detail}")),
+        );
+    if remote && let Some(address) = s.config.connect.as_deref() {
+        panel = panel.child(
+            label(address.trim_start_matches("wss://"), 13.0, MINT)
+                .w_full()
+                .align(Align::Center)
+                .wrap_anywhere(),
+        );
+    }
+    panel = panel
+        .child(
+            label(detail, 14.0, MUTED)
+                .w_full()
+                .align(Align::Center)
+                .wrap(),
+        )
+        .child(
+            button("Try again", |s, _| {
+                if s.startup_error.take().is_some() {
+                    let _ = s.tx.send(super::Command::Refresh);
+                } else {
+                    s.tool("reconnect", json!({}));
+                }
+            })
+            .w_full(),
+        );
+    if s.config.connect.is_some() {
+        panel = panel.child(
+            secondary("Connection mode", super::preferences::edit_connection)
+                .w_full()
+                .align(Align::Center),
+        );
+    }
+    el().key("startup-recovery")
+        .w_full()
+        .h_full()
+        .center()
+        .child(panel)
+}
+
+pub(super) fn view(s: &State, reduced_motion: bool) -> El {
+    if let Some(error) = failure(s) {
+        return recovery(s, error);
+    }
     let mut sky = el().key("startup-scene").size(600.0, 460.0);
     // Native presentation tracks share Rune's clock and stop under reduced
     // motion. They only exist during startup; the chat view has no idle loop.
@@ -128,39 +213,6 @@ pub(super) fn view(s: &State, reduced_motion: bool) -> El {
                 .color(INK),
         );
     sky = sky.child(el().w_full().h_full().center().child(brand));
-    // Keep actionable failures above the stationary brand; routine progress
-    // copy is omitted and can never move the logo when connection state changes.
-    let error = s.startup_error.as_deref().or_else(|| {
-        (connection.phase == Phase::Error)
-            .then_some(connection.notice.as_deref())
-            .flatten()
-    });
-    if let Some(error) = error {
-        sky = sky.child(
-            col()
-                .key("startup-error")
-                .w(380.0)
-                .gap(12.0)
-                .center_y()
-                .anchored("startup-brand", Side::Top, Align::Center, 24.0)
-                .child(
-                    label(locale::tr(error), 12.0, INK)
-                        .w_full()
-                        .align(Align::Center)
-                        .wrap(),
-                )
-                .child(
-                    button("Try again", |s, _| {
-                        if s.startup_error.take().is_some() {
-                            let _ = s.tx.send(super::Command::Refresh);
-                        } else {
-                            s.tool("reconnect", json!({}));
-                        }
-                    })
-                    .w(180.0),
-                ),
-        );
-    }
     el().key("loading-screen")
         .w_full()
         .h_full()

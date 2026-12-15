@@ -113,6 +113,7 @@ struct Release {
 }
 #[derive(Deserialize)]
 struct Asset {
+    state: String,
     name: String,
     browser_download_url: String,
 }
@@ -225,10 +226,7 @@ pub fn launcher() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| "brazap".into())
 }
 
-/// The release asset that updates this installation. Keep in sync with the release
-/// workflow and docs/RELEASING.md. Older releases look for the bare executables, so
-/// those names must stay published.
-fn asset_name(install: &Install) -> Option<String> {
+fn release_platform() -> Option<&'static str> {
     let platform = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         "windows-x86_64"
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -238,6 +236,32 @@ fn asset_name(install: &Install) -> Option<String> {
     } else {
         return None;
     };
+    Some(platform)
+}
+
+impl Release {
+    fn uploaded(&self, name: &str) -> Option<&Asset> {
+        self.assets
+            .iter()
+            .find(|asset| asset.name == name && asset.state == "uploaded")
+    }
+
+    fn manifest(&self, platform: &str) -> Option<&Asset> {
+        // A platform manifest is published last, after all its packages. Older
+        // releases only have the combined checksum file.
+        if self.assets.iter().any(|a| a.name.starts_with("checksums-")) {
+            self.uploaded(&format!("checksums-{platform}.sha256"))
+        } else {
+            self.uploaded("checksums.sha256")
+        }
+    }
+}
+
+/// The release asset that updates this installation. Keep in sync with the release
+/// workflow and docs/RELEASING.md. Older releases look for the bare executables, so
+/// those names must stay published.
+fn asset_name(install: &Install) -> Option<String> {
+    let platform = release_platform()?;
     Some(match install {
         Install::Executable(_) if cfg!(target_os = "windows") => format!("brazap-{platform}.exe"),
         Install::Executable(_) => format!("brazap-{platform}"),
@@ -352,13 +376,17 @@ pub(crate) fn restored(config: &Config, channel: UpdateChannel) -> UpdateState {
 fn latest_release(
     a: &ureq::Agent,
     channel: UpdateChannel,
+    platform: &str,
+    asset: &str,
 ) -> Result<Option<(semver::Version, Release)>> {
     let url = format!("https://api.github.com/repos/{REPO}/releases");
     let eligible = |release: Release| {
         let version = semver::Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
         (!release.draft
             && release.prerelease == (channel == UpdateChannel::Dev)
-            && channel.accepts(&version))
+            && channel.accepts(&version)
+            && release.uploaded(asset).is_some()
+            && release.manifest(platform).is_some())
         .then_some((version, release))
     };
     if channel == UpdateChannel::Main {
@@ -366,13 +394,16 @@ fn latest_release(
             .get(&format!("{url}/latest"))
             .header("User-Agent", "Brazap-updater")
             .call();
-        return match response {
-            Err(ureq::Error::StatusCode(404)) => Ok(None),
-            response => {
-                let release = serde_json::from_str(&response?.body_mut().read_to_string()?)?;
-                Ok(eligible(release))
-            }
+        let mut response = match response {
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
+            response => response?,
         };
+        let release = serde_json::from_str(&response.body_mut().read_to_string()?)?;
+        if let Some(ready) = eligible(release) {
+            return Ok(Some(ready));
+        }
+        // Another platform may have shipped first. Look for the previous
+        // complete release for this installation, just like the dev channel.
     }
     // GitHub sorts the list by creation date, which can differ from SemVer order.
     let mut latest = None;
@@ -416,7 +447,19 @@ fn check(
         return Ok(cached);
     }
     let a = agent();
-    let Some((version, release)) = latest_release(&a, channel)? else {
+    let Some(platform) = release_platform() else {
+        return Ok(UpdateState::idle(channel));
+    };
+    let automatic = asset_name(&Install::detect());
+    let asset = automatic.clone().unwrap_or_else(|| {
+        let suffix = match platform {
+            "windows-x86_64" => "-setup.exe",
+            "macos-aarch64" => ".dmg",
+            _ => ".deb",
+        };
+        format!("brazap-{platform}{suffix}")
+    });
+    let Some((version, release)) = latest_release(&a, channel, platform, &asset)? else {
         return Ok(UpdateState {
             status: "unpublished".into(),
             ..UpdateState::idle(channel)
@@ -426,37 +469,19 @@ fn check(
     let mut state = UpdateState {
         status: "up_to_date".into(),
         latest: Some(version.to_string()),
-        release_url: Some(release.html_url),
-        notes: release.body,
+        release_url: Some(release.html_url.clone()),
+        notes: release.body.clone(),
         ..UpdateState::idle(channel)
     };
     if version <= current {
         return Ok(state);
     }
-    state.status = "available".into();
-    if config.server && !server::managed() {
-        state.manual = true;
-        return Ok(state);
-    }
-    let Some(asset) = asset_name(&Install::detect()) else {
-        state.manual = true;
-        return Ok(state);
-    };
-    if !download {
-        return Ok(state);
-    }
-    state.status = "downloading".into();
-    progress(state.clone());
     let binary = release
-        .assets
-        .iter()
-        .find(|a| a.name == asset)
-        .context("This release has no download for your platform")?;
+        .uploaded(&asset)
+        .context("Missing release download")?;
     let sums = release
-        .assets
-        .iter()
-        .find(|a| a.name == "checksums.sha256")
-        .context("Release checksums are missing")?;
+        .manifest(platform)
+        .context("Missing release checksums")?;
     checked_url(&binary.browser_download_url)?;
     checked_url(&sums.browser_download_url)?;
     let sums = a
@@ -478,6 +503,16 @@ fn check(
         expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
         "Invalid release checksum"
     );
+    state.status = "available".into();
+    if automatic.is_none() || (config.server && !server::managed()) {
+        state.manual = true;
+        return Ok(state);
+    }
+    if !download {
+        return Ok(state);
+    }
+    state.status = "downloading".into();
+    progress(state.clone());
     let folder = config.cache_dir().join("updates");
     std::fs::create_dir_all(&folder)?;
     let target = folder.join(format!("{version}-{asset}"));
@@ -637,9 +672,14 @@ impl Service {
 }
 
 /// Stage a separate process to replace the installation only after this UI exits.
-pub fn install(config: &Config, channel: UpdateChannel) -> Result<()> {
+pub fn install(config: &Config, channel: UpdateChannel, expected: Option<&str>) -> Result<()> {
     let install = Install::detect();
-    install_staged(config, staged(config, &install, channel)?, install)
+    let staged = staged(config, &install, channel)?;
+    ensure!(
+        expected.is_none_or(|version| version == staged.version),
+        "Desktop update changed"
+    );
+    install_staged(config, staged, install)
 }
 
 /// A fresh desktop launch applies an already verified update before mounting UI.

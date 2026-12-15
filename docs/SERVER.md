@@ -163,10 +163,31 @@ brazap --connect brazap-vps
 ```
 
 Scan the QR in the window using **WhatsApp → Linked devices**, or use phone
-linking. Closing the window only closes the SSH channels. If the VPS goes
-offline the desktop retries reads, never starts a second WhatsApp session and
-does not automatically replay an ambiguous send. Check the conversation before
-resending after a network interruption.
+linking. Closing the desktop leaves the server running.
+
+### Working offline
+
+Upgrade the server and each desktop to dev.7 or later, then connect once.
+The desktop keeps the chat list and a recent message page for up to 48
+opened conversations in `desktop-outbox.sqlite` in the client profile.
+The offline cache excludes view-once messages and downloaded media. Protect
+the local profile as you would chat history. Changes to chat locks or device
+access made elsewhere can only take effect on a disconnected desktop once
+it reconnects.
+
+The desktop queues text, stickers, voice notes, attachments, edits and reactions
+in SQLite. Edit or cancel a pending text before its first attempt. The latest
+unsent reaction or edit to the same message replaces earlier unsent changes.
+Keep documents and large media at their original paths until sent. Brazap checks
+their content before retrying. Smaller non-document uploads are held as BLOBs
+until the operation finishes. View-once sends require a live connection.
+
+On reconnection, each chat resumes in order. A server-side record ties retries
+to the same operation and account. An acknowledged operation can be confirmed
+again after a lost reply. If an interrupted send cannot be confirmed and is
+marked failed, check the chat before retrying manually. Logging out or switching
+accounts discards the previous queue. The desktop never creates a second
+WhatsApp session.
 
 ## 3. MCP on another machine
 
@@ -307,15 +328,28 @@ every five minutes until a verified installer is staged. Each downloads its
 own platform's asset from GitHub. A running desktop waits for the user or
 applies the staged update on its next fresh launch.
 
-**Update both** restarts the current desktop and the server when both have
-verified the same release. **Update server** works if only the server needs
-an update. This briefly disconnects all clients. The server must run as the
+When both devices have verified the same release, **Update both** requests
+the server restart once. The desktop waits up to two minutes for an authenticated
+sync from a new server instance running that version on the same channel. Only
+then does it recheck its staged package and restart. If confirmation fails, the
+desktop stays open. **Update server** works when only the server is ready.
+Restarting the server briefly disconnects all clients. The server must run as the
 main process of the Linux user unit `brazap-server.service` with
 `Restart=always` and a writable standalone installation. The new binary is
 checked with `--version` before replacement. It is the standard Linux release,
 so a minimal headless host must also provide its shared libraries. Package
 managers, read-only installations and other supervisors require a manual
 upgrade. Keep a backup before changing versions.
+
+### Recover a remote connection
+
+During startup the desktop retries network failures after 1, 2, 4, 8 and then
+15 seconds between attempts. **Try again** skips the wait. **Connection mode**
+lets you correct the saved address or explicitly switch profiles. If the
+server uses Tailscale, check that both devices are connected to the same
+tailnet. Leave the existing device key in place. A temporary outage needs
+no new invitation. If the connection drops while using the app, the current
+conversation stays visible while Brazap reconnects.
 
 ## Operations and migration
 

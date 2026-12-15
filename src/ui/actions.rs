@@ -18,7 +18,7 @@ const REPLY: Icon = Icon {
     view: 24.0,
     body: r#"<path d="m10 5-7 6 7 6v-4c6 0 9 2 11 6-1-9-4-10-11-10Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/>"#,
 };
-const EDIT: Icon = Icon {
+pub(super) const EDIT: Icon = Icon {
     name: "edit-message",
     view: 24.0,
     body: r#"<path d="M4 20h4L19 9l-4-4L4 16v4Zm9-13 4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>"#,
@@ -492,8 +492,7 @@ impl State {
             super::react_locally(shown, &emoji);
         }
         if self
-            .tx
-            .send(Command::React(
+            .dispatch(Command::React(
                 message.chat.clone(),
                 message.cursor(),
                 emoji,

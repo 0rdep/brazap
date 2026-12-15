@@ -22,7 +22,7 @@ enum Transfer {
 }
 
 fn transfer(method: &str, params: &Value) -> Result<Transfer> {
-    if method != "brazap/call" {
+    if !matches!(method, "brazap/call" | "brazap/deliver") {
         return Ok(Transfer::None);
     }
     match params["name"].as_str() {
@@ -148,12 +148,12 @@ pub(super) async fn serve(
         let result = match remote.request_wait(method, params, None).await {
             Ok(result) => result,
             Err(error) => {
-                write_message(&mut output, &json!({"error": format!("{error:#}")})).await?;
                 // A restart invalidates the IPC address and token. A fresh
                 // channel will discover the new owner; never replay a send.
                 if remote.request("ping", json!({})).await.is_err() {
                     break;
                 }
+                write_message(&mut output, &json!({"error": format!("{error:#}")})).await?;
                 continue;
             }
         };

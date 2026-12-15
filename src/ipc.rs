@@ -22,6 +22,21 @@ pub use bridge::serve_stdio;
 pub use socket::listen;
 pub(crate) const BRIDGE_VERSION: u32 = 2;
 
+/// The server answered with an error, as opposed to a transport failure
+/// where a mutation may already have succeeded.
+#[cfg(feature = "desktop")]
+#[derive(Debug)]
+pub(crate) struct RemoteRejection(String);
+
+#[cfg(feature = "desktop")]
+impl std::fmt::Display for RemoteRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+#[cfg(feature = "desktop")]
+impl std::error::Error for RemoteRejection {}
+
 const MAX_FRAME: u64 = 32 * 1024 * 1024;
 
 fn lock_is_held(error: &std::io::Error) -> bool {
@@ -128,7 +143,7 @@ impl Remote {
             .await
     }
 
-    async fn request_wait(
+    pub(crate) async fn request_wait(
         &self,
         method: &str,
         params: Value,
@@ -166,6 +181,12 @@ impl Local {
         }?
         .context("Brazap disconnected")?;
         if let Some(error) = response.get("error") {
+            #[cfg(feature = "desktop")]
+            return Err(RemoteRejection(
+                error["message"].as_str().unwrap_or("Request failed").into(),
+            )
+            .into());
+            #[cfg(not(feature = "desktop"))]
             bail!(
                 "{}",
                 error

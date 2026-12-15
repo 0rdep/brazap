@@ -656,6 +656,10 @@ pub struct SearchResults {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(skip)]
+    pub offline: bool,
+    #[serde(default)]
+    pub delivery_scope: Option<String>,
     #[serde(default)]
     pub statuses: Vec<StatusUpdate>,
     #[serde(default)]

@@ -232,7 +232,7 @@ pub(super) fn status_icon(status: &str, size: f32) -> El {
         ),
         "delivered" => (&CHECKS, "Delivered", MUTED),
         "sent" => (&CHECK, "Sent", MUTED),
-        "sending" => (&CLOCK, "Sending", MUTED),
+        "queued" | "sending" => (&CLOCK, "Sending", MUTED),
         "failed" => (
             &glyphs::CLOSE,
             "Not sent",
@@ -248,7 +248,13 @@ pub(super) fn status_icon(status: &str, size: f32) -> El {
     el().size(size, size)
         .help(super::locale::tr(name))
         .label(super::locale::tr(name))
-        .child(icon(glyph, size).color(color))
+        .child(if status == "sending" {
+            icon(glyph, size)
+                .color(color)
+                .looping(rune::LoopSpec::rotation(2.0).fps(24.0))
+        } else {
+            icon(glyph, size).color(color)
+        })
 }
 
 pub(super) fn label(value: impl Into<String>, size: f32, color: Color) -> El {
@@ -540,7 +546,12 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
     });
     let feedback_bottom = (!in_chat).then_some(18.0);
-    if !connected && !s.connection.open {
+    if !connected
+        && !s.connection.open
+        && !(s.config.connect.is_some()
+            && super::startup::loading(s)
+            && super::startup::failure(s).is_some())
+    {
         root = root.child(super::preferences::connection_button(s));
     }
     if let Some((notice, _)) = s.notice.as_ref().filter(|(notice, _)| {
@@ -579,28 +590,34 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
     }
     if let Some(error) = &s.error {
+        let mut banner = row()
+            .key("error-banner")
+            .role("alert")
+            .live_region(rune::LiveRegion::Assertive)
+            .label(locale::tr(error))
+            .pin(Some(24.0), feedback_top, Some(24.0), feedback_bottom)
+            .padding(14.0)
+            .gap(12.0)
+            .center_y()
+            .radius(14.0)
+            .fill(Color {
+                r: 0.048,
+                g: 0.013,
+                b: 0.019,
+                a: 1.0,
+            })
+            .border(1.0, Color::WHITE.alpha(0.1))
+            .child(label(super::locale::tr(error), 13.0, INK).grow(1.0).wrap());
+        if error == super::SSH_LOAD_ERROR {
+            banner = banner.child(secondary("Try again", |s| {
+                s.error = None;
+                let _ = s.tx.send(super::Command::Refresh);
+            }));
+        }
         root = root.child(
-            row()
-                .key("error-banner")
-                .role("alert")
-                .live_region(rune::LiveRegion::Assertive)
-                .label(locale::tr(error))
-                .pin(Some(24.0), feedback_top, Some(24.0), feedback_bottom)
-                .padding(14.0)
-                .gap(12.0)
-                .center_y()
-                .radius(14.0)
-                .fill(Color {
-                    r: 0.048,
-                    g: 0.013,
-                    b: 0.019,
-                    a: 1.0,
-                })
-                .border(1.0, Color::WHITE.alpha(0.1))
-                .child(label(super::locale::tr(error), 13.0, INK).grow(1.0).wrap())
-                .child(icon_button(&glyphs::CLOSE, "Dismiss error", |s, _| {
-                    s.error = None
-                })),
+            banner.child(icon_button(&glyphs::CLOSE, "Dismiss error", |s, _| {
+                s.error = None
+            })),
         );
     }
     if let Some(details) = details::modal(s, &mut layer) {
@@ -959,7 +976,7 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>, pane_width
                 .key("chat-video-call"),
             )
     };
-    let private = sidebar::ChatKind::of_jid(jid) == sidebar::ChatKind::Chats;
+    let activity = current_activity(s);
     let thumb = s.scroll_thumb.clone();
     let height = s.scroll_height.clone();
     let metrics = s.scroll_metrics.clone();
@@ -1024,7 +1041,7 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>, pane_width
                 .pt(if dense { 8.0 } else { 16.0 })
                 .growth(rune::GrowthSpec::default())
                 .virtual_rows(
-                    s.timeline.len() + 1 + usize::from(s.has_newer),
+                    s.timeline.len() + 2,
                     if dense {
                         super::locale::scale(96.0)
                     } else {
@@ -1034,7 +1051,11 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>, pane_width
                         if i == 0 {
                             "history-controls".into()
                         } else if i > s.timeline.len() {
-                            "newer-history-controls".into()
+                            if s.has_newer {
+                                "newer-history-controls".into()
+                            } else {
+                                format!("peer-activity-{}", current_activity(s)).into()
+                            }
                         } else {
                             let m = &s.timeline[i - 1];
                             format!("message-{}-{}", m.sender, m.id).into()
@@ -1052,7 +1073,14 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>, pane_width
                         }
                     },
                 )
-                .virtual_rows_version(s.timeline_version)
+                .virtual_rows_version(s.timeline_version.wrapping_mul(4).wrapping_add(
+                    match activity {
+                        "typing" => 1,
+                        "recording" => 2,
+                        _ if s.has_newer => 3,
+                        _ => 0,
+                    },
+                ))
                 .on_visible_rows(|s: &mut State, range| {
                     let start = range.start.saturating_sub(1).min(s.timeline.len());
                     let end = (start + range.len() + 1).min(s.timeline.len());
@@ -1108,42 +1136,18 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>, pane_width
                 ),
         );
     }
-    // Use the bottom inset for both controls. Neither a new activity nor
-    // scrolling away from the bottom may shift the list or obscure a search hit.
-    let mut slot = row()
-        .key("conversation-footer")
-        .w_full()
-        .h(density(s, 28.0, 24.0))
-        .px(if dense { 15.0 } else { 24.0 })
-        .center_y()
-        .gap(8.0);
-    let indicator = if private && chat.is_some() && s.snapshot.connection.phase == Phase::Connected
-    {
-        let activity = if s.config.demo {
-            static DEMO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            DEMO.get_or_init(|| std::env::var("BRAZAP_DEMO_ACTIVITY").unwrap_or_default())
-                .as_str()
-        } else {
-            status.map_or("", |p| p.activity.as_str())
-        };
-        peer_activity(jid, name, activity)
-    } else {
-        None
-    };
-    let icon_only = indicator.is_some() && width < locale::scale(530.0);
-    slot = slot.child(indicator.unwrap_or_else(|| el().key("no-activity").grow(1.0)));
-    if s.detached || s.history_focus {
-        let mut jump = row()
+    if s.detached || s.has_newer {
+        let jump = row()
             .key("jump-latest")
-            .min_w(38.0)
-            .h(density(s, 26.0, 24.0))
-            .px(10.0)
-            .gap(6.0)
+            .size(40.0, 40.0)
             .center()
-            .radius(12.0)
-            .fill(MINT.alpha(0.12))
-            .hover(MINT.alpha(0.20))
+            .radius(20.0)
+            .fill(PANEL)
+            .border(1.0, MINT.alpha(0.28))
+            .shadow(5.0, 18.0, Color::BLACK.alpha(0.42))
+            .hover(MINT.alpha(0.16))
             .press(MINT.alpha(0.25))
+            .cursor(rune::Cursor::Pointer)
             .role("button")
             .label(locale::tr("Jump to latest"))
             .help(locale::tr("Return to the newest messages"))
@@ -1152,11 +1156,13 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>, pane_width
             .on_press_tx(|s: &mut State, tx| s.jump_latest(tx))
             .transition(rune::Transition::opacity())
             .transition_motion(motion::SNAP, rune::Anim::INSTANT)
-            .child(icon(&glyphs::CHEVRON_DOWN, 16.0).color(MINT));
-        if !icon_only {
-            jump = jump.child(label(locale::tr("Jump to latest"), 12.0, MINT));
-        }
-        slot = slot.child(jump);
+            .child(icon(&glyphs::CHEVRON_DOWN, 21.0).color(MINT));
+        viewport = viewport.child(
+            row()
+                .pin(Some(0.0), None, Some(0.0), Some(12.0))
+                .center()
+                .child(jump),
+        );
     }
     let conversation = col()
         .key("chat-pane")
@@ -1167,13 +1173,37 @@ pub(super) fn conversation(s: &State, jid: &str, layer: &mut Vec<El>, pane_width
         .on_layout(|s: &mut State, bounds| s.chat_bounds = bounds)
         .child(header)
         .child(viewport)
-        .child(slot)
         .child(composer(s, layer, width));
     let mut layout = row().w_full().h_full().child(conversation);
     if show_search {
         layout = layout.child(super::search::panel(s));
     }
     super::attachments::drop_zone(s, layout)
+}
+
+fn current_activity(s: &State) -> &str {
+    let Some(chat) = s.snapshot.current_chat.as_ref() else {
+        return "";
+    };
+    if s.offline
+        || s.history_focus
+        || s.has_newer
+        || s.snapshot.connection.phase != Phase::Connected
+        || sidebar::ChatKind::of_jid(&chat.jid) != sidebar::ChatKind::Chats
+    {
+        return "";
+    }
+    if s.config.demo {
+        static DEMO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        return DEMO
+            .get_or_init(|| std::env::var("BRAZAP_DEMO_ACTIVITY").unwrap_or_default())
+            .as_str();
+    }
+    s.snapshot
+        .presence
+        .as_ref()
+        .filter(|p| p.chat == chat.jid)
+        .map_or("", |p| p.activity.as_str())
 }
 
 fn timeline_row(s: &State, index: usize) -> El {
@@ -1241,6 +1271,18 @@ fn timeline_row(s: &State, index: usize) -> El {
         }
         return row;
     }
+    // A non-anchoring footer participates in the same virtual layout as the
+    // messages, without contributing to their count or pagination cursors.
+    if index > s.timeline.len() && !s.has_newer {
+        let mut tail = row().w_full().pb(if dense { 8.0 } else { 12.0 });
+        if let Some(chat) = s.snapshot.current_chat.as_ref()
+            && let Some(bubble) =
+                peer_activity(&chat.jid, &sidebar::chat_title(chat), current_activity(s))
+        {
+            tail = tail.pt(4.0).child(bubble);
+        }
+        return tail;
+    }
     if index > s.timeline.len() {
         let mut row = col().w_full().py(12.0).gap(8.0).child(
             label(
@@ -1296,7 +1338,7 @@ fn timeline_row(s: &State, index: usize) -> El {
         || super::times::day(message.timestamp)
             != super::times::day(s.timeline[index - 2].timestamp)
     {
-        row = row.child(row_day(s, message.timestamp));
+        row = row.child(row_day(s, message.timestamp).key("day-divider"));
     }
     if message.kind == "pin" {
         return row.child(pin_note(s, message));
@@ -1476,7 +1518,10 @@ pub(super) fn row_day(s: &State, timestamp: i64) -> El {
 /// the last line; every other message keeps it in its own trailing row.
 fn message_meta(s: &State, message: &Message) -> El {
     let mine = message.from_me;
-    let mut metadata = row().gap(if compact(s) { 4.0 } else { 6.0 }).center_y();
+    let mut metadata = row()
+        .key("message-metadata")
+        .gap(if compact(s) { 4.0 } else { 6.0 })
+        .center_y();
     if message.edited {
         let edited = label(super::locale::tr("Edited"), 9.0, MUTED);
         metadata = metadata.child(match message.edited_at {
@@ -1492,7 +1537,18 @@ fn message_meta(s: &State, message: &Message) -> El {
             .help(super::times::day_label(message.timestamp)),
     );
     if mine && !message.is_call() {
-        metadata = metadata.child(status_icon(media::grouped_status(s, message), 14.0));
+        let status = media::grouped_status(s, message);
+        let waiting = s.offline
+            || s.snapshot.connection.phase != Phase::Connected
+            || s.queued.get(&message.id) == Some(&true);
+        metadata = metadata.child(status_icon(
+            if waiting && status == "sending" {
+                "queued"
+            } else {
+                status
+            },
+            14.0,
+        ));
     }
     metadata
 }
@@ -1510,7 +1566,7 @@ fn compact_short_text(s: &State, message: &Message) -> bool {
         && message.actions.is_empty()
         && message.footer.is_empty()
         && message.link_preview.is_none()
-        && !(message.from_me && message.status == "failed")
+        && !(message.from_me && matches!(message.status.as_str(), "failed" | "sending"))
 }
 
 fn message_bubble(s: &State, message: &Message) -> El {
@@ -1893,6 +1949,20 @@ fn message_bubble(s: &State, message: &Message) -> El {
         .center_y()
         .child(el().grow(1.0))
         .child(message_meta(s, message));
+    if mine && message.status == "sending" && s.queued.get(&message.id) == Some(&true) {
+        let id = message.id.clone();
+        if message.kind == "text" {
+            let pending = message.clone();
+            metadata = metadata.child(icon_button(
+                &actions::EDIT,
+                "Edit queued message",
+                move |s, tx| s.begin_edit(pending.clone(), tx),
+            ));
+        }
+        metadata = metadata.child(icon_button(&glyphs::CLOSE, "Cancel send", move |s, _| {
+            let _ = s.tx.send(super::Command::Revise(id.clone(), None));
+        }));
+    }
     if mine && message.status == "failed" && message.kind == "text" {
         let retry = message.clone();
         metadata = metadata.child(icon_button(&SEND, "Retry send", move |s, _| {
@@ -1934,27 +2004,32 @@ fn message_bubble(s: &State, message: &Message) -> El {
 }
 
 fn peer_activity(jid: &str, name: &str, activity: &str) -> Option<El> {
-    use rune::{Beat, Sequence};
     let (message, heights): (_, &[f32]) = match activity {
         "typing" => ("{name} is typing…", &[4.0, 4.0, 4.0]),
         "recording" => ("{name} is recording audio…", &[5.0, 10.0, 15.0, 9.0, 5.0]),
         _ => return None,
     };
     let caption = locale::format(message, &[("name", name.to_owned())]);
-    // One wave per activity change. Repeated presence packets keep the same
-    // key, and reduced motion leaves the dots or waveform at rest.
-    const WAVE: &[Beat] = &[
-        Beat::new(0.0).opacity(0.5),
-        Beat::new(0.15).translate(0.0, -2.0).scale(1.18),
-        Beat::new(0.32),
-    ];
-    let mut glyph = row().center_y().gap(3.0).a11y_hidden();
+    let mut glyph = row().h(20.0).center_y().gap(3.0).a11y_hidden();
     for (i, &height) in heights.iter().enumerate() {
+        let typing = activity == "typing";
+        let delay = i as f64 * if typing { 0.13 } else { 0.085 };
+        let pulse = if typing {
+            rune::LoopSpec {
+                delay,
+                ..rune::LoopSpec::slide(1.05, [0.0, 0.28], [0.0, -0.55])
+            }
+        } else {
+            rune::LoopSpec::scale(0.74, delay, 0.46, 1.15)
+        };
         glyph = glyph.child(
-            el().size(if activity == "typing" { 4.0 } else { 3.0 }, height)
-                .radius(2.0)
-                .fill(MINT)
-                .sequence(Sequence::new(WAVE).delay(i as f64 * 0.065).release()),
+            el().size(
+                if typing { 5.5 } else { 3.0 },
+                if typing { 5.5 } else { height },
+            )
+            .radius(3.0)
+            .fill(MINT)
+            .looping(pulse.fps(30.0)),
         );
     }
     Some(
@@ -1964,14 +2039,20 @@ fn peer_activity(jid: &str, name: &str, activity: &str) -> Option<El> {
             .live_region(rune::LiveRegion::Polite)
             .label(&caption)
             .center_y()
-            .gap(9.0)
+            .px(14.0)
+            .py(9.0)
+            .radius(17.0)
+            .fill(PANEL)
+            .border(1.0, BORDER)
+            .transition(rune::Transition::opacity())
+            .transition_motion(motion::SNAP, rune::Anim::INSTANT)
+            .gap(10.0)
             .min_w(0.0)
-            .grow(1.0)
             .child(glyph)
             .child(
-                label(&caption, 12.0, MINT)
+                label(&caption, 12.0, INK)
                     .min_w(0.0)
-                    .grow(1.0)
+                    .shrink()
                     .truncate_head()
                     .help_when_truncated(caption),
             ),
@@ -2013,7 +2094,7 @@ pub(super) fn send_button(
 
 /// Keep anchored menus above the activity and jump controls.
 pub(super) fn composer_menu_gap(s: &State) -> f32 {
-    density(s, 28.0, 24.0) + if compact(s) { 8.0 } else { 18.0 }
+    if compact(s) { 8.0 } else { 12.0 }
 }
 
 fn composer(s: &State, layer: &mut Vec<El>, width: f32) -> El {
@@ -2027,7 +2108,7 @@ fn composer(s: &State, layer: &mut Vec<El>, width: f32) -> El {
         return dock.child(selection);
     }
     let recording = s.recording.is_some();
-    let enabled = s.snapshot.connection.phase == Phase::Connected && !s.busy && !recording;
+    let enabled = s.can_compose() && !s.busy && !recording;
     let (spans, strikes) =
         super::mentions::field_spans(s, s.selected.as_deref().unwrap_or_default(), &s.draft.text);
     let narrow = width < 280.0 + locale::scale(190.0);
@@ -2041,7 +2122,7 @@ fn composer(s: &State, layer: &mut Vec<El>, width: f32) -> El {
         .placeholder(
             locale::tr(if recording {
                 "Recording…"
-            } else if s.snapshot.connection.phase != Phase::Connected {
+            } else if !s.can_compose() {
                 "Waiting for connection…"
             } else if narrow {
                 "Message"
@@ -2159,13 +2240,9 @@ fn composer(s: &State, layer: &mut Vec<El>, width: f32) -> El {
         .gap(if dense { 5.0 } else { 9.0 })
         .radius(if dense { 0.0 } else { 18.0 })
         .fill(Color::WHITE.alpha(0.018));
-    content = if dense {
-        // The compact composer meets the message lane edge to edge, with one
-        // hairline above it instead of a floating card.
-        content.border_sides([1.0, 0.0, 0.0, 0.0], CONTROL_BORDER)
-    } else {
-        content.border(1.0, CONTROL_BORDER)
-    };
+    if !dense {
+        content = content.border(1.0, CONTROL_BORDER);
+    }
     content = content.instant_changes();
     if let Some(list) = s
         .selected
@@ -2197,7 +2274,7 @@ fn composer(s: &State, layer: &mut Vec<El>, width: f32) -> El {
 }
 
 pub(super) fn pick_file(s: &mut State, tx: &mut Tx, kind: &'static str) {
-    if s.busy || s.snapshot.connection.phase != Phase::Connected {
+    if s.busy || !s.can_compose() {
         return;
     }
     if s.recording.is_some() {

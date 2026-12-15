@@ -141,8 +141,7 @@ impl State {
         if self.preferences.logging_out {
             return;
         }
-        self.cancel_recording();
-        self.cancel_attachments();
+        self.clear_delivery_state();
         self.stop_voice();
         self.close_viewer();
         self.preferences.logging_out = true;
@@ -484,18 +483,19 @@ impl ConnectionPanel {
     }
 }
 
+pub(super) fn edit_connection(s: &mut State) {
+    s.connection = ConnectionPanel::new(&s.config);
+    s.connection.open = true;
+    s.connection.remote = true;
+}
+
 pub(super) fn connection_button(s: &State) -> El {
     let name = if s.config.connect.is_some() {
         "Connection mode"
     } else {
         "Connect to server"
     };
-    choice(name, |s| {
-        s.connection = ConnectionPanel::new(&s.config);
-        s.connection.open = true;
-        s.connection.remote = s.config.connect.is_none();
-    })
-    .pin(None, Some(18.0), Some(20.0), None)
+    choice(name, edit_connection).pin(None, Some(18.0), Some(20.0), None)
 }
 
 pub(super) fn connection_view(s: &State) -> El {
