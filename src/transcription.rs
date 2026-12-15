@@ -1,10 +1,7 @@
 //! Local speech-to-text for voice messages.
 //!
-//! transcribe.cpp (ggml) runs one speech model on this computer: OpenAI's
-//! multilingual Whisper (*base* by default, *small* or *large-v3 turbo*) or
-//! NVIDIA's Parakeet TDT v3 for 25 European languages, chosen in Settings
-//! ([`MODELS`]). The selected model downloads the first time it is needed (or
-//! when it is chosen) into the derived cache and is verified by size and
+//! transcribe.cpp runs NVIDIA's Parakeet TDT v3 locally for 25 European languages.
+//! Transcription is opt-in. The first request downloads the model and verifies its size and
 //! SHA-256; clearing the cache only means downloading it again. Only the model
 //! in use is kept: the others are removed once it is ready. Transcripts are
 //! stored in SQLite (`brazap_transcripts`) next to the message they describe
@@ -485,9 +482,11 @@ impl Service {
                 continue;
             };
             if retry.iter().any(|(s, i)| *s == sender && *i == id) {
-                if redo && enabled {
+                // A one-off redo of an existing transcript does not opt the
+                // profile into transcription of new or neighboring messages.
+                if redo && (enabled || self.archive.transcript(&key).await?.is_some()) {
                     self.transcriber.queue().redo.insert(key.clone());
-                } else if !redo {
+                } else if !redo && enabled {
                     self.archive.forget_failed_transcript(&key).await?;
                 }
                 self.transcriber.queue().failures.remove(&key);
@@ -496,12 +495,12 @@ impl Service {
             // transcribed again better than its stored result.
             let (mut transcript, forced) = {
                 let mut queue = self.transcriber.queue();
-                (queue.status(&key), enabled && queue.redo.contains(&key))
+                (queue.status(&key), queue.redo.contains(&key))
             };
             if transcript.is_none() && !forced {
                 transcript = self.archive.transcript(&key).await?;
             }
-            if transcript.is_none() && enabled {
+            if transcript.is_none() && (enabled || forced) {
                 wanted.push(key);
                 transcript = Some(Transcript::pending("queued"));
             } else if visible && transcript.as_ref().is_some_and(|t| t.status == "queued") {
@@ -514,9 +513,9 @@ impl Service {
                 transcript,
             });
         }
-        if enabled {
+        if enabled || !wanted.is_empty() {
             let mut queue = self.transcriber.queue();
-            if visible {
+            if visible && enabled {
                 queue.visible = wanted.into_iter().collect();
             } else {
                 for key in wanted {
@@ -726,7 +725,7 @@ impl Service {
         }
         let settings = self.settings.read().await.transcription.clone();
         let redo = self.transcriber.queue().redo.contains(key);
-        if !settings.enabled || (!redo && self.archive.transcript(key).await?.is_some()) {
+        if !redo && (!settings.enabled || self.archive.transcript(key).await?.is_some()) {
             return Ok(None);
         }
         let selected = SpeechModel::find(&settings.model);

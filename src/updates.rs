@@ -204,16 +204,17 @@ fn writable(dir: Option<&Path>) -> bool {
     let Some(dir) = dir else {
         return false;
     };
-    let probe = dir.join(format!(".brazap-update-check-{}", std::process::id()));
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .is_ok();
-    if created {
-        let _ = std::fs::remove_file(&probe);
+    // A per-process name could collide with another check or a stale probe.
+    match tempfile::Builder::new()
+        .prefix(".brazap-update-")
+        .tempfile_in(dir)
+    {
+        Ok(_) => true,
+        Err(error) => {
+            log::warn!("Cannot stage an update in {}: {error}", dir.display());
+            false
+        }
     }
-    created
 }
 
 /// The path that starts this copy of Brazap again, such as for an agent's MCP
@@ -270,6 +271,24 @@ fn asset_name(install: &Install) -> Option<String> {
         Install::External => return None,
     })
 }
+// A Windows desktop can repair an unwritable installation using the release's
+// per-user Inno installer. Demo profiles must never install a real application.
+const WINDOWS_SETUP: &str = "brazap-windows-x86_64-setup.exe";
+
+fn windows_repair(config: &Config) -> bool {
+    cfg!(all(target_os = "windows", target_arch = "x86_64")) && !config.demo && !config.server
+}
+
+fn update_asset(config: &Config, install: &Install) -> Option<String> {
+    if windows_repair(config)
+        && (matches!(install, Install::External)
+            || config.cache_dir().join("updates/repair").is_file())
+    {
+        return Some(WINDOWS_SETUP.into());
+    }
+    asset_name(install)
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(90)))
@@ -313,14 +332,18 @@ fn staged(config: &Config, install: &Install, channel: UpdateChannel) -> Result<
     );
     // A download for another kind of installation (say, a bare executable staged before
     // Brazap moved into an app bundle) cannot update this one.
-    let asset = asset_name(install).context("This installation is updated outside Brazap")?;
-    ensure!(
-        staged
-            .path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().ends_with(&format!("-{asset}"))),
-        "Staged update is for another kind of installation"
-    );
+    let name = staged.path.file_name().context("Missing update filename")?;
+    let matches =
+        |asset: &str| name == std::ffi::OsStr::new(&format!("{}-{asset}", staged.version));
+    // A write probe may change between staging and restart. Keep using a
+    // verified Windows package offline unless replacement already failed.
+    let valid = if windows_repair(config) {
+        matches(WINDOWS_SETUP)
+            || (!dir.join("repair").is_file() && matches("brazap-windows-x86_64.exe"))
+    } else {
+        asset_name(install).as_deref().is_some_and(matches)
+    };
+    ensure!(valid, "Staged update is for another kind of installation");
     ensure!(
         hash_file(&staged.path)? == staged.sha256,
         "Staged update failed its SHA-256 check"
@@ -450,7 +473,7 @@ fn check(
     let Some(platform) = release_platform() else {
         return Ok(UpdateState::idle(channel));
     };
-    let automatic = asset_name(&Install::detect());
+    let automatic = update_asset(config, &Install::detect());
     let asset = automatic.clone().unwrap_or_else(|| {
         let suffix = match platform {
             "windows-x86_64" => "-setup.exe",
@@ -685,6 +708,11 @@ pub fn install(config: &Config, channel: UpdateChannel, expected: Option<&str>) 
 /// A fresh desktop launch applies an already verified update before mounting UI.
 /// CLI/MCP invocations and launches attached to a running service do not apply it.
 pub fn install_pending(config: &Config) -> Result<bool> {
+    if cfg!(windows) && std::env::args_os().any(|a| a == "--update-failed") {
+        // The helper restored the previous desktop. Allow a normal startup
+        // before offering another attempt, even when the installer is cached.
+        return Ok(false);
+    }
     if !config.cache_dir().join("updates/staged.json").is_file() {
         return Ok(false);
     }
@@ -757,43 +785,34 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let Install::Executable(target) = install else {
-            anyhow::bail!("This installation is updated outside Brazap");
-        };
-        let q = |p: &Path| {
-            let path = p.to_string_lossy();
-            format!("'{}'", path.trim_start_matches(r"\\?\").replace('\'', "''"))
-        };
-        let backup = target.with_extension("exe.previous");
-        let folder = target
-            .parent()
-            .context("Executable has no parent directory")?;
-        let data_arg = args
-            .iter()
-            .map(|arg| format!("'\"{}\"'", arg.to_string_lossy().replace('\'', "''")))
-            .collect::<Vec<_>>()
-            .join(",");
-        // Keep the version in Installed apps current when this is the installer's copy.
-        // The key name comes from AppId in packaging/windows/brazap.iss.
-        let installed = format!(
-            r"try {{ $k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{{85DF23AD-C3D8-448E-B9A6-D3F30AAF4D43}}_is1'; if ((Get-ItemPropertyValue -LiteralPath $k -Name InstallLocation).TrimEnd('\') -eq {}) {{ Set-ItemProperty -LiteralPath $k -Name DisplayVersion -Value '{}' }} }} catch {{ }}",
-            q(folder),
-            staged.version.replace('\'', "''")
+        let target = std::env::current_exe()?;
+        let setup = source.file_name().is_some_and(|name| {
+            name == std::ffi::OsStr::new(&format!("{}-{WINDOWS_SETUP}", staged.version))
+        });
+        ensure!(
+            windows_repair(config) || matches!(install, Install::Executable(_)),
+            "Unexpected installation"
         );
-        let script = format!(
-            "$ErrorActionPreference='Stop'; Wait-Process -Id {pid} -Timeout 120 -ErrorAction SilentlyContinue; if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}; Copy-Item -LiteralPath {} -Destination {} -Force; try {{ Copy-Item -LiteralPath {} -Destination {} -Force; {installed}; Start-Process -FilePath {} -WorkingDirectory {} -ArgumentList @({data_arg}) }} catch {{ Copy-Item -LiteralPath {} -Destination {} -Force; throw }}",
-            q(&target),
-            q(&backup),
-            q(&source),
-            q(&target),
-            q(&target),
-            q(folder),
-            q(&backup),
-            q(&target)
+        let system = std::env::var_os("SystemRoot").context("Missing Windows directory")?;
+        command = std::process::Command::new(
+            PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
         );
-        command = std::process::Command::new("powershell.exe");
+        // Keep all paths and the server address out of the script source.
         command
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("updates/install.ps1"),
+            ])
+            .env("BRAZAP_UPDATE_PARENT", pid.to_string())
+            .env("BRAZAP_UPDATE_SOURCE", &source)
+            .env("BRAZAP_UPDATE_TARGET", target)
+            .env("BRAZAP_UPDATE_VERSION", &staged.version)
+            .env("BRAZAP_UPDATE_HASH", &staged.sha256)
+            .env("BRAZAP_UPDATE_SETUP", if setup { "1" } else { "0" })
+            .env("BRAZAP_UPDATE_ARGS", serde_json::to_string(&args)?)
+            .env("BRAZAP_UPDATE_LOG", config.logs_dir().join("update.log"))
             .creation_flags(0x08000000);
     }
     #[cfg(not(target_os = "windows"))]

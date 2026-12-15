@@ -100,8 +100,6 @@ pub(super) struct Panel {
     pub logging_out: bool,
     pub confirm_cache: bool,
     retention_menu: Option<&'static str>,
-    /// The speech model whose Delete was pressed once and awaits confirmation.
-    pub speech_delete: Option<&'static str>,
     /// `BRAZAP_MCP` override reported by the running service.
     pub mcp_override: Option<bool>,
     devices: Vec<String>,
@@ -127,7 +125,6 @@ impl State {
         self.preferences.retention_menu = None;
         tx.focus(self.preferences.page.tab_key(), tx.focus_visible());
         self.chat_filter_open = false;
-        self.preferences.speech_delete = None;
         if !self.preferences.saving {
             self.preferences.value = self.snapshot.settings.clone();
         }
@@ -300,7 +297,6 @@ impl State {
         if page == Page::Devices {
             self.request_preference("devices", json!({"action":"devices"}));
         }
-        self.preferences.speech_delete = None;
         self.preferences.error = None;
         if page == Page::Privacy {
             self.preferences.privacy_pending = true;
@@ -382,7 +378,12 @@ impl State {
                             .patched(&pending)
                             .unwrap_or_else(|_| accepted.clone());
                     }
+                    let transcription_changed = self.snapshot.settings.transcription.enabled
+                        != accepted.transcription.enabled;
                     self.snapshot.settings = accepted;
+                    if transcription_changed {
+                        self.refresh_transcription();
+                    }
                     if !newer {
                         self.notice = Some(("Settings saved".into(), None));
                     }
@@ -399,16 +400,6 @@ impl State {
                 self.save_preferences();
             }
             self.sync_floating();
-            return;
-        }
-        if action == "speech_model" {
-            match result {
-                // The next snapshot shows the download or the new selection.
-                Ok(_) => {
-                    let _ = self.tx.send(Command::Refresh);
-                }
-                Err(error) => self.preferences.error = Some(error),
-            }
             return;
         }
         match action {
@@ -464,7 +455,7 @@ impl State {
     }
 }
 
-/// The selected model's loading state or error, under the model picker.
+/// Show progress and failures without a separate model manager.
 fn transcription_status(s: &State) -> Option<String> {
     if !s.preferences.value.transcription.enabled {
         return None;
@@ -478,16 +469,16 @@ fn transcription_status(s: &State) -> Option<String> {
     }
     let model = || ("model", selected.title.to_owned());
     Some(match engine.status.as_str() {
+        "downloading" => locale::format(
+            "Downloading speech model… {percent}%",
+            &[("percent", engine.progress.unwrap_or(0).to_string())],
+        ),
         "loading" => super::locale::format("Loading {model}…", &[model()]),
         "error" | "unsupported" => super::locale::tr(
             engine
                 .error
                 .as_deref()
                 .unwrap_or("Voice transcription is unavailable."),
-        ),
-        "idle" if !engine.downloaded && engine.progress.is_none() => super::locale::format(
-            "{model} downloads the first time a voice message is transcribed.",
-            &[model()],
         ),
         _ => return None,
     })
@@ -702,7 +693,11 @@ pub(super) fn toggle(
     on: bool,
     change: impl Fn(&mut Settings) + 'static,
 ) -> El {
-    card(toggle_row(s, name, description, on, change))
+    target(
+        s,
+        name,
+        card(toggle_contents(name, description, on, change)),
+    )
 }
 
 fn group(rows: impl IntoIterator<Item = El>) -> El {
@@ -723,32 +718,37 @@ fn toggle_row(
     on: bool,
     change: impl Fn(&mut Settings) + 'static,
 ) -> El {
-    target(
-        s,
-        name,
-        row()
-            .w_full()
-            .gap(18.0)
-            .center_y()
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(5.0)
-                    .child(title(locale::tr(name), 13.0).wrap_anywhere())
-                    .child(label(locale::tr(description), 12.0, MUTED).wrap()),
-            )
-            .child(
-                Switch::new(on)
-                    .label(super::locale::tr(name))
-                    .hide_label()
-                    .on_toggle(move |s: &mut State| s.edit_preferences(&change))
-                    .build(kit())
-                    .description(locale::tr(description))
-                    .min_h(32.0)
-                    .px(4.0),
-            ),
-    )
+    target(s, name, toggle_contents(name, description, on, change))
+}
+
+fn toggle_contents(
+    name: &str,
+    description: &str,
+    on: bool,
+    change: impl Fn(&mut Settings) + 'static,
+) -> El {
+    row()
+        .w_full()
+        .gap(18.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .child(title(locale::tr(name), 13.0).wrap_anywhere())
+                .child(label(locale::tr(description), 12.0, MUTED).wrap()),
+        )
+        .child(
+            Switch::new(on)
+                .label(super::locale::tr(name))
+                .hide_label()
+                .on_toggle(move |s: &mut State| s.edit_preferences(&change))
+                .build(kit())
+                .description(locale::tr(description))
+                .min_h(32.0)
+                .px(4.0),
+        )
 }
 fn choices(name: &str) -> RadioGroup {
     RadioGroup::new(format!("settings-options-{name}"))
@@ -772,230 +772,12 @@ fn choice(name: &str, action: impl Fn(&mut State) + 'static) -> El {
         .on_press(action)
 }
 
-const TRASH: Icon = Icon {
-    name: "speech-model-delete",
-    view: 24.0,
-    body: r#"<path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-const DOWNLOAD: Icon = Icon {
-    name: "speech-model-download",
-    view: 24.0,
-    body: r#"<path d="M12 4v11m-5-5 5 5 5-5M5 20h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
 const DANGER: Color = Color {
     r: 0.95,
     g: 0.33,
     b: 0.33,
     a: 1.0,
 };
-
-/// A download size the way people read it: `85 MB`.
-fn model_size(bytes: u64) -> String {
-    format!("{} MB", (bytes as f64 / 1_000_000.0).round())
-}
-
-fn speech_action(s: &mut State, id: &'static str, action: &'static str) {
-    s.preferences.speech_delete = None;
-    s.preferences.error = None;
-    s.request_preference(
-        "speech_model",
-        json!({"name": "speech_model", "arguments": {"id": id, "action": action}}),
-    );
-}
-
-/// A small text button in a model row.
-fn model_button(name: String, color: Color, action: impl Fn(&mut State) + 'static) -> El {
-    row()
-        .h(28.0)
-        .px(11.0)
-        .gap(5.0)
-        .center()
-        .radius(8.0)
-        .fill(Color::WHITE.alpha(0.04))
-        .border(1.0, CONTROL_BORDER)
-        .role("button")
-        .label(name.clone())
-        .hover(Color::WHITE.alpha(0.08))
-        .press(Color::WHITE.alpha(0.12))
-        .motion(rune::tok::motion::SNAPPY)
-        .on_press(action)
-        .child(label(name, 11.0, color).font(super::locale::style(11.0, 600.0)))
-}
-
-/// One catalog model: its name and role, size and languages, what it is
-/// good at, and its state on the right: download, progress with cancel,
-/// use and delete, or in use. Mirrors Hex's model picker list
-/// (`rune_ui/picker/list.rs`), compacted for a settings card.
-fn model_row(s: &State, model: &'static crate::transcription::SpeechModel, width: f32) -> El {
-    let engine = &s.snapshot.transcription;
-    let state = engine.models.iter().find(|m| m.id == model.id);
-    let downloaded = state.is_some_and(|m| m.downloaded);
-    let progress = state.and_then(|m| m.progress);
-    let selected = s.preferences.value.transcription.model == model.id;
-    let size = model_size(model.bytes);
-    let languages = if model.id == "parakeet-v3" {
-        super::locale::format(
-            "{count} European languages",
-            &[("count", model.languages.to_string())],
-        )
-    } else {
-        super::locale::format(
-            "{count} languages",
-            &[("count", model.languages.to_string())],
-        )
-    };
-    let mut copy = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(3.0)
-        .child(
-            row()
-                .gap(8.0)
-                .flex_wrap()
-                .center_y()
-                .child(title(model.title, 13.0).wrap())
-                .child(
-                    label(
-                        super::locale::tr(model.role),
-                        11.0,
-                        if selected { MINT } else { MUTED },
-                    )
-                    .wrap(),
-                ),
-        )
-        .child(label(format!("{size} · {languages}"), 11.0, MUTED).wrap())
-        .child(label(super::locale::tr(model.detail), 11.0, INK.alpha(0.7)).wrap());
-    if let Some(credit) = model.attribution {
-        copy = copy.child(label(super::locale::tr(credit), 10.0, MUTED).wrap());
-    }
-    if let Some(error) = state.and_then(|m| m.error.as_deref()) {
-        copy = copy.child(label(super::locale::tr(error), 11.0, DANGER).wrap());
-    }
-    let id = model.id;
-    let mut actions = row().gap(8.0).center_y().flex_wrap();
-    if let Some(percent) = progress {
-        let fraction = percent.min(100) as f32 / 100.0;
-        actions = actions
-            .child(
-                col()
-                    .w(locale::scale(120.0))
-                    .gap(5.0)
-                    .child(
-                        row()
-                            .gap(4.0)
-                            .child(label(format!("{percent}%"), 11.0, INK))
-                            .child(label(
-                                super::locale::format("of {size}", &[("size", size.clone())]),
-                                11.0,
-                                MUTED,
-                            )),
-                    )
-                    .child(
-                        el().w_full()
-                            .h(5.0)
-                            .radius(999.0)
-                            .fill(Color::WHITE.alpha(0.08))
-                            .child(
-                                el().w_frac(fraction)
-                                    .h_full()
-                                    .radius(999.0)
-                                    .fill(MINT)
-                                    .motion(rune::tok::motion::SNAPPY),
-                            ),
-                    ),
-            )
-            .child(
-                el().size(26.0, 26.0)
-                    .center()
-                    .radius(8.0)
-                    .role("button")
-                    .label(super::locale::tr("Cancel download"))
-                    .help(super::locale::tr("Cancel download"))
-                    .hover(Color::WHITE.alpha(0.08))
-                    .on_press(move |s: &mut State| speech_action(s, id, "cancel"))
-                    .child(icon(&glyphs::CLOSE, 14.0).color(MUTED)),
-            );
-    } else if selected {
-        // The selected model downloads with the first voice message, so it never
-        // needs a download button of its own.
-        let mut status = row()
-            .gap(7.0)
-            .center_y()
-            .child(
-                el().size(7.0, 7.0)
-                    .radius(4.0)
-                    .fill(if downloaded { MINT } else { MUTED }),
-            )
-            .child(label(super::locale::tr("In use"), 12.0, INK));
-        if !downloaded {
-            status = status.help(super::locale::tr(
-                "Downloads with the first voice message to transcribe",
-            ));
-        }
-        actions = actions.child(status);
-    } else if downloaded {
-        if s.preferences.speech_delete == Some(id) {
-            actions = actions.child(model_button(
-                super::locale::format("Delete {size}?", &[("size", size.clone())]),
-                DANGER,
-                move |s: &mut State| speech_action(s, id, "delete"),
-            ));
-        } else {
-            actions = actions.child(
-                el().size(28.0, 28.0)
-                    .center()
-                    .radius(8.0)
-                    .role("button")
-                    .label(super::locale::tr("Delete"))
-                    .help(locale::tr(if s.config.connect.is_some() {
-                        "Delete this model from the server"
-                    } else {
-                        "Delete this model from this computer"
-                    }))
-                    .hover(Color::WHITE.alpha(0.08))
-                    .on_press(move |s: &mut State| s.preferences.speech_delete = Some(id))
-                    .child(icon(&TRASH, 15.0).color(MUTED)),
-            );
-        }
-        actions = actions.child(model_button(
-            super::locale::tr("Use"),
-            MINT,
-            move |s: &mut State| speech_action(s, id, "choose"),
-        ));
-    } else {
-        let name = super::locale::format("Download {size}", &[("size", size.clone())]);
-        actions = actions.child(
-            row()
-                .h(28.0)
-                .px(11.0)
-                .gap(5.0)
-                .center()
-                .radius(8.0)
-                .fill(Color::WHITE.alpha(0.04))
-                .border(1.0, CONTROL_BORDER)
-                .role("button")
-                .label(name.clone())
-                .hover(Color::WHITE.alpha(0.08))
-                .press(Color::WHITE.alpha(0.12))
-                .motion(rune::tok::motion::SNAPPY)
-                .on_press(move |s: &mut State| speech_action(s, id, "choose"))
-                .child(icon(&DOWNLOAD, 13.0).color(MINT))
-                .child(label(name, 11.0, MINT).font(super::locale::style(11.0, 600.0))),
-        );
-    }
-    let layout = if width < locale::scale(470.0) {
-        col().gap(10.0)
-    } else {
-        row().gap(14.0).center_y()
-    };
-    layout
-        .key(format!("speech-model-{id}"))
-        .w_full()
-        .py(12.0)
-        .child(copy)
-        .child(actions)
-}
 
 fn retention_label(days: u32) -> &'static str {
     match days {
@@ -1200,42 +982,15 @@ fn page_body(s: &State, mut body: El, content_width: f32, layer: &mut Vec<El>) -
                 ))
                 .child(toggle(s,
                     "Transcribe voice messages",
-                    "Convert voice messages on screen and new ones you receive to text. The speech model downloads the first time.",
+                    "Parakeet v3 transcribes visible and new voice messages in 25 languages. The first transcription downloads 740 MB.",
                     p.transcription.enabled,
                     |p| p.transcription.enabled = !p.transcription.enabled,
                 ));
-            if p.transcription.enabled {
-                let mut models = col()
-                    .gap(4.0)
-                    .child(target(s,"Speech model",title(super::locale::tr("Speech model"), 13.0)))
-                    .child(
-                        label(
-                            super::locale::tr(if s.config.connect.is_some() {
-                                "Only the selected model is kept on the server."
-                            } else {
-                                "Larger models understand more but transcribe more slowly. A model you choose downloads first; the current one keeps working until it is ready. Only the model in use is kept on this computer."
-                            }),
-                            11.0,
-                            MUTED,
-                        )
-                        .wrap(),
-                    );
-                for (index, model) in crate::transcription::MODELS.iter().enumerate() {
-                    if index > 0 {
-                        models = models.child(el().w_full().h(1.0).fill(BORDER));
-                    }
-                    models =
-                        models.child(target(s, model.title, model_row(s, model, content_width)));
-                }
-                if let Some(status) = transcription_status(s) {
-                    models = models.child(label(status, 11.0, MUTED).wrap());
-                }
-                body = body.child(card(models)).child(toggle(s,
-                    "Show re-transcribe button",
-                    "Show a button on this device to transcribe a message again with the selected model.",
-                    p.transcription.retranscribe,
-                    |p| p.transcription.retranscribe = !p.transcription.retranscribe,
-                ));
+            if let Some(status) = transcription_status(s) {
+                body = body.child(label(status, 12.0, MUTED).wrap());
+            }
+            if let Some(credit) = crate::transcription::MODELS[0].attribution {
+                body = body.child(label(locale::tr(credit), 11.0, MUTED).wrap());
             }
         }
         Page::Storage => {
@@ -1463,15 +1218,23 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
                 .child(body),
         );
     let mut header = row()
+        .key("settings-header")
         .min_h(64.0)
         .px(inset)
         .gap(12.0)
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], BORDER);
-    if !slim {
-        header = header.child(title(locale::tr("Settings"), 19.0).truncate());
-    }
-    header = header.child(search::input(s)).child(el().grow(1.0));
+    header = if slim {
+        header.child(search::input(s).grow(1.0))
+    } else {
+        header
+            .child(
+                title(locale::tr("Settings"), 19.0)
+                    .key("settings-heading")
+                    .truncate(),
+            )
+            .child(el().key("settings-spacer").grow(1.0))
+    };
     let saved = s
         .notice
         .as_ref()
@@ -1507,6 +1270,7 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
                 tx.focus("settings", false);
                 tx.instant();
             })
+            .key("settings-close")
             .focusable(true)
             .press_on_return()
             .focus_ring(1.5, -1.0, MINT),

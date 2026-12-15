@@ -35,25 +35,15 @@ impl Default for Settings {
 #[serde(default)]
 pub struct TranscriptionSettings {
     pub enabled: bool,
-    /// A [`crate::transcription::SpeechModel::id`]. Settings saved before this
-    /// option existed keep the original base model; ids of the earlier
-    /// whisper.cpp models (`base`, `small`, `large-v3-turbo`) read as their
-    /// transcribe.cpp successors.
-    #[serde(deserialize_with = "speech_model_id")]
+    /// Keep the wire field for older desktops, ignoring retired model choices.
+    #[serde(skip_deserializing)]
     pub model: String,
-    /// Offer "Transcribe again" on finished transcripts.
-    pub retranscribe: bool,
-}
-fn speech_model_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let id = String::deserialize(deserializer)?;
-    Ok(crate::transcription::SpeechModel::migrate(&id))
 }
 impl Default for TranscriptionSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             model: crate::transcription::DEFAULT_MODEL.into(),
-            retranscribe: false,
         }
     }
 }
@@ -258,8 +248,10 @@ impl Service {
             *self.updates.write().await = self.initial_update_state(value.update_channel);
             self.update_channel_changed.notify_one();
         }
+        if settings.transcription.enabled != value.transcription.enabled {
+            self.transcription_toggled(value.transcription.enabled);
+        }
         *settings = value.clone();
-        self.transcription_toggled(value.transcription.enabled);
         // Presence follows the window focus and this setting on the next desktop poll.
         self.changed();
         Ok((self.revision(), value))
@@ -418,7 +410,6 @@ mod tests {
 pub(crate) struct DesktopSettings {
     appearance: AppearanceSettings,
     notifications: NotificationSettings,
-    retranscribe: bool,
     pub channel: crate::updates::UpdateChannel,
 }
 
@@ -435,7 +426,6 @@ impl DesktopSettings {
         Self {
             appearance: settings.appearance.clone(),
             notifications: settings.notifications.clone(),
-            retranscribe: settings.transcription.retranscribe,
             channel: settings.update_channel,
         }
     }
@@ -443,7 +433,6 @@ impl DesktopSettings {
     pub(crate) fn overlay(&self, settings: &mut Settings) {
         settings.appearance.clone_from(&self.appearance);
         settings.notifications.clone_from(&self.notifications);
-        settings.transcription.retranscribe = self.retranscribe;
     }
 
     #[cfg(feature = "desktop")]
@@ -456,7 +445,7 @@ impl DesktopSettings {
 }
 
 // Leaf-level updates keep independent changes from different desktops intact.
-// Model selection has its own download and validation path on the server.
+// The speech model is fixed. Only the opt-in switch is shared.
 const SHARED: &[&str] = &[
     "/update_channel",
     "/mcp/enabled",

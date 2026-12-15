@@ -5,6 +5,7 @@ use crate::ui::{mcp, search::fold};
 use rune::{Key, KeyEvent, TextEdit};
 use std::time::{Duration, Instant};
 
+const FLASH: Duration = Duration::from_millis(450);
 const INPUT: &str = "settings-search";
 const RESULTS_TOP: &str = "settings-results-top";
 
@@ -40,7 +41,7 @@ impl Hit {
     }
     pub(in crate::ui) fn open(self, s: &mut State, tx: &mut Tx) {
         s.preferences_page(self.page);
-        tx.focus(self.page.tab_key(), true);
+        tx.focus(self.page.tab_key(), false);
         tx.scroll_into_view(self.page.tab_key());
         if self.name == self.page.name() {
             tx.scroll_to(&format!("settings-{}", self.page.name()), 0.0, 0.0);
@@ -56,9 +57,6 @@ impl Hit {
             .mcp
             .effective(s.preferences.mcp_override);
         let name = match (self.page, self.name) {
-            (Page::Transcription, _) if !s.preferences.value.transcription.enabled => {
-                "Transcribe voice messages"
-            }
             (Page::Mcp, "Connect your agent" | "Available tools") if !mcp_available => {
                 "Enable MCP server"
             }
@@ -69,7 +67,7 @@ impl Hit {
         search.highlight = Some((name, Instant::now()));
         search.reveal = true;
         tx.scroll_center(format!("setting-{name}"));
-        tx.wake_after(Duration::from_secs(3));
+        tx.wake_after(FLASH);
     }
 }
 
@@ -82,8 +80,8 @@ pub(in crate::ui) fn target(s: &State, name: &str, element: El) -> El {
     }
     element
         .radius(10.0)
-        .fill(MINT.alpha(0.1))
-        .border(1.0, MINT.alpha(0.6))
+        .fill(MINT.alpha(0.16))
+        .motion(motion::SNAP)
         .on_layout_tx(move |s: &mut State, _, tx| {
             tx.live_only();
             if s.preferences.search.reveal {
@@ -97,7 +95,7 @@ pub(in crate::ui) fn poll(s: &mut State) -> bool {
     let search = &mut s.preferences.search;
     if search
         .highlight
-        .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(3))
+        .is_some_and(|(_, at)| at.elapsed() >= FLASH)
     {
         search.highlight = None;
         search.reveal = false;
@@ -162,14 +160,6 @@ pub(in crate::ui) fn hits(s: &State, query: &str) -> Vec<Hit> {
         for name in ["Photos", "Videos", "Stickers", "Audio"] {
             add(Storage, name, &retention, None);
         }
-        for model in crate::transcription::MODELS {
-            add(
-                Transcription,
-                model.title,
-                &[model.role, model.detail, model.name],
-                None,
-            );
-        }
         for tool in mcp::catalog(s) {
             let name = tool["name"].as_str().unwrap_or_default();
             let group = mcp::tool_group(tool);
@@ -184,15 +174,14 @@ pub(super) fn input(s: &State) -> El {
     let edit = &s.preferences.search.edit;
     let mut field = row()
         .key("settings-search-field")
-        .max_w(420.0)
+        .w_full()
         .min_w(0.0)
-        .grow(1.0)
         .center_y()
         .gap(4.0)
         .child(
             rune_kit::TextInput::new(edit)
                 .leading_icon(&glyphs::SEARCH)
-                .placeholder(locale::tr("Search settings"))
+                .placeholder(locale::tr("Search"))
                 .width(None)
                 .height(38.0)
                 .on_edit(|s: &mut State| &mut s.preferences.search.edit)
@@ -205,6 +194,7 @@ pub(super) fn input(s: &State) -> El {
                 .on_key(navigate)
                 .build(kit())
                 .key(INPUT)
+                .label(locale::tr("Search settings"))
                 .min_w(0.0)
                 .grow(1.0),
         );
@@ -322,13 +312,6 @@ const SETTINGS: &[(Page, &str, &[&str])] = &[
         "WhatsApp account",
         &[
             "Account privacy settings are unavailable. You can manage them in WhatsApp on your phone.",
-        ],
-    ),
-    (
-        Transcription,
-        "Speech model",
-        &[
-            "Larger models understand more but transcribe more slowly. A model you choose downloads first; the current one keeps working until it is ready. Only the model in use is kept on this computer.",
         ],
     ),
     (
@@ -464,13 +447,11 @@ const SETTINGS: &[(Page, &str, &[&str])] = &[
         Transcription,
         "Transcribe voice messages",
         &[
-            "Convert voice messages on screen and new ones you receive to text. The speech model downloads the first time.",
+            "Parakeet v3 transcribes visible and new voice messages in 25 languages. The first transcription downloads 740 MB.",
+            "Speech model",
+            "Transcribe again",
+            "NVIDIA",
         ],
-    ),
-    (
-        Transcription,
-        "Show re-transcribe button",
-        &["Show a button on this device to transcribe a message again with the selected model."],
     ),
     (Privacy, "Last seen", &[]),
     (Privacy, "Online", &[]),

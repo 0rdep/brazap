@@ -324,9 +324,15 @@ upgrades. Brazap only offers newer versions on the chosen channel.
 
 | Scope | Stored preferences |
 | --- | --- |
-| Shared server profile in SQLite | Channel, privacy, media retention, transcription and speech model, MCP |
-| Each remote desktop in `clients/<server-hash>/desktop-settings.json` | Language, font, density, notifications and the **Transcribe again** button. The last observed channel is cached for offline installation. |
+| Shared server profile in SQLite | Channel, privacy, media retention, automatic transcription, MCP |
+| Each remote desktop in `clients/<server-hash>/desktop-settings.json` | Language, font, density and notifications. The last observed channel is cached for offline installation. |
 | Local mode | The local profile keeps its own settings in SQLite. |
+
+New profiles have automatic transcription off. A saved on or off value survives
+updates. The first transcription downloads Parakeet TDT v3 (740 MB) to the
+server. Old Whisper transcripts remain readable and searchable. **Transcribe
+again** replaces only the requested transcript, even when automatic transcription
+is off. Update the server for these changes to take effect in remote mode.
 
 Remote desktops start with a copy of the previous appearance and notification
 preferences. Later changes stay on that desktop. Native incoming notifications

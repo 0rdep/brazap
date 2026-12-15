@@ -1221,7 +1221,7 @@
   "Only photos, videos and voice messages can be sent as view once": "Only photos, videos and voice messages can be sent as view once",
   "Transcription": "Transcription",
   "Voice messages are converted to text on this computer. Audio never leaves your device.": "Voice messages are converted to text on this computer. Audio never leaves your device.",
-  "Convert voice messages on screen and new ones you receive to text. The speech model downloads the first time.": "Convert voice messages on screen and new ones you receive to text. The speech model downloads the first time.",
+  "Parakeet v3 transcribes visible and new voice messages in 25 languages. The first transcription downloads 740 MB.": "Parakeet v3 transcribes visible and new voice messages in 25 languages. The first transcription downloads 740 MB.",
   "Deleted on WhatsApp at {time}": "Deleted on WhatsApp at {time}",
   "Deleted on WhatsApp on {date} at {time}": "Deleted on WhatsApp on {date} at {time}",
   "{count} unseen updates": "{count} unseen updates",

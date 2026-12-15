@@ -142,42 +142,47 @@ pub(super) fn view(s: &State, slim: bool) -> El {
         })
         .build_tablist();
 
-    col()
+    let rail = col()
         .w(width(slim))
         .h_full()
         .px(if slim { 10.0 } else { 12.0 })
         .py(12.0)
         .gap(10.0)
-        .border_sides([0.0, 1.0, 0.0, 0.0], BORDER)
-        .child(
-            col()
-                .key("settings-pages")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_edge_fade(8.0)
-                .child(list),
-        )
-        .child(el().w_full().h(1.0).fill(BORDER))
-        .child(
-            item(&LOGOUT, "Log out", DANGER, slim)
-                .key("settings-logout")
-                .role("button")
-                .label(locale::tr("Log out"))
-                .help(locale::tr(if s.config.connect.is_some() {
-                    "Unlink the server from WhatsApp. Your saved history stays on the server."
-                } else {
-                    "Unlink this device from WhatsApp"
-                }))
-                .focusable(true)
-                .press_on_return()
-                .hover(DANGER.alpha(0.08))
-                .on_press(|s: &mut State| {
-                    s.preferences.logout = true;
-                    s.preferences.error = None;
-                }),
-        )
+        .border_sides([0.0, 1.0, 0.0, 0.0], BORDER);
+    let rail = if slim {
+        rail
+    } else {
+        rail.child(super::search::input(s))
+    };
+    rail.child(
+        col()
+            .key("settings-pages")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_edge_fade(8.0)
+            .child(list),
+    )
+    .child(el().w_full().h(1.0).fill(BORDER))
+    .child(
+        item(&LOGOUT, "Log out", DANGER, slim)
+            .key("settings-logout")
+            .role("button")
+            .label(locale::tr("Log out"))
+            .help(locale::tr(if s.config.connect.is_some() {
+                "Unlink the server from WhatsApp. Your saved history stays on the server."
+            } else {
+                "Unlink this device from WhatsApp"
+            }))
+            .focusable(true)
+            .press_on_return()
+            .hover(DANGER.alpha(0.08))
+            .on_press(|s: &mut State| {
+                s.preferences.logout = true;
+                s.preferences.error = None;
+            }),
+    )
 }

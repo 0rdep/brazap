@@ -619,7 +619,8 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         has_newer: false,
         loading_newer: false,
         history_generation: 0,
-        error: None,
+        error: (cfg!(windows) && std::env::args_os().any(|a| a == "--update-failed"))
+            .then(|| "Could not install the update. Try again.".into()),
         tx,
         rx: incoming,
         image_cache: None,
@@ -1344,7 +1345,7 @@ async fn worker(
                         }
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let method=match action {"devices"|"device_decide"|"revoke"|"invite"=>"brazap/devices","get"=>"brazap/settings","save"=>"brazap/settings/save","patch"=>"brazap/settings/patch","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing","speech_model"=>"brazap/call",_=>"brazap/updates"};
+                            let method=match action {"devices"|"device_decide"|"revoke"|"invite"=>"brazap/devices","get"=>"brazap/settings","save"=>"brazap/settings/save","patch"=>"brazap/settings/patch","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing",_=>"brazap/updates"};
                             let mut result=remote.request(method,args).await.map_err(|e|format!("{e:#}"));
                             if action=="privacy_set" && result.is_ok(){result=remote.request("brazap/privacy",json!({})).await.map_err(|e|format!("{e:#}"));}
                             if action!="typing" {emit(&events,&wake,Event::Preferences(action,result));}
@@ -2813,7 +2814,12 @@ fn receive_snapshot(
         }
         let refreshed = state.snapshot.revision != snapshot.revision;
         let statuses_changed = state.snapshot.statuses != snapshot.statuses;
+        let transcription_changed = state.snapshot.settings.transcription.enabled
+            != snapshot.settings.transcription.enabled;
         state.snapshot = snapshot;
+        if transcription_changed {
+            state.refresh_transcription();
+        }
         if statuses_changed {
             stories::sync_statuses(state, tx);
         }
@@ -3953,7 +3959,8 @@ impl State {
         let Some(chat) = self.selected.clone() else {
             return;
         };
-        if !self.snapshot.settings.transcription.enabled
+        let automatic = self.snapshot.settings.transcription.enabled;
+        if (!automatic && (!redo || retry.is_empty()))
             || self.snapshot.transcription.status == "unsupported"
         {
             return;
@@ -3967,7 +3974,7 @@ impl State {
                     && (retry
                         .iter()
                         .any(|(sender, id)| *sender == m.sender && *id == m.id)
-                        || !self.transcript(m).is_some_and(|t| t.finished()))
+                        || (automatic && !self.transcript(m).is_some_and(|t| t.finished())))
             })
             .map(|m| (m.sender.clone(), m.id.clone()))
             .collect();
@@ -3997,6 +4004,14 @@ impl State {
             retry,
             redo,
         ));
+    }
+
+    fn refresh_transcription(&mut self) {
+        self.transcript_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.transcript_request.clear();
+        self.transcripts.retain(|_, t| t.finished());
+        self.request_transcripts(Vec::new(), false);
     }
 
     /// The newest transcript of a voice message: polled results first, then

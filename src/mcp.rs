@@ -809,7 +809,7 @@ pub(crate) fn tools() -> Value {
         ),
         (
             "transcribe_audio",
-            "Transcribe a voice message on this computer with the speech model selected in Settings (Whisper or Parakeet, automatic language detection). Voice messages already transcribed also carry a transcript in read_messages. Waits up to wait_seconds (default 120) and returns status done, failed, queued or running, plus the model that produced the text. Pass retranscribe to replace a finished transcript with a fresh one from the model selected in Settings.",
+            "Transcribe a voice message on this computer with Parakeet v3 (automatic language detection) when transcription is enabled. Voice messages already transcribed also carry a transcript in read_messages. Waits up to wait_seconds (default 120) and returns status done, failed, queued or running, plus the model that produced the text. Pass retranscribe to replace a finished transcript with a fresh one from Parakeet v3.",
             json!({"chat":{"type":"string"},"sender":{"type":"string"},"id":{"type":"string"},"wait_seconds":{"type":"integer","minimum":0,"maximum":600},"retranscribe":{"type":"boolean","description":"Transcribe again even if a transcript exists"}}),
             vec!["chat", "sender", "id"],
             false,

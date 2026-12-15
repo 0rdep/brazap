@@ -175,9 +175,15 @@ window. Opening an already running/tray app does not restart it.
 
 The app picks its download from how it is installed:
 
-- **Windows** (setup or standalone): replaces `brazap.exe` in place and keeps the
-  previous executable as `*.exe.previous` for recovery if replacement or launch
-  fails.
+- **Windows** (setup or standalone) normally replaces `brazap.exe` atomically,
+  retries temporary file locks and keeps `*.exe.previous` for recovery. When the
+  folder is unwritable or replacement has already failed, the next check stages
+  the verified setup executable for a per-user installation. After the user
+  chooses to restart or launches again, the installer runs without elevation
+  under `%LOCALAPPDATA%\Programs` and reopens the same profile. Use the Start
+  menu shortcut if an old pinned shortcut points at the original installation.
+  The helper logs failures to `logs/update.log` and restarts the old app once
+  without applying the pending update again.
 - **macOS app** (`*.app/Contents/MacOS/brazap`): extracts the `.app.zip` beside
   the bundle, swaps the whole bundle and reopens it with `open`. A failed swap
   restores the old bundle and discards the download.
@@ -187,6 +193,14 @@ The app picks its download from how it is installed:
   directory the user cannot write, such as an app macOS runs from a translocated
   copy): nothing is downloaded. The sidebar shows **Download update**, which opens
   the release page.
+
+### Repair an older Windows dev installation
+
+If an older dev build offers only **Download update**, exit Brazap from the
+tray and run [repair-windows-dev.ps1](../scripts/repair-windows-dev.ps1) in
+PowerShell as your regular Windows user. It downloads the newest available
+Windows dev installer, verifies its SHA-256 and installs per user. Open Brazap
+from the Start menu afterward. The script leaves the data directory intact.
 
 ## Manually verify an update
 

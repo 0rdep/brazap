@@ -1,5 +1,5 @@
 use super::{Command, State, locale, view::*};
-use rune::{El, Icon, LiveRegion, LoopSpec, Tx, icon, row};
+use rune::{El, Icon, LiveRegion, LoopSpec, Tx, el, icon, row};
 use std::time::{Duration, Instant};
 
 const UPDATE: Icon = Icon {
@@ -7,6 +7,28 @@ const UPDATE: Icon = Icon {
     view: 24.0,
     body: r#"<path d="M12 16V4m-4 4 4-4 4 4M5 15v5h14v-5" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+const DOWNLOAD_ARROW: Icon = Icon {
+    name: "update-download-arrow",
+    view: 24.0,
+    body: r#"<path d="M12 3v12m-5-5 5 5 5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+const TRAY: Icon = Icon {
+    name: "update-download-tray",
+    view: 24.0,
+    body: r#"<path d="M3 16v3a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>"#,
+};
+
+fn progress_icon(reduced_motion: bool) -> El {
+    let mut arrow = icon(&DOWNLOAD_ARROW, 18.0).color(MINT);
+    if !reduced_motion {
+        arrow = arrow.looping(LoopSpec::slide(1.15, [0.0, -0.10], [0.0, 0.10]).fps(24.0));
+    }
+    el().size(18.0, 18.0)
+        .a11y_hidden()
+        .child(icon(&TRAY, 18.0).color(MINT).absolute(0.0, 0.0))
+        .child(arrow)
+}
 
 pub(super) struct Pending {
     instance: String,
@@ -149,10 +171,6 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
         "Update available"
     });
     let compact = compact(s);
-    let mut glyph = icon(&UPDATE, 14.0).color(MINT).a11y_hidden();
-    if downloading && !reduced_motion {
-        glyph = glyph.looping(LoopSpec::rotation(1.6));
-    }
     let footer = row()
         .key("sidebar-update-footer")
         .w_full()
@@ -170,7 +188,7 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
         .min_w(0.0)
         .wrap();
     if downloading {
-        return Some(footer.child(glyph).child(message));
+        return Some(footer.child(progress_icon(reduced_motion)).child(message));
     }
     let mut button = row()
         .key("sidebar-update")
@@ -210,7 +228,7 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
         } else {
             locale::tr(action)
         })
-        .child(glyph)
+        .child(icon(&UPDATE, 14.0).color(MINT).a11y_hidden())
         .child(
             label(locale::tr(action), 11.0, MINT)
                 .shrink()
