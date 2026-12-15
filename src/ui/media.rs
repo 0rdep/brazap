@@ -426,7 +426,9 @@ pub(super) fn tile(s: &State, message: &Message, w: f32, h: f32, scope: &str) ->
     let key = format!("media-{scope}-{}-{}", message.sender, message.id);
     let open = s.media_menu.as_ref().is_some_and(|(id, _)| id == &key);
     let m = message.clone();
+    let context = message.clone();
     let mut preview = el()
+        .on_secondary_press(move |s: &mut State, p, _| s.message_menu(context.clone(), p))
         .key(key.clone())
         .size(w, h)
         .radius(10.0)

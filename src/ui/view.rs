@@ -657,7 +657,7 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         layer.push(call);
     }
     super::global_search::dialog(s, &mut layer);
-    if let Some(mcp) = super::mcp::modal(s) {
+    if let Some(mcp) = super::mcp::modal(s).or_else(|| super::preferences::device_modal(s)) {
         layer.push(mcp);
     }
     rune_kit::root(root, layer).on_paste_content(|s: &mut State, content, _| s.paste_chat(content))

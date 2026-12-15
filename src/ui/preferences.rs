@@ -9,8 +9,12 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 mod about;
+mod devices;
+pub(super) use devices::{device_modal, link_device};
 mod appearance;
 mod navigation;
+pub(super) mod search;
+use search::target;
 mod shortcuts;
 
 const MINUS: Icon = Icon {
@@ -79,6 +83,7 @@ impl Page {
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
+    search: search::Search,
     pub page: Page,
     pub value: Settings,
     pub loading: bool,
@@ -100,6 +105,13 @@ pub(super) struct Panel {
     /// `BRAZAP_MCP` override reported by the running service.
     pub mcp_override: Option<bool>,
     devices: Vec<String>,
+    names: BTreeMap<String, String>,
+    invitation_open: bool,
+    show_id: bool,
+    pub decision_error: bool,
+    deciding: bool,
+    pub tools_open: bool,
+    pub tool_collapsed: [bool; 2],
     current_device: Option<String>,
     invitation: Option<(String, std::time::Instant)>,
     device_pending: bool,
@@ -110,6 +122,7 @@ impl State {
             tx.instant();
         }
         self.close_search();
+        self.preferences.search = Default::default();
         self.preferences.open = true;
         self.preferences.retention_menu = None;
         tx.focus(self.preferences.page.tab_key(), tx.focus_visible());
@@ -268,10 +281,18 @@ impl State {
         self.preferences.save_value = Some(self.preferences.value.clone());
         self.request_preference(action, args);
     }
+    pub(super) fn reset_settings_search(&mut self) -> bool {
+        if self.preferences.search.edit.text.is_empty() {
+            return false;
+        }
+        self.preferences.search = Default::default();
+        true
+    }
     pub(super) fn preferences_page(&mut self, page: Page) {
         if page == Page::Connection {
             self.connection = ConnectionPanel::new(&self.config);
         }
+        self.preferences.search = Default::default();
         self.preferences.page = page;
         self.preferences.retention_menu = None;
         self.preferences.invitation = None;
@@ -294,7 +315,16 @@ impl State {
         }
     }
     pub(super) fn receive_preferences(&mut self, action: &str, result: Result<Value, String>) {
-        if matches!(action, "devices" | "invite" | "revoke" | "approve") {
+        if action == "device_decide" {
+            self.preferences.deciding = false;
+            self.preferences.decision_error = result.is_err();
+            if self.preferences.open && self.preferences.page == Page::Devices {
+                self.request_preference("devices", json!({"action":"devices"}));
+            }
+            let _ = self.tx.send(Command::Refresh);
+            return;
+        }
+        if matches!(action, "devices" | "invite" | "revoke") {
             self.preferences.device_pending = false;
             if !self.preferences.open || self.preferences.page != Page::Devices {
                 return;
@@ -304,6 +334,8 @@ impl State {
                 Err(error) => self.preferences.error = Some(error),
                 Ok(data) if action == "devices" => {
                     self.preferences.current_device = data["current"].as_str().map(str::to_owned);
+                    self.preferences.names =
+                        serde_json::from_value(data["names"].clone()).unwrap_or_default();
                     self.preferences.devices =
                         serde_json::from_value(data["devices"].clone()).unwrap_or_default()
                 }
@@ -500,43 +532,85 @@ pub(super) fn connection_button(s: &State) -> El {
 
 pub(super) fn connection_view(s: &State) -> El {
     let p = &s.connection;
-    let mut body =
-        col()
-            .gap(16.0)
-            .child(section(
-                "Connection mode",
-                "Local is the default. Switching restarts Brazap and keeps each profile separate.",
-            ))
-            .child(
-                choices("Connection mode")
-                    .selected(usize::from(p.remote))
-                    .items(["Local", "Remote server"].into_iter().enumerate().map(
-                        |(index, name)| {
-                            RadioItem::new(name, locale::tr(name))
-                                .visual(option(name, p.remote == (index == 1)))
-                        },
-                    ))
-                    .on_select(|s: &mut State, index, _| {
-                        s.connection.remote = index == 1;
-                        s.connection.error = None;
-                    })
-                    .build(),
-            );
+    let options = RadioGroup::new("settings-connection-mode")
+        .label(locale::tr("Connection mode"))
+        .container(col().w_full().gap(8.0))
+        .selected(usize::from(p.remote))
+        .items(
+            [
+                (
+                    "Local",
+                    Page::Appearance.icon(),
+                    "Run WhatsApp and store your history on this computer.",
+                ),
+                (
+                    "Remote server",
+                    Page::Connection.icon(),
+                    "Use the WhatsApp session and history on your server.",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, glyph, description))| {
+                let selected = p.remote == (index == 1);
+                let mut line = row()
+                    .w_full()
+                    .center_y()
+                    .gap(12.0)
+                    .child(icon(glyph, 19.0).color(if selected { MINT } else { MUTED }))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(title(locale::tr(name), 14.0).wrap())
+                            .child(label(locale::tr(description), 12.0, MUTED).wrap()),
+                    );
+                if selected {
+                    line = line.child(icon(&glyphs::CHECK, 16.0).color(MINT));
+                }
+                RadioItem::new(name, locale::tr(name))
+                    .description(locale::tr(description))
+                    .visual(target(s, name, option_surface(line, selected)))
+            }),
+        )
+        .on_select(|s: &mut State, index, _| {
+            s.connection.remote = index == 1;
+            s.connection.error = None;
+        })
+        .build();
+    let mut body = col()
+        .w_full()
+        .gap(16.0)
+        .child(section(
+            "Connection mode",
+            "Local is the default. Switching restarts Brazap and keeps each profile separate.",
+        ))
+        .child(options);
     if p.remote {
-        body=body.child(label(super::locale::tr("Enter the server hostname or WSS address. New devices need an invitation or approval."),12.0,MUTED).wrap())
-            .child(rune_kit::TextInput::new(&p.address)
-                .width(None).placeholder("wss://brazap.example.org")
-                .on_edit(|s:&mut State|&mut s.connection.address)
-                .on_change(|s:&mut State,_|s.connection.error=None).build(kit()));
-    } else {
-        body = body.child(
-            label(
-                super::locale::tr("Run WhatsApp and store your history on this computer."),
-                12.0,
-                MUTED,
+        let field = col()
+            .gap(9.0)
+            .child(title(locale::tr("Server address"), 13.0))
+            .child(
+                rune_kit::TextInput::new(&p.address)
+                    .width(None)
+                    .height(38.0)
+                    .placeholder("wss://brazap.example.org")
+                    .on_edit(|s: &mut State| &mut s.connection.address)
+                    .on_change(|s: &mut State, _| s.connection.error = None)
+                    .build(kit()),
             )
-            .wrap(),
-        );
+            .child(
+                label(
+                    locale::tr(
+                        "Check the code on a linked device when connecting for the first time.",
+                    ),
+                    12.0,
+                    MUTED,
+                )
+                .wrap(),
+            );
+        body = body.child(card(field));
     }
     if let Some(error) = p.error {
         body = body.child(label(super::locale::tr(error), 12.0, DANGER).wrap());
@@ -571,13 +645,17 @@ pub(super) fn connection_view(s: &State) -> El {
     if p.open {
         controls = controls.child(choice("Cancel", |s| s.connection.open = false));
     }
-    let panel = card(body.child(controls));
+    let panel = body.child(controls.flex_wrap());
     if p.open {
         col()
             .w_full()
             .h_full()
             .center()
-            .child(col().w(460.0).child(panel))
+            .padding(18.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(glass(panel.max_w(490.0).padding(22.0)).radius(20.0))
     } else {
         panel
     }
@@ -603,99 +681,6 @@ fn copy_code(code: &str) -> El {
         }))
 }
 
-pub(super) fn link_device(s: &State, id: &str) -> El {
-    let mut panel=col().w(440.0).gap(16.0).padding(24.0).radius(20.0).fill(PANEL).border(1.0,BORDER)
-        .child(title(super::locale::tr("Sync devices"),22.0))
-        .child(label(s.config.connect.as_deref().unwrap_or_default(),13.0,MINT).wrap_anywhere())
-        .child(label(super::locale::tr("Enter an invitation from the server or a linked device."),13.0,INK).wrap())
-        .child(code_input(s,"Invitation code"))
-        .child(label(super::locale::tr("Or approve this device code in Settings → Sync devices, then connect without an invitation."),12.0,MUTED).wrap())
-        .child(copy_code(id));
-    if let Some(error) = &s.startup_error {
-        panel = panel.child(label(super::locale::tr(error), 12.0, DANGER).wrap());
-    }
-    col().w_full().h_full().center().child(
-        panel.child(
-            button("Connect to server", |s, _| {
-                s.linking = true;
-                let _ =
-                    s.tx.send(Command::LinkDevice(s.sync_edit.text.trim().to_owned()));
-            })
-            .disabled(s.linking),
-        ),
-    )
-}
-
-fn devices(s: &State, body: El) -> El {
-    let p = &s.preferences;
-    let mut invite = col()
-        .gap(12.0)
-        .child(
-            label(
-                super::locale::tr(
-                    "Invitations work once for five minutes. A new code replaces the previous one.",
-                ),
-                12.0,
-                MUTED,
-            )
-            .wrap(),
-        )
-        .child(
-            button("Generate invitation", |s, _| {
-                s.preferences.device_pending = true;
-                s.request_preference("invite", json!({"action":"invite"}));
-            })
-            .disabled(p.device_pending)
-            .opacity(if p.device_pending { 0.5 } else { 1.0 }),
-        );
-    if let Some((code, at)) = &p.invitation
-        && at.elapsed().as_secs() < 300
-    {
-        invite = invite.child(copy_code(code));
-    }
-    let disabled = p.device_pending || s.sync_edit.text.trim().len() != 64;
-    let approval = col()
-        .gap(12.0)
-        .child(title(locale::tr("Device code"), 13.0))
-        .child(code_input(s, "Device code"))
-        .child(
-            secondary("Approve device", |s| {
-                s.preferences.device_pending = true;
-                s.request_preference(
-                    "approve",
-                    json!({"action":"approve","id":s.sync_edit.text.trim()}),
-                );
-            })
-            .disabled(disabled)
-            .opacity(if disabled { 0.5 } else { 1.0 }),
-        );
-    let mut body = body
-        .child(section("Sync devices", "Linked devices have full access to this server, including messages and device management."))
-        .child(card(invite))
-        .child(card(approval));
-    for id in &p.devices {
-        let target = id.clone();
-        body = body.child(card(
-            row()
-                .center_y()
-                .gap(12.0)
-                .child(label(id, 12.0, INK).min_w(0.0).grow(1.0).wrap_anywhere())
-                .child(if p.current_device.as_ref() == Some(id) {
-                    label(super::locale::tr("This device"), 12.0, MINT)
-                } else {
-                    secondary("Revoke", move |s| {
-                        s.preferences.device_pending = true;
-                        s.request_preference("revoke", json!({"action":"revoke","id":target}));
-                    })
-                    .color(DANGER)
-                    .disabled(p.device_pending)
-                    .opacity(if p.device_pending { 0.5 } else { 1.0 })
-                }),
-        ));
-    }
-    body
-}
-
 pub(super) fn section(name: &str, description: &str) -> El {
     col()
         .w_full()
@@ -711,12 +696,13 @@ pub(super) fn card(body: El) -> El {
         .border(1.0, BORDER)
 }
 pub(super) fn toggle(
+    s: &State,
     name: &str,
     description: &str,
     on: bool,
     change: impl Fn(&mut Settings) + 'static,
 ) -> El {
-    card(toggle_row(name, description, on, change))
+    card(toggle_row(s, name, description, on, change))
 }
 
 fn group(rows: impl IntoIterator<Item = El>) -> El {
@@ -731,33 +717,38 @@ fn group(rows: impl IntoIterator<Item = El>) -> El {
 }
 
 fn toggle_row(
+    s: &State,
     name: &str,
     description: &str,
     on: bool,
     change: impl Fn(&mut Settings) + 'static,
 ) -> El {
-    row()
-        .w_full()
-        .gap(18.0)
-        .center_y()
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(5.0)
-                .child(title(locale::tr(name), 13.0).wrap_anywhere())
-                .child(label(locale::tr(description), 12.0, MUTED).wrap()),
-        )
-        .child(
-            Switch::new(on)
-                .label(super::locale::tr(name))
-                .hide_label()
-                .on_toggle(move |s: &mut State| s.edit_preferences(&change))
-                .build(kit())
-                .description(locale::tr(description))
-                .min_h(32.0)
-                .px(4.0),
-        )
+    target(
+        s,
+        name,
+        row()
+            .w_full()
+            .gap(18.0)
+            .center_y()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .child(title(locale::tr(name), 13.0).wrap_anywhere())
+                    .child(label(locale::tr(description), 12.0, MUTED).wrap()),
+            )
+            .child(
+                Switch::new(on)
+                    .label(super::locale::tr(name))
+                    .hide_label()
+                    .on_toggle(move |s: &mut State| s.edit_preferences(&change))
+                    .build(kit())
+                    .description(locale::tr(description))
+                    .min_h(32.0)
+                    .px(4.0),
+            ),
+    )
 }
 fn choices(name: &str) -> RadioGroup {
     RadioGroup::new(format!("settings-options-{name}"))
@@ -1029,12 +1020,8 @@ fn set_retention(settings: &mut Settings, kind: &str, days: u32) {
     }
 }
 
-pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<El>) -> El {
-    let slim = width < locale::scale(610.0);
-    let inset = if slim { 16.0 } else { 24.0 };
-    let content_width = (width - navigation::width(slim)).min(740.0) - inset * 2.0;
+fn page_body(s: &State, mut body: El, content_width: f32, layer: &mut Vec<El>) -> El {
     let p = &s.preferences.value;
-    let mut body = col().w_full().max_w(740.0).padding(inset).gap(16.0);
     match s.preferences.page {
         Page::Appearance => body = appearance::view(s, body),
         Page::Notifications => {
@@ -1045,18 +1032,21 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
                 ))
                 .child(group([
                     toggle_row(
+                        s,
                         "Desktop notifications",
                         "Show new message notifications.",
                         p.notifications.enabled,
                         |p| p.notifications.enabled = !p.notifications.enabled,
                     ),
                     toggle_row(
+                        s,
                         "Notification sound",
                         "Play a sound when a notification arrives.",
                         p.notifications.sound,
                         |p| p.notifications.sound = !p.notifications.sound,
                     ),
                     toggle_row(
+                        s,
                         "Message previews",
                         "Include the sender and message content in notifications.",
                         p.notifications.preview,
@@ -1088,32 +1078,36 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
                     },
                 ))
                 .child(group([
-                    toggle_row(
+                    toggle_row(s,
                         "Keep deleted messages visible",
                         "Retain the content and mark messages deleted on WhatsApp.",
                         p.privacy.retain_deleted,
                         |p| p.privacy.retain_deleted = !p.privacy.retain_deleted,
                     ),
-                    toggle_row(
+                    toggle_row(s,
                         "Send read receipts",
                         "Mark messages read on WhatsApp when opening a chat.",
                         p.privacy.send_read_receipts,
                         |p| p.privacy.send_read_receipts = !p.privacy.send_read_receipts,
                     ),
-                    toggle_row(
+                    toggle_row(s,
                         "Send typing indicator",
                         "Let others know when you are writing.",
                         p.privacy.send_typing,
                         |p| p.privacy.send_typing = !p.privacy.send_typing,
                     ),
-                    toggle_row(
+                    toggle_row(s,
                         "Announce online presence",
                         "Report this device as online while the app window is in use. WhatsApp only tells a device that is online when contacts are online or were last seen.",
                         p.privacy.show_online,
                         |p| p.privacy.show_online = !p.privacy.show_online,
                     ),
                 ]));
-            body = body.child(title(locale::tr("WhatsApp account"), 17.0).wrap());
+            body = body.child(target(
+                s,
+                "WhatsApp account",
+                title(locale::tr("WhatsApp account"), 17.0).wrap(),
+            ));
             if !s.preferences.privacy_pending
                 && s.preferences.privacy.is_empty()
                 && s.preferences.error.is_none()
@@ -1191,7 +1185,7 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
                         })
                         .build(),
                 );
-                body = body.child(card(line));
+                body = body.child(target(s, name, card(line)));
             }
         }
         Page::Transcription => {
@@ -1204,7 +1198,7 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
                         "Voice messages are converted to text on this computer. Audio never leaves your device."
                     },
                 ))
-                .child(toggle(
+                .child(toggle(s,
                     "Transcribe voice messages",
                     "Convert voice messages on screen and new ones you receive to text. The speech model downloads the first time.",
                     p.transcription.enabled,
@@ -1213,7 +1207,7 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
             if p.transcription.enabled {
                 let mut models = col()
                     .gap(4.0)
-                    .child(title(super::locale::tr("Speech model"), 13.0))
+                    .child(target(s,"Speech model",title(super::locale::tr("Speech model"), 13.0)))
                     .child(
                         label(
                             super::locale::tr(if s.config.connect.is_some() {
@@ -1230,12 +1224,13 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
                     if index > 0 {
                         models = models.child(el().w_full().h(1.0).fill(BORDER));
                     }
-                    models = models.child(model_row(s, model, content_width));
+                    models =
+                        models.child(target(s, model.title, model_row(s, model, content_width)));
                 }
                 if let Some(status) = transcription_status(s) {
                     models = models.child(label(status, 11.0, MUTED).wrap());
                 }
-                body = body.child(card(models)).child(toggle(
+                body = body.child(card(models)).child(toggle(s,
                     "Show re-transcribe button",
                     "Show a button on this device to transcribe a message again with the selected model.",
                     p.transcription.retranscribe,
@@ -1286,19 +1281,23 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
                         }
                     })
                     .build(kit(), layer);
-                row()
-                    .center_y()
-                    .flex_wrap()
-                    .gap(12.0)
-                    .child(
-                        row()
-                            .grow(1.0)
-                            .gap(10.0)
-                            .center_y()
-                            .child(icon(glyph, 18.0).color(MUTED).a11y_hidden())
-                            .child(title(locale::tr(name), 13.0)),
-                    )
-                    .child(select)
+                target(
+                    s,
+                    name,
+                    row()
+                        .center_y()
+                        .flex_wrap()
+                        .gap(12.0)
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .gap(10.0)
+                                .center_y()
+                                .child(icon(glyph, 18.0).color(MUTED).a11y_hidden())
+                                .child(title(locale::tr(name), 13.0)),
+                        )
+                        .child(select),
+                )
             });
             body = body.child(group(rows));
             body = body.child(
@@ -1332,12 +1331,12 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
             );
         }
         Page::Shortcuts => {
-            body = shortcuts::view(body);
+            body = shortcuts::view(s, body);
         }
         Page::Mcp => {
             body = super::mcp::view(s, body);
         }
-        Page::Devices => body = devices(s, body),
+        Page::Devices => body = devices::view(s, body),
         Page::Connection => body = body.child(connection_view(s)),
         Page::Debug => {
             body = body
@@ -1345,10 +1344,14 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
                     "Debug",
                     "Storage, local files, and live memory diagnostics.",
                 ))
-                .child(button("Open memory diagnostics", |s, _| {
-                    s.diagnostics.open = true;
-                    s.diagnostics.next_sample = 0.0;
-                }));
+                .child(target(
+                    s,
+                    "Open memory diagnostics",
+                    button("Open memory diagnostics", |s, _| {
+                        s.diagnostics.open = true;
+                        s.diagnostics.next_sample = 0.0;
+                    }),
+                ));
             let report = &s.preferences.report;
             if let Some(items) = report["items"].as_array().filter(|items| !items.is_empty()) {
                 body = body.child(
@@ -1391,7 +1394,9 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
             ] {
                 let path = report[key].as_str().unwrap_or("").to_owned();
                 let missing = path.is_empty();
-                folders = folders.child(
+                folders = folders.child(target(
+                    s,
+                    name,
                     secondary(name, move |s| {
                         if let Err(e) = open_folder(&path) {
                             s.preferences.error = Some(e.to_string());
@@ -1399,16 +1404,30 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
                     })
                     .disabled(missing)
                     .opacity(if missing { 0.5 } else { 1.0 }),
-                );
+                ));
             }
             body = body.child(folders)
-                .child(secondary("Refresh storage", |s| s.request_preference("get", json!({}))))
+                .child(target(s,"Refresh storage",secondary("Refresh storage", |s| s.request_preference("get", json!({})))))
                 .child(el().w_full().h(1.0).fill(BORDER))
                 .child(label(locale::tr("Clears thumbnails and avatars. Saved messages and original media stay in SQLite."), 12.0, MUTED).wrap())
-                .child(secondary("Clear cache", |s| s.preferences.confirm_cache = true).color(DANGER));
+                .child(target(s,"Clear cache",secondary("Clear cache", |s| s.preferences.confirm_cache = true).color(DANGER)));
         }
         Page::About => body = body.child(about::view(s, content_width)),
     }
+    body
+}
+
+pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<El>) -> El {
+    let slim = width < locale::scale(610.0);
+    let inset = if slim { 16.0 } else { 24.0 };
+    let content_width = (width - navigation::width(slim)).min(740.0) - inset * 2.0;
+    let filtering = !s.preferences.search.edit.text.trim().is_empty();
+    let panel = col().w_full().max_w(740.0).padding(inset).gap(16.0);
+    let body = if filtering {
+        search::results(s, panel)
+    } else {
+        page_body(s, panel, content_width, layer)
+    };
     let page = s.preferences.page;
     let transition = if reduced_motion {
         Transition::identity()
@@ -1426,7 +1445,11 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
         .h_full()
         .child(
             col()
-                .key(format!("settings-{}", page.name()))
+                .key(if filtering {
+                    "settings-results".to_owned()
+                } else {
+                    format!("settings-{}", page.name())
+                })
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -1444,18 +1467,19 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
         .px(inset)
         .gap(12.0)
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], BORDER)
-        .child(
-            title(locale::tr("Settings"), 19.0)
-                .min_w(0.0)
-                .grow(1.0)
-                .truncate(),
-        );
+        .border_sides([0.0, 0.0, 1.0, 0.0], BORDER);
+    if !slim {
+        header = header.child(title(locale::tr("Settings"), 19.0).truncate());
+    }
+    header = header.child(search::input(s)).child(el().grow(1.0));
     let saved = s
         .notice
         .as_ref()
         .is_some_and(|(notice, _)| notice == "Settings saved");
-    if s.preferences.error.is_none() && (s.preferences.saving || saved || s.preferences.loading) {
+    if width >= locale::scale(720.0)
+        && s.preferences.error.is_none()
+        && (s.preferences.saving || saved || s.preferences.loading)
+    {
         let status = if s.preferences.saving {
             "Saving…"
         } else if saved {
@@ -1472,12 +1496,8 @@ pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<
             .label(locale::tr(status));
         if status == "Settings saved" {
             feedback = feedback.child(icon(&glyphs::CHECK, 16.0).color(MINT));
-        } else if width < locale::scale(380.0) {
-            feedback = feedback.child(icon(&CLOCK, 16.0).color(MUTED).help(locale::tr(status)));
         }
-        if width >= locale::scale(380.0) {
-            feedback = feedback.child(label(locale::tr(status), 12.0, MUTED));
-        }
+        feedback = feedback.child(label(locale::tr(status), 12.0, MUTED));
         header = header.child(feedback);
     }
     let mut root = col().w_full().h_full().child(

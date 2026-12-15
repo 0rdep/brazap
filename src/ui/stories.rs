@@ -99,6 +99,7 @@ impl State {
         }
     }
     pub(super) fn close_story(&mut self) {
+        self.close_context_menu();
         self.story = None;
         self.close_viewer();
         self.stop_voice();
@@ -188,6 +189,7 @@ impl State {
     }
 
     pub(super) fn step_story(&mut self, forward: bool) {
+        self.close_context_menu();
         let Some(story) = &mut self.story else {
             return;
         };
@@ -549,7 +551,9 @@ fn feed_bubble(s: &State, update: &StatusUpdate) -> El {
         m.sender_name.clone()
     };
     let (sender, id) = (m.sender.clone(), m.id.clone());
+    let target = m.clone();
     let mut bubble = col()
+        .on_secondary_press(move |s: &mut State, p, _| s.message_menu(target.clone(), p))
         .key(format!("status-bubble-{}-{}", m.sender, m.id))
         .max_w(width)
         .padding(13.0)
@@ -664,6 +668,7 @@ pub(super) fn sync_statuses(s: &mut State, tx: &mut Tx) {
         tx.cancel_wake(EXPIRY);
     }
 
+    s.close_expired_status_menu();
     // The viewer owns a copy of the queue. Drop expired or newly locked
     // entries from both directions, preserving playback of the current item.
     let Some(story) = &mut s.story else { return };
@@ -708,6 +713,8 @@ pub(super) fn poll(s: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     };
     let m = story.queue[story.index].message.clone();
     let paused = story.paused
+        || s.context_menu.is_some()
+        || s.media_menu.is_some()
         || !s.focused
         || story.reply.focused
         || !story.reply.text.is_empty()
@@ -868,7 +875,9 @@ pub(super) fn viewer(s: &State) -> Option<El> {
     } else {
         m.sender_name.clone()
     };
+    let target = m.clone();
     let mut display = el()
+        .on_secondary_press(move |s: &mut State, p, _| s.message_menu(target.clone(), p))
         .key(format!("story-content-{}-{}", m.sender, m.id))
         .transition(rune::Transition::opacity())
         .transition_motion(rune::tok::motion::SNAP, rune::Anim::INSTANT)
@@ -977,8 +986,10 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         )
         .child(display);
     if matches!(m.kind.as_str(), "image" | "video") && !m.text.is_empty() {
+        let target = m.clone();
         card = card.child(
             col()
+                .on_secondary_press(move |s: &mut State, p, _| s.message_menu(target.clone(), p))
                 .key(format!("story-caption-{}", m.id))
                 .max_h(96.0)
                 .w_full()
@@ -1131,7 +1142,13 @@ pub(super) fn viewer(s: &State) -> Option<El> {
             .center()
             .role("dialog")
             .label(super::locale::tr("Status viewer"))
-            .modal(false, State::close_story)
+            .modal(false, |s: &mut State| {
+                if s.context_menu.is_some() || s.media_menu.is_some() {
+                    s.close_context_menu()
+                } else {
+                    s.close_story()
+                }
+            })
             .on_press(|s: &mut State| s.close_story())
             .child(
                 row()

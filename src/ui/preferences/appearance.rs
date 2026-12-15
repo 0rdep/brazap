@@ -1,4 +1,4 @@
-use super::{MINUS, State, card, choices, section};
+use super::{MINUS, State, card, choices, section, target};
 use crate::ui::{fonts, locale, view::*};
 use rune::{El, col, el, row};
 use rune_kit::headless::RadioItem;
@@ -100,14 +100,16 @@ pub(super) fn view(s: &State, body: El) -> El {
         .child(title(locale::tr("Font"), 14.0))
         .child(fonts)
         .child(el().w_full().h(1.0).fill(BORDER))
-        .child(
+        .child(target(
+            s,
+            "Font size",
             row()
                 .center_y()
                 .flex_wrap()
                 .gap(10.0)
                 .child(title(locale::tr("Font size"), 13.0).grow(1.0).wrap())
                 .child(stepper),
-        );
+        ));
     let dense = compact(s);
     let mut density = choices("Chat density").selected(usize::from(dense));
     for (compact, name) in [(false, "Normal"), (true, "Compact")] {
@@ -149,17 +151,25 @@ pub(super) fn view(s: &State, body: El) -> El {
         "Appearance",
         "Choose the font, chat density and language for this device.",
     ))
-    .child(card(typography))
-    .child(card(
-        col()
-            .gap(12.0)
-            .child(title(locale::tr("Chat density"), 14.0).wrap())
-            .child(density),
+    .child(target(s, "Font", card(typography)))
+    .child(target(
+        s,
+        "Chat density",
+        card(
+            col()
+                .gap(12.0)
+                .child(title(locale::tr("Chat density"), 14.0).wrap())
+                .child(density),
+        ),
     ))
-    .child(card(
-        col()
-            .gap(12.0)
-            .child(title(locale::tr("Language"), 14.0))
-            .child(languages),
+    .child(target(
+        s,
+        "Language",
+        card(
+            col()
+                .gap(12.0)
+                .child(title(locale::tr("Language"), 14.0))
+                .child(languages),
+        ),
     ))
 }

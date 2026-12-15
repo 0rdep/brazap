@@ -40,6 +40,16 @@ pub(super) async fn connect(
     key: &str,
     invite: Option<&str>,
 ) -> Result<DuplexStream> {
+    handshake(host, demo, key, invite, None).await
+}
+
+pub(super) async fn handshake(
+    host: &str,
+    demo: bool,
+    key: &str,
+    invite: Option<&str>,
+    mut on_code: Option<Box<dyn FnOnce(String) + Send>>,
+) -> Result<DuplexStream> {
     use tokio_rustls::rustls::{
         ClientConfig, RootCertStore,
         pki_types::{CertificateDer, pem::PemObject},
@@ -60,13 +70,30 @@ pub(super) async fn connect(
         .connect()
         .await?;
     ws.send(Message::binary(serde_json::to_vec(
-        &json!({"key":key,"invite":invite,"demo":demo,"protocol":BRIDGE_VERSION}),
+        &json!({"key":key,"invite":invite,"demo":demo,"protocol":BRIDGE_VERSION,"hostname":devices::local_name(),"request":on_code.is_some()}),
     )?))
     .await?;
-    let msg = ws
-        .next()
-        .await
-        .context("Device not linked or invitation expired")??;
+    let msg = loop {
+        let msg = ws
+            .next()
+            .await
+            .context("Device not linked or invitation expired")??;
+        if msg.is_ping() || msg.is_pong() {
+            continue;
+        }
+        if let Some(callback) = on_code.take()
+            && msg.is_binary()
+            && let Ok(code) = serde_json::from_slice::<String>(msg.as_payload())
+        {
+            ensure!(
+                code.len() == 10 && code.bytes().all(|c| c.is_ascii_hexdigit()),
+                "Invalid challenge"
+            );
+            callback(code);
+            continue;
+        }
+        break msg;
+    };
     if msg.is_binary() && &msg.as_payload()[..] == b"denied" {
         return Err(devices::NotLinked.into());
     }
@@ -82,7 +109,7 @@ pub(super) async fn connect(
 }
 
 async fn session(stream: TcpStream, service: Arc<Service>, remote: Remote) -> Result<()> {
-    let (ws, mut trusted, id) = tokio::time::timeout(Duration::from_secs(8), async {
+    let (mut ws, auth) = tokio::time::timeout(Duration::from_secs(8), async {
         let (req, mut ws) = ServerBuilder::new().limits(limits()).accept(stream).await?;
         ensure!(
             req.uri().path() == PATH && !req.headers().contains_key("origin"),
@@ -98,14 +125,41 @@ async fn session(stream: TcpStream, service: Arc<Service>, remote: Remote) -> Re
             auth["protocol"] == BRIDGE_VERSION && auth["demo"] == service.config.demo,
             "Incompatible server"
         );
-        let Ok(trusted) = service.devices.authenticate(&service, &auth).await else {
-            ws.send(Message::binary(&b"denied"[..])).await?;
-            anyhow::bail!("Device not authorized")
-        };
-        ws.send(Message::binary(&b"ok"[..])).await?;
-        Ok::<_, anyhow::Error>((ws, trusted, devices::device_id(&auth)))
+        Ok::<_, anyhow::Error>((ws, auth))
     })
     .await??;
+    if auth["request"] == true
+        && auth["invite"].is_null()
+        && let Ok((code, mut reply)) = service.devices.request(&service, &auth).await
+    {
+        // This socket is not an IPC channel until an owner explicitly approves it.
+        let decision = tokio::time::timeout(devices::REQUEST_TTL, async {
+            ws.send(Message::binary(serde_json::to_vec(&code)?)).await?;
+            let mut heartbeat = tokio::time::interval(Duration::from_secs(20));
+            loop {
+                tokio::select! {
+                    result = &mut reply => return Ok::<bool, anyhow::Error>(result.unwrap_or(false)),
+                    message = ws.next() => {
+                        if !message.is_some_and(|m|m.is_ok_and(|m|m.is_pong() || m.is_ping())){
+                            return Ok(false);
+                        }
+                    },
+                    _ = heartbeat.tick() => ws.send(Message::ping(Vec::new())).await?,
+                }
+            }
+        }).await;
+        service.devices.withdraw(&service, &code).await;
+        if !matches!(decision, Ok(Ok(true))) {
+            ws.send(Message::binary(&b"denied"[..])).await?;
+            return Ok(());
+        }
+    }
+    let Ok(mut trusted) = service.devices.authenticate(&service, &auth).await else {
+        ws.send(Message::binary(&b"denied"[..])).await?;
+        return Ok(());
+    };
+    let id = devices::device_id(&auth);
+    ws.send(Message::binary(&b"ok"[..])).await?;
     let (local, pipe) = tokio::io::duplex(CHUNK);
     let (input, output) = tokio::io::split(local);
     let bridge = bridge::serve(&service.config, remote, input, output);

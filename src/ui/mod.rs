@@ -124,6 +124,7 @@ enum Command {
     SendAttachments(String, Option<String>, i64, Vec<attachments::Upload>),
     Preferences(&'static str, Value),
     LinkDevice(String),
+    CancelLink,
     /// MCP client authorization: `clients`, `decide`, or `revoke` and its arguments.
     Mcp(&'static str, Value),
     Diagnostics,
@@ -151,6 +152,8 @@ enum Event {
     Queued(Vec<(offline::Job, bool)>),
     Cancelled(String),
     LinkDevice(String, bool),
+    LinkCode(String),
+    LinkFailed,
     /// A reaction's send finished: its message and the outcome.
     Reacted((String, String), Result<(), String>),
     MediaCopied(u64, Result<rune::ClipboardContent, String>),
@@ -304,6 +307,7 @@ pub(super) struct State {
     draft: TextEdit,
     phone: TextEdit,
     sync_id: Option<String>,
+    link_code: Option<String>,
     sync_edit: TextEdit,
     connection: preferences::ConnectionPanel,
     linking: bool,
@@ -550,6 +554,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         draft: TextEdit::new(""),
         phone: TextEdit::new(""),
         sync_id: None,
+        link_code: None,
         sync_edit: TextEdit::new(""),
         linking: false,
         phone_country: phone::Picker::default(),
@@ -800,6 +805,7 @@ async fn worker(
         .connect
         .as_deref()
         .is_some_and(|host| host.starts_with("wss://"));
+    let mut new_device = wss && !config.data_dir.join("sync.key").exists();
     let (instance, device_id) = loop {
         let open = async {
             let id = wss.then(|| ipc::devices::local_id(&config)).transpose()?;
@@ -836,7 +842,7 @@ async fn worker(
     };
     let mut deliveries = tokio::task::JoinSet::new();
     let mut denied = false;
-    let mut attempted = false;
+    let mut enrollment = tokio::task::JoinSet::new();
     let mut retry_queue = tokio::time::interval(Duration::from_secs(1));
     retry_queue.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     if let Some(service) = &instance.owned {
@@ -954,6 +960,13 @@ async fn worker(
                     interval.reset_immediately();
                 }
             }
+            Some(result)=enrollment.join_next(),if !enrollment.is_empty()=>{
+                if matches!(result,Ok(Ok(()))){
+                    denied=false;force_refresh=true;snapshot_retry_at=None;interval.reset_immediately();
+                }else if !result.is_err_and(|e|e.is_cancelled()){
+                    emit(&events,&wake,Event::LinkFailed);
+                }
+            }
             Some(())=changes.recv(),if network && !denied=>{
                 if snapshot_pending { refresh_again=true; } else { interval.reset_immediately(); }
             }
@@ -964,10 +977,18 @@ async fn worker(
                 }
                 match command {
                     Some(Command::LinkDevice(code))=>{
-                        attempted=true;
-                        if !code.is_empty(){let _=ipc::devices::pair(&config,&code).await;}
-                        denied=false;force_refresh=true;snapshot_retry_at=None;interval.reset_immediately();continue;
+                        if !denied || !enrollment.is_empty(){continue;}
+                        let (config,events,wake)=(config.clone(),events.clone(),wake.clone());
+                        enrollment.spawn(async move {
+                            if code.is_empty(){
+                                ipc::devices::ask(&config,move |code|emit(&events,&wake,Event::LinkCode(code))).await
+                            }else{
+                                ipc::devices::pair(&config,&code).await
+                            }
+                        });
+                        continue;
                     }
+                    Some(Command::CancelLink)=>{enrollment.abort_all();continue;}
                     Some(Command::Durable(scope,command))=>{
                         if let Some(q)=queue.as_mut(){
                             if let Err(e)=q.accept(scope,*command).await { log::warn!("Queue: {e:#}");}
@@ -1323,7 +1344,7 @@ async fn worker(
                         }
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let method=match action {"devices"|"approve"|"revoke"|"invite"=>"brazap/devices","get"=>"brazap/settings","save"=>"brazap/settings/save","patch"=>"brazap/settings/patch","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing","speech_model"=>"brazap/call",_=>"brazap/updates"};
+                            let method=match action {"devices"|"device_decide"|"revoke"|"invite"=>"brazap/devices","get"=>"brazap/settings","save"=>"brazap/settings/save","patch"=>"brazap/settings/patch","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing","speech_model"=>"brazap/call",_=>"brazap/updates"};
                             let mut result=remote.request(method,args).await.map_err(|e|format!("{e:#}"));
                             if action=="privacy_set" && result.is_ok(){result=remote.request("brazap/privacy",json!({})).await.map_err(|e|format!("{e:#}"));}
                             if action!="typing" {emit(&events,&wake,Event::Preferences(action,result));}
@@ -1454,6 +1475,7 @@ async fn worker(
                 match result {
                     Ok(None)=>continue,
                     Ok(Some(mut snapshot))=>{
+                        new_device=false;
                         if let Some(q)=queue.as_mut() {
                             if let Err(e)=q.observe(&snapshot){ log::warn!("Offline storage: {e:#}"); q.online=false; snapshot.delivery_scope=None; }
                         }else{snapshot.delivery_scope=None;}
@@ -1482,7 +1504,7 @@ async fn worker(
                         if error.is::<ipc::devices::NotLinked>() && let Some(id)=device_id.as_ref(){
                             if let Some(q)=queue.as_mut(){let _=q.clear();}
                             selected=None;viewing=None;denied=true;
-                            emit(&events,&wake,Event::LinkDevice(id.clone(),attempted));
+                            emit(&events,&wake,Event::LinkDevice(id.clone(),std::mem::take(&mut new_device)));
                             continue;
                         }
                         if network && !snapshot_loaded && let Some(q)=queue.as_mut()
@@ -1685,6 +1707,7 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     MESSAGE_COUNT.store(state.timeline.len(), Relaxed);
     crate::diagnostics::IMAGE_TEXTURES.set(IMAGE_BYTES.load(Relaxed) as usize);
     let mut changed = updates::poll_server(state, tx);
+    changed |= preferences::search::poll(state);
     while let Ok(event) = state.rx.try_recv() {
         match event {
             Event::MediaCopied(generation, result) => {
@@ -1819,16 +1842,32 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                 state.drop_local_send(&id);
                 changed = true;
             }
-            Event::LinkDevice(id, failed) => {
+            Event::LinkCode(code) => {
+                if state.linking {
+                    state.link_code = Some(code);
+                }
+                changed = true;
+            }
+            Event::LinkFailed => {
+                state.link_code = None;
+                state.linking = false;
+                state.startup_error =
+                    Some("Access was not granted. Try again or use an invitation.".into());
+                changed = true;
+            }
+            Event::LinkDevice(id, request) => {
                 state.authenticated = false;
                 state.offline = false;
                 state.snapshot = Snapshot::default();
                 state.selected = None;
                 state.clear_delivery_state();
                 state.sync_id = Some(id);
-                state.linking = false;
-                state.startup_error = failed
-                    .then(|| "Check the invitation or confirm this device was approved.".into());
+                state.link_code = None;
+                state.linking = request;
+                state.startup_error = None;
+                if request {
+                    let _ = state.tx.send(Command::LinkDevice(String::new()));
+                }
                 changed = true;
             }
             Event::SnapshotFailed(error) => {
@@ -2564,7 +2603,16 @@ fn receive_snapshot(
     {
         state.clear_delivery_state();
     }
+    if state.snapshot.device_requests != snapshot.device_requests {
+        state.preferences.decision_error = false;
+        if state.preferences.open && state.preferences.page == preferences::Page::Devices {
+            let _ = state
+                .tx
+                .send(Command::Preferences("devices", json!({"action":"devices"})));
+        }
+    }
     if state.sync_id.take().is_some() {
+        state.link_code = None;
         state.sync_edit = TextEdit::new("");
         state.linking = false;
         recovered = true;
@@ -3140,6 +3188,7 @@ impl State {
             && self.section == Section::Messages
             && !self.preferences.open
             && !self.mcp.awaiting()
+            && self.device_prompt().is_none()
             && !self.details
             && self.contact.is_none()
             && self.viewer.is_none()
@@ -3570,7 +3619,7 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // An MCP authorization request needs an explicit answer. Let focus traversal
     // and the focused control handle Tab, Return and Space; block other shortcuts
     // so they cannot act on the conversation behind the modal.
-    if s.mcp.awaiting() {
+    if s.mcp.awaiting() || s.device_prompt().is_some() {
         let navigation = matches!(&event.key, rune::Key::Tab | rune::Key::Enter)
             || matches!(&event.key, rune::Key::Text(text) if text == " ");
         return !navigation;
@@ -3667,6 +3716,10 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.preferences.open {
+            if s.reset_settings_search() {
+                tx.focus(s.preferences.page.tab_key(), true);
+                return true;
+            }
             s.preferences.open = false;
             tx.focus("settings", true);
             tx.instant();

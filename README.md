@@ -172,9 +172,10 @@ Deployment guides: [Docker Compose](docs/DOCKER.md) ·
 [systemd](docs/SYSTEMD.md) · [TLS, Tailscale and pairing](docs/SERVER.md).
 
 Use `brazap --server --sync-port 3790` behind a TLS proxy, then run
-`brazap --invite` on the server and `brazap --connect wss://brazap.example.org`
-on your desktop. Link more devices in Settings → Sync devices. Alternatively
-use `brazap --connect my-vps` over SSH. The server stays online when you close
+`brazap --connect wss://brazap.example.org` on your desktop. Verify the
+request code and approve it on a linked computer or run `brazap --approve CODE`
+on the server. Invitations remain available in **Settings → Sync devices**.
+For SSH, use `brazap --connect my-vps` over SSH. The server stays online when you close
 the desktop. See [server setup](docs/SERVER.md) for private DNS, Tailscale,
 public HTTPS, OAuth, systemd and migration.
 

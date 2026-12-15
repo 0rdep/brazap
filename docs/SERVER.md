@@ -108,24 +108,35 @@ saved choice for one launch; plain CLI host aliases use SSH, `wss://` uses TLS.
 The demo selection is stored separately. Server and administration commands
 ignore the saved selection.
 
-1. As the service user on the VPS run `brazap --invite`. This prints a random
-   single-use invitation valid for five minutes. A new invitation or restarting
-   the server invalidates the old one. Keep the code out of URLs and shell arguments.
-2. Run `brazap --connect wss://brazap.example.org` on the desktop. Verify
-   the hostname and paste the invitation. This authorizes the computer to
-   administer Brazap. WhatsApp linking via QR/phone is separate and is only
-   required if the server has no linked WhatsApp session.
-3. For another computer, generate an invitation in **Settings → Sync devices**
-   on an authorized desktop. Alternatively, copy the new computer's device code
-   into that page, approve it and click Connect on the new computer with the
-   invitation field empty. Compare the entire device code via a trusted channel.
-4. Reuse the same hostname and client profile. The computer stores `sync.key`
-   in its private client directory. Only device fingerprints persist in server
+1. Open `brazap --connect wss://brazap.example.org` on the new desktop.
+   The first connection requests access automatically. Use **Request access**
+   to try again. Keep the window open and compare the ten characters on both
+   screens. A linked desktop can approve or deny the prompt from any page.
+   Only approve a connection you initiated. The hostname is supplied by the
+   other computer and does not prove its identity.
+2. For the first desktop, or if no linked computer is online, compare the
+   pending request in `brazap --devices` on the server with the new desktop.
+   As the service user run `brazap --approve CODE` with the ten characters
+   together. The short code expires in two minutes or on disconnect. The
+   first decision applies across clients. WhatsApp linking is a separate step.
+3. You can also use `brazap --invite` on the server or **Settings → Sync devices
+   → Generate invitation** on a linked computer. Cancel a pending request on
+   the new desktop, choose **Use an invitation** and paste the code. It works
+   once for five minutes. Creating another invitation or restarting the
+   service invalidates it. Use this method with older servers.
+4. Reuse the same server address and client profile. The device keeps its
+   key in `sync.key`. The server stores fingerprints and display names in
    SQLite. **Each device has full owner access**, including authorizing other
    devices. Revoke a lost computer from another desktop or the VPS. Revocation
    closes active WSS connections and cancels pending invitations; it cannot
    erase previously downloaded content or undo operations already submitted.
    SSH owner access must be revoked separately through sshd.
+
+**Settings → Sync devices** lists computers by hostname. Duplicate names get
+a random suffix. A previously linked computer gets a name when it next
+connects with a current client. The CLI still supports pre-approval via the
+full fingerprint returned by `--device-code`. Revocation always uses the full
+fingerprint. Use a trusted channel to compare it before granting access.
 
 CLI equivalents (add `--demo` to **every** command for a demo profile):
 

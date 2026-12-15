@@ -1690,6 +1690,7 @@ impl Service {
         self.schedule_status_expiry(statuses.first());
         Ok(Snapshot {
             offline: false,
+            device_requests: self.devices.requests().await,
             statuses,
             updates,
             connection: self.connection.read().await.clone(),

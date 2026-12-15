@@ -51,6 +51,25 @@ impl State {
             point: [p.x, p.y],
         });
     }
+    pub(super) fn close_expired_status_menu(&mut self) {
+        let target = match &self.context_menu {
+            Some(Open {
+                target: Target::Message(m),
+                ..
+            }) => Some(m),
+            _ => self.media_menu.as_ref().map(|(_, m)| m),
+        };
+        if target.is_some_and(|m| {
+            m.chat == crate::stories::CHAT
+                && !self
+                    .snapshot
+                    .statuses
+                    .iter()
+                    .any(|u| u.message.id == m.id && u.message.sender == m.sender)
+        }) {
+            self.close_context_menu();
+        }
+    }
     pub(super) fn close_context_menu(&mut self) {
         self.context_menu = None;
         self.media_menu = None;
@@ -347,6 +366,19 @@ fn message_items(s: &State, m: &Message) -> El {
                 s.create_sticker(&target, true);
             },
         ));
+    }
+    if m.chat == crate::stories::CHAT {
+        if !m.from_me && m.deleted_at.is_none() {
+            let (sender, id) = (m.sender.clone(), m.id.clone());
+            body = body.child(item("Reply to status", true, false, move |s, tx| {
+                s.close_context_menu();
+                if s.story.is_none() {
+                    s.open_quoted_status(&sender, &id);
+                }
+                tx.focus("status-reply-input", true);
+            }));
+        }
+        return body;
     }
     let reply = m.clone();
     body = body.child(item(

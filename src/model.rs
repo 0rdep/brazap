@@ -656,6 +656,8 @@ pub struct SearchResults {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub(crate) device_requests: Vec<crate::ipc::devices::Request>,
     #[serde(skip)]
     pub offline: bool,
     #[serde(default)]

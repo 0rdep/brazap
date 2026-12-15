@@ -136,7 +136,7 @@ pub(super) fn view(s: &State, slim: bool) -> El {
     }
     let list = tabs
         .on_select(move |s: &mut State, i, _| {
-            if s.preferences.page != pages[i] {
+            if s.preferences.page != pages[i] || s.reset_settings_search() {
                 s.preferences_page(pages[i]);
             }
         })

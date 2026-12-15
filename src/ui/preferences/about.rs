@@ -80,22 +80,26 @@ pub(super) fn view(s: &State, width: f32) -> El {
         .w_full()
         .gap(14.0)
         .child(identity)
-        .child(updates)
-        .child(card(
-            col()
-                .gap(10.0)
-                .child(title(locale::tr("Project and credits"), 15.0).wrap())
-                .child(links)
-                .child(
-                    label(
-                        locale::tr(
-                            "MIT · Independent project; not affiliated with WhatsApp or Meta.",
-                        ),
-                        11.0,
-                        MUTED,
-                    )
-                    .wrap(),
-                ),
+        .child(super::target(s, "Update channel", updates))
+        .child(super::target(
+            s,
+            "Project and credits",
+            card(
+                col()
+                    .gap(10.0)
+                    .child(title(locale::tr("Project and credits"), 15.0).wrap())
+                    .child(links)
+                    .child(
+                        label(
+                            locale::tr(
+                                "MIT · Independent project; not affiliated with WhatsApp or Meta.",
+                            ),
+                            11.0,
+                            MUTED,
+                        )
+                        .wrap(),
+                    ),
+            ),
         ))
 }
 

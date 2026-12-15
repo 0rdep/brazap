@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use super::preferences::card;
+use super::preferences::{card, search::target};
 use super::{Command, State, view::*};
 use rune::{ClipboardContent, Color, El, ScrollSpec, Transition, col, el, icon, row, tok::motion};
 use rune_kit::{Switch, glyphs};
@@ -372,7 +372,7 @@ pub(super) fn view(s: &State, mut body: El) -> El {
             "MCP · AI agents",
             "Connect an MCP-compatible agent to your WhatsApp account through Brazap.",
         ))
-        .child(super::preferences::toggle(
+        .child(super::preferences::toggle(s,
             "Enable MCP server",
             if s.config.connect.is_some() {
                 "MCP runs on the remote server. Choose how agents reach it on that server."
@@ -412,7 +412,7 @@ pub(super) fn view(s: &State, mut body: El) -> El {
     } else {
         let copy = s.mcp.address();
         let public = copy.starts_with("https://");
-        body = body.child(card(col()
+        body = body.child(target(s,"Connect your agent",card(col()
             .gap(12.0)
             .child(title(super::locale::tr("Connect your agent"), 15.0))
             .child(label(super::locale::tr(if public {
@@ -438,10 +438,14 @@ pub(super) fn view(s: &State, mut body: El) -> El {
                 "Use this address on the server or through an SSH tunnel."
             } else {
                 "Add this address to your agent’s MCP settings. Brazap only accepts connections from this computer."
-            }), 11.0, MUTED).wrap())));
+            }), 11.0, MUTED).wrap()))));
     }
     // Authorizations remain revocable while the server is off.
-    body = body.child(title(super::locale::tr("Authorized agents"), 17.0));
+    body = body.child(target(
+        s,
+        "Authorized agents",
+        title(super::locale::tr("Authorized agents"), 17.0),
+    ));
     if s.mcp.clients.is_empty() {
         body = body.child(
             label(
@@ -469,40 +473,112 @@ pub(super) fn view(s: &State, mut body: El) -> El {
     if s.config.connect.is_none() {
         body = body.child(label(super::locale::tr("Uses a local HTTP connection and the same session and SQLite archive as the app. No separate WhatsApp pairing is needed. Agents with access can send real messages and save attachments. You can revoke access here at any time."), 12.0, MUTED).wrap());
     }
-    body = body.child(title(super::locale::tr("Available tools"), 17.0));
-    if let Some(tools) = crate::mcp::tools_for_host(s.config.connect.is_some()).as_array() {
-        for tool in tools {
-            let name = tool["name"].as_str().unwrap_or_default();
-            let description = tool["description"].as_str().unwrap_or_default();
-            let read_only = tool["annotations"]["readOnlyHint"]
-                .as_bool()
-                .unwrap_or(false);
-            body = body.child(
-                col()
-                    .w_full()
-                    .padding(14.0)
-                    .gap(8.0)
-                    .radius(12.0)
-                    .border(1.0, BORDER)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(12.0)
-                            .child(title(name, 13.0).grow(1.0))
-                            .child(label(
-                                super::locale::tr(
-                                    &(if read_only { "Read only" } else { "Action" }),
-                                ),
-                                10.0,
-                                MINT,
-                            )),
-                    )
-                    .child(label(super::locale::tr(description), 12.0, MUTED).wrap()),
-            );
+    let tools = catalog(s);
+    let open = s.preferences.tools_open;
+    body = body.child(target(
+        s,
+        "Available tools",
+        disclosure("Available tools", tools.len(), open, |s| {
+            s.preferences.tools_open = !s.preferences.tools_open;
+        }),
+    ));
+    if !open {
+        return body;
+    }
+    for (i, label_key) in ["Read only", "Write access"].into_iter().enumerate() {
+        let group = tools.iter().filter(|tool| tool_group(tool) == i);
+        let show = !s.preferences.tool_collapsed[i];
+        let mut list = col().gap(8.0).child(disclosure(
+            label_key,
+            group.clone().count(),
+            show,
+            move |s| s.preferences.tool_collapsed[i] = !s.preferences.tool_collapsed[i],
+        ));
+        if show {
+            for tool in group {
+                let name = tool["name"].as_str().unwrap_or_default();
+                let description = tool_summary(tool);
+                list = list.child(el().w_full().h(1.0).fill(BORDER)).child(target(
+                    s,
+                    name,
+                    col()
+                        .w_full()
+                        .padding(8.0)
+                        .gap(5.0)
+                        .child(title(name, 13.0).wrap_anywhere())
+                        .child(label(description, 12.0, MUTED).wrap()),
+                ));
+            }
         }
+        body = body.child(card(list).key(format!("tool-group-{i}")));
     }
     body
+}
+
+fn disclosure(name: &str, count: usize, open: bool, toggle: impl Fn(&mut State) + 'static) -> El {
+    let name = super::locale::tr(name);
+    row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .padding(11.0)
+        .radius(11.0)
+        .role("button")
+        .label(&name)
+        .expanded(open)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.5, -1.0, MINT)
+        .fill(Color::WHITE.alpha(0.035))
+        .hover(Color::WHITE.alpha(0.075))
+        .press(MINT.alpha(0.13))
+        .on_press(toggle)
+        .child(title(name, 14.0).min_w(0.0).grow(1.0).wrap())
+        .child(
+            label(count.to_string(), 12.0, MINT)
+                .px(8.0)
+                .py(3.0)
+                .radius(8.0)
+                .fill(MINT.alpha(0.09)),
+        )
+        .child(
+            icon(
+                if open {
+                    &glyphs::CHEVRON_UP
+                } else {
+                    &glyphs::CHEVRON_DOWN
+                },
+                16.0,
+            )
+            .color(MUTED),
+        )
+}
+
+/// The full protocol descriptions are aimed at agents. The disclosure uses
+/// localized summaries without changing the descriptions sent over MCP.
+pub(super) fn tool_summary(tool: &Value) -> String {
+    let key = format!("mcp.tool.{}", tool["name"].as_str().unwrap_or_default());
+    if super::locale::has_key(&key) {
+        super::locale::tr(&key)
+    } else {
+        tool["description"].as_str().unwrap_or_default().to_owned()
+    }
+}
+
+pub(super) fn tool_group(tool: &Value) -> usize {
+    usize::from(tool["annotations"]["readOnlyHint"] != true)
+}
+
+pub(super) fn catalog(s: &State) -> &'static [Value] {
+    static LOCAL: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    static REMOTE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let remote = s.config.connect.is_some();
+    let cache = if remote { &REMOTE } else { &LOCAL };
+    cache
+        .get_or_init(|| crate::mcp::tools_for_host(remote))
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
 }
 
 fn status_badge(connected: bool) -> El {

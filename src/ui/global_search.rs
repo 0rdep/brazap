@@ -1,5 +1,6 @@
 use super::{
-    Command, Section, State, locale, preferences::Page, search, sidebar, stories, view::*,
+    Command, Section, State, locale, preferences::search as settings_search, search, sidebar,
+    stories, view::*,
 };
 use crate::{
     model::{Call, Chat, ChatKind, Phase, SearchHit, StatusUpdate},
@@ -22,7 +23,7 @@ const PREVIOUS_SHORTCUT: &str = if cfg!(target_os = "macos") {
 };
 
 pub(super) fn capture_keys(s: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if s.mcp.awaiting() {
+    if s.mcp.awaiting() || s.device_prompt().is_some() {
         return false;
     }
     if s.global_search.open && is_selection_key(event) && !tx.focus_within(BODY) {
@@ -124,7 +125,7 @@ enum Hit<'a> {
     Message(&'a SearchHit),
     Call(&'a Call),
     Status(StatusUpdate),
-    Setting(Page),
+    Setting(settings_search::Hit),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -236,7 +237,7 @@ impl Hit<'_> {
                 super::times::chat_date(update.message.timestamp),
                 &stories::STATUS,
             ),
-            Self::Setting(page) => (locale::tr(page.name()), String::new(), page.icon()),
+            Self::Setting(hit) => (hit.title(), hit.detail(), hit.page.icon()),
         }
     }
 
@@ -264,46 +265,9 @@ impl Hit<'_> {
             ),
             Self::Call(call) => format!("global-search-call-{}-{}", call.peer, call.id),
             Self::Status(update) => format!("global-search-status-{}", update.message.sender),
-            Self::Setting(page) => format!("global-search-setting-{}", page.name()),
+            Self::Setting(hit) => format!("global-search-setting-{}-{}", hit.page.name(), hit.name),
         }
     }
-}
-
-fn settings_match(page: Page, query: &str) -> bool {
-    let keywords: &[&str] = match page {
-        Page::Appearance => &["Font", "Font size", "Language", "Chat density"],
-        Page::Notifications => &[
-            "Desktop notifications",
-            "Notification sound",
-            "Message previews",
-        ],
-        Page::Privacy => &[
-            "Keep deleted messages visible",
-            "Send read receipts",
-            "Send typing indicator",
-            "Announce online presence",
-            "Last seen",
-            "Profile photo",
-            "Strict account protection",
-        ],
-        Page::Transcription => &[
-            "Transcribe voice messages",
-            "Show re-transcribe button",
-            "Speech model",
-        ],
-        Page::Storage => &["Photos", "Videos", "Stickers", "Audio", "Never delete"],
-        Page::Mcp => &["Enable MCP server", "MCP · AI agents"],
-        Page::Connection => &["Local", "Remote server", "Connect to server"],
-        Page::Devices => &["Generate invitation", "Approve device"],
-        Page::Shortcuts => &["Keyboard shortcuts"],
-        Page::Debug => &["Memory diagnostics", "Clear cache", "Open logs folder"],
-        Page::About => &["Update channel", "Stable", "Testing", "Project and credits"],
-    };
-    std::iter::once(page.name())
-        .chain(keywords.iter().copied())
-        .any(|key| {
-            search::fold(&locale::tr(key)).contains(query) || search::fold(key).contains(query)
-        })
 }
 
 fn hits(s: &State) -> Vec<Hit<'_>> {
@@ -375,13 +339,9 @@ fn hits(s: &State) -> Vec<Hit<'_>> {
                 .map(Hit::Status),
         );
     }
-    let settings =
-        query.is_empty() || query == search::fold(&locale::tr("Settings")) || query == "settings";
     rows.extend(
-        Page::ALL
+        settings_search::hits(s, &query)
             .into_iter()
-            .filter(|page| *page != Page::Devices || s.config.connect.is_some())
-            .filter(|&page| settings || settings_match(page, &query))
             .map(Hit::Setting),
     );
     rows
@@ -460,8 +420,7 @@ fn choose(s: &mut State, key: &str, action: Option<Action>, tx: &mut Tx) {
             let page = *page;
             close(s);
             s.open_preferences(tx);
-            s.preferences_page(page);
-            tx.focus(page.tab_key(), true);
+            page.open(s, tx);
         }
         None => {}
     }
