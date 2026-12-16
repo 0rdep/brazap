@@ -298,6 +298,18 @@ fn run() -> Result<()> {
             return brazap::windows_integration::preview(&config, &chat);
         }
         let desktop_lease = brazap::ipc::desktop_lease(&config)?;
+        #[cfg(target_os = "windows")]
+        let desktop_lease = if desktop_lease.is_none()
+            && let [arg] = args.as_slice()
+            && let Some(language) = arg.strip_prefix("--after-install=")
+        {
+            let Some(lease) = brazap::ipc::replace_desktop(&config, language)? else {
+                return Ok(());
+            };
+            Some(lease)
+        } else {
+            desktop_lease
+        };
         if desktop_lease.is_none() {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()

@@ -98,7 +98,12 @@ stops if it finds a library it has no Debian package for.
 The Windows installer is per user (`%LOCALAPPDATA%\Programs\Brazap`, no
 administrator rights). Its Start menu shortcut is the same file, AppUserModelID
 (`Brazap.Desktop`) and toast activator that the app maintains for notifications.
-Upgrades close a running Brazap first. Uninstalling removes the program and the
+Setup closes applications holding the target executable. If **Launch Brazap**
+is checked, the installed executable also asks Windows to close any remaining
+desktop holding this profile's `desktop.lock`, then takes the lease before
+opening its window. This covers tray copies running from a different folder.
+Silent installs leave relaunching to the update helper. Normal shortcuts still
+activate the existing window. Uninstalling removes the program and the
 registrations that point to it, but never the profile data directory. Keep
 `AppId` in `brazap.iss` unchanged; `src/updates.rs` uses it to keep the version
 shown in Installed apps current after in-app updates.

@@ -76,7 +76,8 @@ Name: "{autoprograms}\Brazap"; Filename: "{app}\brazap.exe"; AppUserModelID: "Br
 Name: "{autodesktop}\Brazap"; Filename: "{app}\brazap.exe"; Tasks: desktopicon; AppUserModelID: "Brazap.Desktop"
 
 [Run]
-Filename: "{app}\brazap.exe"; Description: "{cm:LaunchProgram,Brazap}"; Flags: nowait postinstall skipifsilent
+; A tray copy in another directory can survive the file replacement above.
+Filename: "{app}\brazap.exe"; Parameters: "--after-install={language}"; Description: "{cm:LaunchProgram,Brazap}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
 ; The in-app updater keeps the previous executable for recovery.

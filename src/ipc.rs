@@ -44,9 +44,38 @@ fn lock_is_held(error: &std::io::Error) -> bool {
         || (cfg!(windows) && matches!(error.raw_os_error(), Some(32 | 33)))
 }
 
+const DESKTOP_LOCK: &str = "desktop.lock";
+
 /// Keep the lease alive for the whole UI lifetime, independently of a headless service.
 pub fn desktop_lease(config: &Config) -> Result<Option<File>> {
-    profile_lease(config, "desktop.lock")
+    profile_lease(config, DESKTOP_LOCK)
+}
+
+#[cfg(all(windows, feature = "desktop"))]
+mod installer;
+
+/// Only the interactive installer can request a replacement. A normal launch
+/// activates the window instead. Never send a quit request over the sync link.
+#[cfg(all(windows, feature = "desktop"))]
+pub fn replace_desktop(config: &Config, language: &str) -> Result<Option<File>> {
+    loop {
+        if let Some(lease) = desktop_lease(config)? {
+            return Ok(Some(lease));
+        }
+        if let Err(error) = installer::close_previous(&config.data_dir.join(DESKTOP_LOCK)) {
+            log::warn!("Could not close the previous desktop: {error:#}");
+        }
+        // The lease is released after the worker has flushed the local session.
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(100));
+            if let Some(lease) = desktop_lease(config)? {
+                return Ok(Some(lease));
+            }
+        }
+        if !installer::retry(language) {
+            return Ok(None);
+        }
+    }
 }
 
 /// Hold this while applying a staged update so an active headless service can

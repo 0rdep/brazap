@@ -1031,6 +1031,7 @@
   "The local service is taking too long to load your conversations. Try again.": "O serviço local está demorando para carregar suas conversas. Tente novamente.",
   "or": "ou",
   "Restart and update": "Reiniciar e atualizar",
+  "Exit Brazap from the system tray, then retry to open the updated version.": "Encerre o Brazap pela bandeja do sistema e tente novamente para abrir a versão atualizada.",
   "Update available": "Atualização disponível",
   "Downloading update…": "Baixando atualização…",
   "Retry update": "Tentar atualizar novamente",
