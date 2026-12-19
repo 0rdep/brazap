@@ -395,6 +395,8 @@
   "Nobody": "Nobody",
   "Normal": "Normal",
   "Not sent": "Not sent",
+  "Sounds on this device": "Sounds on this device",
+  "Default · {tone}": "Default · {tone}",
   "Direct message tone": "Direct message tone",
   "Group message tone": "Group message tone",
   "Channel tone": "Channel tone",

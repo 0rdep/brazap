@@ -21,7 +21,17 @@ function Write-UpdateLog($message) {
     try { Add-Content -LiteralPath $log -Value ((Get-Date -Format o) + ' ' + $message) } catch {}
 }
 function Start-Desktop($path, $params) {
-    Start-Process -FilePath $path -WorkingDirectory ([IO.Path]::GetDirectoryName($path)) -ArgumentList $params
+    # Pass foreground permission along before the new window becomes ready.
+    # A restricted PowerShell policy must never prevent the actual relaunch.
+    try {
+        Add-Type -Namespace Brazap -Name Activation -MemberDefinition '[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint processId);' -ErrorAction Stop
+    } catch { Write-UpdateLog $_.Exception.Message }
+    $desktop = Start-Process -FilePath $path -WorkingDirectory ([IO.Path]::GetDirectoryName($path)) -ArgumentList $params -PassThru
+    try {
+        if ($desktop -and -not [Brazap.Activation]::AllowSetForegroundWindow([uint32]$desktop.Id)) {
+            Write-UpdateLog 'Foreground activation was declined by Windows.'
+        }
+    } catch { Write-UpdateLog $_.Exception.Message }
 }
 function Confirm-Download($path) {
     if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $expected) {

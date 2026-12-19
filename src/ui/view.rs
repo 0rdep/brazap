@@ -620,8 +620,10 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
             })),
         );
     }
-    if let Some(details) = details::modal(s, &mut layer) {
+    let mut detail_menus = Vec::new();
+    if let Some(details) = details::modal(s, &mut detail_menus) {
         layer.push(details);
+        layer.extend(detail_menus);
     }
     if let Some(contact) = details::contact_modal(s) {
         layer.push(contact);

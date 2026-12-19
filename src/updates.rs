@@ -716,6 +716,31 @@ pub fn install(config: &Config, channel: UpdateChannel, expected: Option<&str>) 
     install_staged(config, staged, install)
 }
 
+#[cfg(feature = "desktop")]
+pub(crate) fn activate_after_install(config: &Config) -> bool {
+    if std::env::args_os()
+        .any(|arg| arg == "--after-update" || arg.to_string_lossy().starts_with("--after-install="))
+    {
+        return true;
+    }
+    // Older updaters pass the data directory but no restart flag. The first
+    // launch still has the matching download, pruned by restored() at startup.
+    if !std::env::args_os().any(|arg| arg == "--data-dir") {
+        return false;
+    }
+    let folder = config.cache_dir().join("updates");
+    std::fs::read(folder.join("staged.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Staged>(&data).ok())
+        .is_some_and(|staged| {
+            staged.version == env!("CARGO_PKG_VERSION")
+                && staged
+                    .path
+                    .file_name()
+                    .is_some_and(|name| folder.join(name).is_file())
+        })
+}
+
 /// A fresh desktop launch applies an already verified update before mounting UI.
 /// CLI/MCP invocations and launches attached to a running service do not apply it.
 pub fn install_pending(config: &Config) -> Result<bool> {
@@ -782,7 +807,7 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
     } else {
         &config.data_dir
     };
-    let mut args = vec![Path::new("--data-dir"), root];
+    let mut args = vec![Path::new("--data-dir"), root, Path::new("--after-update")];
     if config.demo {
         args.push(Path::new("--demo"));
     }
@@ -876,11 +901,13 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
         command = std::process::Command::new("sh");
         command.args(["-c", &script]);
     }
-    command
+    let _installer = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .context("Start update installer")?;
+    #[cfg(all(windows, feature = "desktop"))]
+    crate::windows_integration::allow_activation(_installer.id());
     Ok(())
 }

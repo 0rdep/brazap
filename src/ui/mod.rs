@@ -415,6 +415,7 @@ fn density_sidebar(compact: bool) -> rune_kit::shell::PaneState {
 }
 
 pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
+    let mut activate_on_ready = crate::updates::activate_after_install(&config);
     let window_title = if config
         .connect
         .as_deref()
@@ -691,7 +692,11 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
                 *window = Some(handle.clone());
             }
         })
-        .on_ready(move |_| {
+        .on_ready(move |handle| {
+            // Rune also fires this on tray restores and for the call window.
+            if handle.key() != "floating-call" && std::mem::take(&mut activate_on_ready) {
+                handle.open();
+            }
             ready.notify_one();
         });
     #[cfg(target_os = "windows")]
@@ -3809,6 +3814,9 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.details {
+            if s.preferences.select_menu.take().is_some() {
+                return true;
+            }
             s.details = false;
             s.gallery.clear();
             s.trim_images();
@@ -4164,6 +4172,8 @@ impl State {
     }
 
     fn open_details(&mut self) {
+        self.preferences.select_menu = None;
+        self.preferences.error = None;
         self.details = true;
         self.error = None;
         self.gallery.clear();

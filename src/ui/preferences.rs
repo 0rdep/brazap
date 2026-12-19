@@ -13,7 +13,7 @@ mod devices;
 pub(super) use devices::{device_modal, link_device};
 mod appearance;
 mod navigation;
-mod notifications;
+pub(super) mod notifications;
 pub(super) mod search;
 use search::target;
 mod shortcuts;
@@ -100,7 +100,7 @@ pub(super) struct Panel {
     pub logout: bool,
     pub logging_out: bool,
     pub confirm_cache: bool,
-    select_menu: Option<&'static str>,
+    pub(super) select_menu: Option<&'static str>,
     /// `BRAZAP_MCP` override reported by the running service.
     pub mcp_override: Option<bool>,
     devices: Vec<String>,

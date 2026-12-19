@@ -92,7 +92,7 @@ fn copy_row(value: &str, description: &str) -> El {
         }))
 }
 
-pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
+pub(super) fn modal(s: &State, layer: &mut Vec<El>) -> Option<El> {
     if !s.details {
         return None;
     }
@@ -150,6 +150,8 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
                         super::locale::tr(
                             &(if chat.jid.ends_with("@g.us") {
                                 "Group conversation"
+                            } else if chat.jid.ends_with("@newsletter") {
+                                "Channel"
                             } else {
                                 "Phone number unavailable"
                             }),
@@ -207,6 +209,11 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
         );
     }
     body = body.child(actions);
+    if crate::model::ChatKind::of_jid(&chat.jid) != crate::model::ChatKind::Lists {
+        body = body.child(super::preferences::notifications::chat_sounds(
+            s, &chat.jid, layer,
+        ));
+    }
     if let Some(error) = &s.error {
         body = body.child(label(super::locale::tr(error), 12.0, INK).wrap());
     }

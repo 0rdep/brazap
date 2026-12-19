@@ -112,6 +112,14 @@ pub enum NotificationTone {
     VideoCall,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundEvent {
+    Message,
+    Voice,
+    Video,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationSettings {
@@ -124,6 +132,8 @@ pub struct NotificationSettings {
     pub channel_tone: NotificationTone,
     pub voice_tone: NotificationTone,
     pub video_tone: NotificationTone,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    chat_tones: BTreeMap<String, BTreeMap<SoundEvent, NotificationTone>>,
 }
 impl Default for NotificationSettings {
     fn default() -> Self {
@@ -136,6 +146,7 @@ impl Default for NotificationSettings {
             channel_tone: NotificationTone::Bell,
             voice_tone: NotificationTone::VoiceCall,
             video_tone: NotificationTone::VideoCall,
+            chat_tones: BTreeMap::new(),
         }
     }
 }
@@ -145,21 +156,72 @@ impl NotificationSettings {
         (self.enabled && self.sound && tone != NotificationTone::Silent).then_some(tone)
     }
 
-    pub fn message_sound(&self, chat: &str) -> Option<NotificationTone> {
-        use crate::model::ChatKind;
-        self.audible(match ChatKind::of_jid(chat) {
-            ChatKind::Groups => self.group_tone,
-            ChatKind::Channels => self.channel_tone,
-            _ => self.message_tone,
-        })
+    // Chats, notices and calls use the same canonical address. Keep phone
+    // numbers and group identifiers out of the saved preference keys.
+    fn chat_key(chat: &str) -> String {
+        blake3::hash(chat.as_bytes()).to_hex().to_string()
     }
 
-    pub fn call_sound(&self, video: bool) -> Option<NotificationTone> {
-        self.audible(if video {
-            self.video_tone
-        } else {
-            self.voice_tone
-        })
+    pub fn custom_tone(&self, chat: &str, event: SoundEvent) -> Option<NotificationTone> {
+        if self.chat_tones.is_empty() {
+            return None;
+        }
+        self.chat_tones
+            .get(&Self::chat_key(chat))?
+            .get(&event)
+            .copied()
+    }
+
+    pub fn set_custom_tone(
+        &mut self,
+        chat: &str,
+        event: SoundEvent,
+        tone: Option<NotificationTone>,
+    ) {
+        let key = Self::chat_key(chat);
+        if let Some(tone) = tone {
+            self.chat_tones.entry(key).or_default().insert(event, tone);
+        } else if let Some(tones) = self.chat_tones.get_mut(&key) {
+            tones.remove(&event);
+            if tones.is_empty() {
+                self.chat_tones.remove(&key);
+            }
+        }
+    }
+
+    pub fn category_tone(&self, chat: &str, event: SoundEvent) -> NotificationTone {
+        use crate::model::ChatKind;
+        match event {
+            SoundEvent::Voice => self.voice_tone,
+            SoundEvent::Video => self.video_tone,
+            SoundEvent::Message => match ChatKind::of_jid(chat) {
+                ChatKind::Groups => self.group_tone,
+                ChatKind::Channels => self.channel_tone,
+                _ => self.message_tone,
+            },
+        }
+    }
+
+    fn sound_for(&self, chat: &str, event: SoundEvent) -> Option<NotificationTone> {
+        self.audible(
+            self.custom_tone(chat, event)
+                .unwrap_or_else(|| self.category_tone(chat, event)),
+        )
+    }
+
+    pub fn message_sound(&self, chat: &str) -> Option<NotificationTone> {
+        self.sound_for(chat, SoundEvent::Message)
+    }
+
+    pub fn call_sound(&self, chat: &str, video: bool) -> Option<NotificationTone> {
+        self.sound_for(
+            chat,
+            if video {
+                SoundEvent::Video
+            } else {
+                SoundEvent::Voice
+            },
+        )
     }
 }
 
@@ -425,8 +487,8 @@ mod tests {
         assert_eq!(n.message_sound("456@lid"), Some(Chime));
         assert_eq!(n.message_sound("123@g.us"), Some(Pop));
         assert_eq!(n.message_sound("123@newsletter"), Some(Bell));
-        assert_eq!(n.call_sound(false), Some(VoiceCall));
-        assert_eq!(n.call_sound(true), Some(VideoCall));
+        assert_eq!(n.call_sound("123@lid", false), Some(VoiceCall));
+        assert_eq!(n.call_sound("123@lid", true), Some(VideoCall));
     }
 
     #[test]
@@ -440,8 +502,8 @@ mod tests {
         assert!(!n.preview);
         assert_eq!(n.message_sound("123@lid"), Some(Bell));
         assert_eq!(n.message_sound("123@g.us"), Some(Pop));
-        assert_eq!(n.call_sound(false), Some(System));
-        assert_eq!(n.call_sound(true), Some(Pop));
+        assert_eq!(n.call_sound("123@lid", false), Some(System));
+        assert_eq!(n.call_sound("123@lid", true), Some(Pop));
         n.group_tone = Silent;
         n.channel_tone = Chime;
         n.video_tone = Silent;
@@ -453,11 +515,11 @@ mod tests {
         let n = &mut local.notifications;
         assert_eq!(n.message_sound("123@g.us"), None);
         assert_eq!(n.message_sound("123@newsletter"), Some(Chime));
-        assert_eq!(n.call_sound(true), None);
-        assert_eq!(n.call_sound(false), Some(System));
+        assert_eq!(n.call_sound("123@lid", true), None);
+        assert_eq!(n.call_sound("123@lid", false), Some(System));
         n.sound = false;
         assert_eq!(n.message_sound("123@lid"), None);
-        assert_eq!(n.call_sound(false), None);
+        assert_eq!(n.call_sound("123@lid", false), None);
     }
 
     #[test]

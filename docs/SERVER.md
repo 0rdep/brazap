@@ -338,6 +338,10 @@ Each desktop keeps its own appearance and notification preferences. Use
 **Settings → Notifications** to change previews and choose separate sounds for
 direct messages, groups, channels, voice calls and video calls. **Silent** keeps
 visual alerts for that category. Community groups use the group sound.
+Click the chat name and use **Sounds on this device** to override the message
+tone for a contact, group or channel. Contacts also have separate voice and
+video ringtones. **Default** follows the current category sound. The global
+sound switch and muted chats still take precedence.
 Custom tones use the computer's audio output and
 can play during Do Not Disturb. Choose the system sound to use OS audio policy.
 On macOS, run the installed app bundle and allow notifications. Linux requires
