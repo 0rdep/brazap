@@ -148,7 +148,7 @@ enum Audio {
 static AUDIO: OnceLock<mpsc::Sender<Audio>> = OnceLock::new();
 
 fn play(tone: Tone, call: Option<String>) {
-    if tone == Tone::System {
+    if matches!(tone, Tone::System | Tone::Silent) {
         return;
     }
     let sender = AUDIO.get_or_init(|| {
@@ -269,7 +269,7 @@ fn output<T: SizedSample + cpal::FromSample<f32>>(
 /// the audio thread. Soft attacks and a tapered decay avoid clicks.
 fn melody(tone: Tone, rate: u32) -> Vec<f32> {
     let notes: &[(usize, usize, f32)] = match tone {
-        Tone::System => &[],
+        Tone::System | Tone::Silent => &[],
         Tone::Chime => &[(0, 340, 783.99), (110, 440, 1174.66)],
         Tone::Pop => &[(0, 115, 523.25), (39, 145, 783.99)],
         Tone::Bell => &[(0, 780, 1046.5), (0, 410, 1568.0), (0, 190, 2093.0)],

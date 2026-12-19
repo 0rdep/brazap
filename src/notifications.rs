@@ -68,7 +68,10 @@ pub fn chat_from_link(link: &str) -> Result<String> {
     );
     let jid: whatsapp_rust::Jid = chat.parse()?;
     ensure!(
-        matches!(jid.server.as_str(), "s.whatsapp.net" | "lid" | "g.us"),
+        matches!(
+            jid.server.as_str(),
+            "s.whatsapp.net" | "lid" | "g.us" | "newsletter"
+        ),
         "Unsupported chat address"
     );
     Ok(jid.to_string())

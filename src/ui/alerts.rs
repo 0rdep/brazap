@@ -14,7 +14,7 @@ use std::{
 pub(super) struct Alerts {
     cursor: Option<u64>,
     bursts: HashMap<String, Instant>,
-    ringing: Option<String>,
+    ringing: Option<(String, bool)>,
     options: NotificationSettings,
     language: String,
     local: bool,
@@ -48,8 +48,8 @@ impl Alerts {
         self.language = language;
         if !self.options.enabled {
             self.call(None);
-        } else if !self.options.sound
-            && let Some(id) = &self.ringing
+        } else if let Some((id, video)) = &self.ringing
+            && self.options.call_sound(*video).is_none()
         {
             desktop_notifications::stop_ringing(id);
         }
@@ -106,7 +106,7 @@ impl Alerts {
                 title,
                 body,
                 chat.into(),
-                self.options.sound.then_some(self.options.message_tone),
+                self.options.message_sound(chat),
                 None,
             );
         }
@@ -114,19 +114,19 @@ impl Alerts {
 
     pub(super) fn call(&mut self, call: Option<&LiveCall>) {
         let incoming = call.filter(|call| !self.demo && self.options.enabled && call.ringing());
-        if self.ringing.as_deref() == incoming.map(|call| call.id.as_str()) {
+        if self.ringing.as_ref().map(|(id, _)| id) == incoming.map(|call| &call.id) {
             return;
         }
-        if let Some(id) = self.ringing.take() {
+        if let Some((id, _)) = self.ringing.take() {
             desktop_notifications::dismiss_call(&id);
         }
         if let Some(call) = incoming {
-            let (label, tone) = if call.video {
-                ("Incoming video call", self.options.video_tone)
+            let label = if call.video {
+                "Incoming video call"
             } else {
-                ("Incoming voice call", self.options.voice_tone)
+                "Incoming voice call"
             };
-            self.ringing = Some(call.id.clone());
+            self.ringing = Some((call.id.clone(), call.video));
             let title = if self.options.preview {
                 call.name.clone()
             } else {
@@ -136,8 +136,8 @@ impl Alerts {
                 title,
                 i18n::tr(&self.language, label),
                 call.chat.clone(),
-                self.options.sound.then_some(tone),
-                self.ringing.clone(),
+                self.options.call_sound(call.video),
+                Some(call.id.clone()),
             );
         }
     }

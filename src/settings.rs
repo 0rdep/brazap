@@ -103,6 +103,7 @@ impl RetentionSettings {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationTone {
+    Silent,
     System,
     Chime,
     Pop,
@@ -117,7 +118,10 @@ pub struct NotificationSettings {
     pub enabled: bool,
     pub sound: bool,
     pub preview: bool,
+    // Keep the original key so previous desktop choices apply to direct chats.
     pub message_tone: NotificationTone,
+    pub group_tone: NotificationTone,
+    pub channel_tone: NotificationTone,
     pub voice_tone: NotificationTone,
     pub video_tone: NotificationTone,
 }
@@ -128,11 +132,37 @@ impl Default for NotificationSettings {
             sound: true,
             preview: true,
             message_tone: NotificationTone::Chime,
+            group_tone: NotificationTone::Pop,
+            channel_tone: NotificationTone::Bell,
             voice_tone: NotificationTone::VoiceCall,
             video_tone: NotificationTone::VideoCall,
         }
     }
 }
+
+impl NotificationSettings {
+    fn audible(&self, tone: NotificationTone) -> Option<NotificationTone> {
+        (self.enabled && self.sound && tone != NotificationTone::Silent).then_some(tone)
+    }
+
+    pub fn message_sound(&self, chat: &str) -> Option<NotificationTone> {
+        use crate::model::ChatKind;
+        self.audible(match ChatKind::of_jid(chat) {
+            ChatKind::Groups => self.group_tone,
+            ChatKind::Channels => self.channel_tone,
+            _ => self.message_tone,
+        })
+    }
+
+    pub fn call_sound(&self, video: bool) -> Option<NotificationTone> {
+        self.audible(if video {
+            self.video_tone
+        } else {
+            self.voice_tone
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrivacySettings {
@@ -386,6 +416,49 @@ impl Service {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notification_defaults_distinguish_conversations_and_calls() {
+        use NotificationTone::*;
+        let n = NotificationSettings::default();
+        assert_eq!(n.message_sound("123@s.whatsapp.net"), Some(Chime));
+        assert_eq!(n.message_sound("456@lid"), Some(Chime));
+        assert_eq!(n.message_sound("123@g.us"), Some(Pop));
+        assert_eq!(n.message_sound("123@newsletter"), Some(Bell));
+        assert_eq!(n.call_sound(false), Some(VoiceCall));
+        assert_eq!(n.call_sound(true), Some(VideoCall));
+    }
+
+    #[test]
+    fn notification_preferences_upgrade_and_round_trip_per_device() {
+        use NotificationTone::*;
+        let mut old = json!(DesktopSettings::default());
+        old["notifications"] = json!({"message_tone":"bell", "voice_tone":"system",
+            "video_tone":"pop", "preview":false});
+        let mut desktop: DesktopSettings = serde_json::from_value(old).unwrap();
+        let n = &mut desktop.notifications;
+        assert!(!n.preview);
+        assert_eq!(n.message_sound("123@lid"), Some(Bell));
+        assert_eq!(n.message_sound("123@g.us"), Some(Pop));
+        assert_eq!(n.call_sound(false), Some(System));
+        assert_eq!(n.call_sound(true), Some(Pop));
+        n.group_tone = Silent;
+        n.channel_tone = Chime;
+        n.video_tone = Silent;
+        let restored: DesktopSettings = serde_json::from_value(json!(desktop)).unwrap();
+        let mut local = Settings::default();
+        restored.overlay(&mut local);
+        #[cfg(feature = "desktop")]
+        assert_eq!(Settings::default().changes(&local), json!({}));
+        let n = &mut local.notifications;
+        assert_eq!(n.message_sound("123@g.us"), None);
+        assert_eq!(n.message_sound("123@newsletter"), Some(Chime));
+        assert_eq!(n.call_sound(true), None);
+        assert_eq!(n.call_sound(false), Some(System));
+        n.sound = false;
+        assert_eq!(n.message_sound("123@lid"), None);
+        assert_eq!(n.call_sound(false), None);
+    }
 
     #[test]
     fn mcp_is_disabled_by_default() {

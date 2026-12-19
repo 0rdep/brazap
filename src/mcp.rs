@@ -1403,7 +1403,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(status["result"], json!({"enabled":false,"override":null}));
+        assert_eq!(
+            status["result"],
+            json!({
+                "enabled": false,
+                "override": null,
+                "address": format!("http://127.0.0.1:{}/mcp", crate::mcp_http::DEFAULT_PORT),
+            })
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

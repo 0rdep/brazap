@@ -2,11 +2,12 @@ use super::{State, group, section, setting_select, target, toggle_row};
 use crate::{
     desktop_notifications,
     settings::{NotificationSettings, NotificationTone as Tone},
-    ui::{audio::PLAY, calling::VIDEO, locale, view::*},
+    ui::{audio::PLAY, calling::VIDEO, locale, sidebar, view::*},
 };
 use rune::{El, Icon, icon, row};
 
-pub(super) const TONES: [(Tone, &str); 6] = [
+pub(super) const TONES: [(Tone, &str); 7] = [
+    (Tone::Silent, "Silent"),
     (Tone::System, "System default"),
     (Tone::Chime, "Chime"),
     (Tone::Pop, "Pop"),
@@ -54,7 +55,7 @@ fn tone_row(
     .menu_width(locale::scale(196.0))
     .build(kit(), layer);
     // Demo profiles never register a native notification identity.
-    let unavailable = current == Tone::System && s.config.demo;
+    let unavailable = current == Tone::Silent || (current == Tone::System && s.config.demo);
     let play = icon_button(&PLAY, "Preview sound", move |_, _| preview(current))
         .key(format!("preview-{name}"))
         .disabled(unavailable)
@@ -116,10 +117,26 @@ pub(super) fn view(s: &State, body: El, layer: &mut Vec<El>) -> El {
         tone_row(
             s,
             layer,
-            "Message tone",
+            "Direct message tone",
             &CHAT,
             n.message_tone,
             |n, tone| n.message_tone = tone,
+        ),
+        tone_row(
+            s,
+            layer,
+            "Group message tone",
+            &sidebar::GROUP_ICON,
+            n.group_tone,
+            |n, tone| n.group_tone = tone,
+        ),
+        tone_row(
+            s,
+            layer,
+            "Channel tone",
+            &sidebar::CHANNEL,
+            n.channel_tone,
+            |n, tone| n.channel_tone = tone,
         ),
         tone_row(
             s,

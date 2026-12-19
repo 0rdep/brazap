@@ -151,7 +151,13 @@ pub(in crate::ui) fn hits(s: &State, query: &str) -> Vec<Hit> {
         }
         let mut tones = notifications::TONES.map(|(_, label)| label).to_vec();
         tones.extend(["Notification sound", "Preview sound"]);
-        for name in ["Message tone", "Voice call ringtone", "Video call ringtone"] {
+        for name in [
+            "Direct message tone",
+            "Group message tone",
+            "Channel tone",
+            "Voice call ringtone",
+            "Video call ringtone",
+        ] {
             add(Notifications, name, &tones, None);
         }
         let mut retention = crate::settings::RETENTION_CHOICES

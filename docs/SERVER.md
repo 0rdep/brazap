@@ -335,8 +335,10 @@ again** replaces only the requested transcript, even when automatic transcriptio
 is off. Update the server for these changes to take effect in remote mode.
 
 Each desktop keeps its own appearance and notification preferences. Use
-**Settings → Notifications** to change previews and choose sounds for messages,
-voice calls and video calls. Custom tones use the computer's audio output and
+**Settings → Notifications** to change previews and choose separate sounds for
+direct messages, groups, channels, voice calls and video calls. **Silent** keeps
+visual alerts for that category. Community groups use the group sound.
+Custom tones use the computer's audio output and
 can play during Do Not Disturb. Choose the system sound to use OS audio policy.
 On macOS, run the installed app bundle and allow notifications. Linux requires
 a desktop notification service.

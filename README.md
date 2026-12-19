@@ -101,7 +101,7 @@ WhatsApp messages, so confirm with the user before sending anything.
 | **Storage control** | Keep downloaded photos, videos, stickers and audio for as long as you choose (Settings → Storage). Files are not kept: you choose where to save each one, and it downloads straight there. Send files of any size WhatsApp accepts. Messages and their original data are always kept, and removed media is downloaded again when opened. The database is compacted losslessly and trimmed automatically. |
 | **Your AI tools** | Optionally let local MCP clients search conversations, read messages, send replies, edit, react, forward and share attachments through the same app session. Off by default. |
 | **Privacy controls** | Control read receipts, typing indicators, notifications and supported WhatsApp privacy settings. Optionally retain content when a sender deletes a message. |
-| **Desktop notifications** | Native alerts on Windows, Linux and macOS, including remote desktops. Choose message sounds and separate voice and video ringtones on each computer. |
+| **Desktop notifications** | Native alerts on Windows, Linux and macOS, including remote desktops. Choose a sound or keep alerts silent for direct messages, groups, channels, voice calls and video calls on each computer. |
 | **Updates** | Checks GitHub Releases automatically every five minutes, verifies downloads, and shows **Restart and update** above Settings. A pending update also installs on the next full app launch. |
 
 Audio messages continue automatically to the next audio message in the same conversation, including messages outside the currently loaded page.
