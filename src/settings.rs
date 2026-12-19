@@ -100,12 +100,26 @@ impl RetentionSettings {
         ]
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationTone {
+    System,
+    Chime,
+    Pop,
+    Bell,
+    VoiceCall,
+    VideoCall,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationSettings {
     pub enabled: bool,
     pub sound: bool,
     pub preview: bool,
+    pub message_tone: NotificationTone,
+    pub voice_tone: NotificationTone,
+    pub video_tone: NotificationTone,
 }
 impl Default for NotificationSettings {
     fn default() -> Self {
@@ -113,6 +127,9 @@ impl Default for NotificationSettings {
             enabled: true,
             sound: true,
             preview: true,
+            message_tone: NotificationTone::Chime,
+            voice_tone: NotificationTone::VoiceCall,
+            video_tone: NotificationTone::VideoCall,
         }
     }
 }
@@ -406,7 +423,7 @@ mod tests {
 
 /// Per-device preferences for a remote profile. The last channel is a cache
 /// for installing a verified update offline, never a source of server settings.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DesktopSettings {
     appearance: AppearanceSettings,
     notifications: NotificationSettings,

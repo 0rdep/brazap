@@ -179,7 +179,7 @@ impl Service {
             Desktop::Answer(id, video) => {
                 let s = state
                     .as_mut()
-                    .filter(|s| s.view.id == id && s.view.incoming && s.view.phase == "ringing")
+                    .filter(|s| s.view.id == id && s.view.ringing())
                     .context("Not ringing")?;
                 let video = video && s.view.video;
                 let mut view = s.view.clone();

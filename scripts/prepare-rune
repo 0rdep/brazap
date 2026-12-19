@@ -18,7 +18,7 @@ while IFS= read -r dependency; do
         echo 'Update every Rune-family manifest pin and patches/rune.rev together.' >&2
         exit 1
     fi
-done < <(grep -E '^(rune|rune-kit|procwatch) = ' "$project_root/Cargo.toml")
+done < <(grep -E '^(rune|rune-kit|rune-notify|procwatch) = ' "$project_root/Cargo.toml")
 
 # Cargo does not inherit Rune's [patch.crates-io]; .cargo/config.toml repeats it.
 check_crates_io_patches() {

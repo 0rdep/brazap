@@ -149,6 +149,11 @@ pub(in crate::ui) fn hits(s: &State, query: &str) -> Vec<Hit> {
         for &(page, name, help) in SETTINGS {
             add(page, name, help, None);
         }
+        let mut tones = notifications::TONES.map(|(_, label)| label).to_vec();
+        tones.extend(["Notification sound", "Preview sound"]);
+        for name in ["Message tone", "Voice call ringtone", "Video call ringtone"] {
+            add(Notifications, name, &tones, None);
+        }
         let mut retention = crate::settings::RETENTION_CHOICES
             .map(retention_label)
             .to_vec();
@@ -188,7 +193,7 @@ pub(super) fn input(s: &State) -> El {
                 .on_change(|s: &mut State, tx| {
                     s.preferences.search.selected = 0;
                     s.preferences.search.highlight = None;
-                    s.preferences.retention_menu = None;
+                    s.preferences.select_menu = None;
                     tx.scroll_into_view(RESULTS_TOP);
                 })
                 .on_key(navigate)
@@ -409,7 +414,7 @@ const SETTINGS: &[(Page, &str, &[&str])] = &[
     (
         Notifications,
         "Desktop notifications",
-        &["Show new message notifications."],
+        &["Show notifications for new messages and incoming calls."],
     ),
     (
         Notifications,
@@ -418,8 +423,8 @@ const SETTINGS: &[(Page, &str, &[&str])] = &[
     ),
     (
         Notifications,
-        "Message previews",
-        &["Include the sender and message content in notifications."],
+        "Notification previews",
+        &["Show caller names, senders and message text."],
     ),
     (
         Privacy,

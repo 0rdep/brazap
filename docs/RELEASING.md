@@ -185,8 +185,10 @@ The app picks its download from how it is installed:
   folder is unwritable or replacement has already failed, the next check stages
   the verified setup executable for a per-user installation. After the user
   chooses to restart or launches again, the installer runs without elevation
-  under `%LOCALAPPDATA%\Programs` and reopens the same profile. Use the Start
-  menu shortcut if an old pinned shortcut points at the original installation.
+  under `%LOCALAPPDATA%\Programs`. It prefers the registered Brazap or
+  Brazap-User directory when writable and verifies the installed executable
+  against the release manifest before reopening the same profile. A pinned
+  shortcut can still point at the original installation after a move.
   The helper logs failures to `logs/update.log` and restarts the old app once
   without applying the pending update again.
 - **macOS app** (`*.app/Contents/MacOS/brazap`): extracts the `.app.zip` beside
@@ -203,9 +205,12 @@ The app picks its download from how it is installed:
 
 If an older dev build offers only **Download update**, exit Brazap from the
 tray and run [repair-windows-dev.ps1](../scripts/repair-windows-dev.ps1) in
-PowerShell as your regular Windows user. It downloads the newest available
-Windows dev installer, verifies its SHA-256 and installs per user. Open Brazap
-from the Start menu afterward. The script leaves the data directory intact.
+PowerShell as your regular Windows user. It checks both per-user locations
+against the newest Windows dev release's SHA-256 manifest. If a copy matches,
+it opens that executable directly. Otherwise it verifies the installer and the
+installed executable. If an old pinned shortcut opened a previous build, unpin
+it and pin the verified copy that the script opened. The script leaves the
+data directory intact.
 
 ## Manually verify an update
 

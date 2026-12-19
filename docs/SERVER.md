@@ -334,9 +334,24 @@ server. Old Whisper transcripts remain readable and searchable. **Transcribe
 again** replaces only the requested transcript, even when automatic transcription
 is off. Update the server for these changes to take effect in remote mode.
 
-Remote desktops start with a copy of the previous appearance and notification
-preferences. Later changes stay on that desktop. Native incoming notifications
-are not relayed by the server.
+Each desktop keeps its own appearance and notification preferences. Use
+**Settings → Notifications** to change previews and choose sounds for messages,
+voice calls and video calls. Custom tones use the computer's audio output and
+can play during Do Not Disturb. Choose the system sound to use OS audio policy.
+On macOS, run the installed app bundle and allow notifications. Linux requires
+a desktop notification service.
+
+Update the server and each desktop for remote message alerts. The server
+relays fresh events over the existing authenticated connection. Each running
+desktop, including one minimized or in the tray, posts its own notifications.
+Only the desktop showing that conversation in the foreground suppresses the
+live message alert. Muted and locked chats stay silent. The server skips
+history and offline replays and checks synchronized reads for delayed alerts.
+WhatsApp does not provide a reliable signal for whether the phone app is in
+the foreground. An open phone app alone does not mute the desktops.
+
+Answering or declining a call elsewhere clears the ringing prompt when
+the event arrives. Unanswered calls stop ringing after at most 60 seconds.
 
 Install dev.5 or newer on the server first. Remote clients through dev.4 can
 use **Download update** in the sidebar to install their own package once.
@@ -395,7 +410,7 @@ conversation stays visible while Brazap reconnects.
 | Sync | A revision subscription coalesces bursts for 65 ms and renews after 25 s. A 10 s heartbeat skips unchanged archive reads, with a 60 s reconciliation. The dedicated sync channel sends changed fields and reuses list rows by index, compressing frames ≥1 KiB. Reconnection starts a fresh baseline. Actual changes still rebuild a snapshot on the VPS. |
 | Files | The desktop sends a basename and streams file bytes independently of JSON frames. Private temporary staging is removed on completion; downloads replace the chosen local file only after all bytes arrive. MCP tools accepting filesystem paths are unavailable in server mode. |
 | Permissions | Desktop owner RPC is separate from the OAuth MCP surface. A tunnel gives network reachability, not a grant. MCP discovery and calls use the same scoped tool filter. |
-| Desktop hardware | Playback, recording and file pickers stay local. [Direct 1:1 calls](CALLING.md#remote-desktop-preview) use the answering computer's microphone, speaker and optional camera. Native incoming notifications are not relayed. See [settings by device](#updates-and-settings). |
+| Desktop hardware | Playback, recording and file pickers stay local. [Direct 1:1 calls](CALLING.md#remote-desktop-preview) use the answering computer's microphone, speaker and optional camera. Each desktop posts [its own notifications](#updates-and-settings). |
 
 Focus and read leases expire per connection after 25 seconds. The WhatsApp
 account still shares a single contact presence subscription and activation

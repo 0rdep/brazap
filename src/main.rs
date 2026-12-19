@@ -167,7 +167,7 @@ fn run() -> Result<()> {
         && !args.iter().any(|a| {
             matches!(
                 a.as_str(),
-                "--diagnostics" | "--headless-memory" | "--notification-preview" | "--open-chat"
+                "--diagnostics" | "--headless-memory" | "--notification-preview"
             )
         })
     {
@@ -221,10 +221,6 @@ fn run() -> Result<()> {
         return Ok(());
     }
     if args.iter().any(|arg| arg == "--headless-memory") {
-        #[cfg(all(target_os = "windows", feature = "desktop"))]
-        if !config.demo {
-            brazap::windows_integration::initialize(&config);
-        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -241,10 +237,6 @@ fn run() -> Result<()> {
         });
     }
     if headless || server {
-        #[cfg(all(target_os = "windows", feature = "desktop"))]
-        if !config.demo {
-            brazap::windows_integration::initialize(&config);
-        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;

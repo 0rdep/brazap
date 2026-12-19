@@ -1097,6 +1097,7 @@ pub async fn handle(
                     params["viewing"].as_str().map(str::to_owned),
                     params["focused"] == true,
                     params["session"].as_str(),
+                    &params["notices"],
                 )
                 .await;
             if crate::mcp_http::pending_approval().await {
@@ -1158,6 +1159,7 @@ pub async fn handle(
                     params["chat"].as_str().map(str::to_owned),
                     params["focused"].as_bool().unwrap_or(false),
                     None,
+                    &params["notices"],
                 )
                 .await;
             activation["revision"] = json!(service.revision());

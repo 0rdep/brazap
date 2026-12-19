@@ -13,6 +13,7 @@ mod devices;
 pub(super) use devices::{device_modal, link_device};
 mod appearance;
 mod navigation;
+mod notifications;
 pub(super) mod search;
 use search::target;
 mod shortcuts;
@@ -99,7 +100,7 @@ pub(super) struct Panel {
     pub logout: bool,
     pub logging_out: bool,
     pub confirm_cache: bool,
-    retention_menu: Option<&'static str>,
+    select_menu: Option<&'static str>,
     /// `BRAZAP_MCP` override reported by the running service.
     pub mcp_override: Option<bool>,
     devices: Vec<String>,
@@ -122,7 +123,7 @@ impl State {
         self.close_search();
         self.preferences.search = Default::default();
         self.preferences.open = true;
-        self.preferences.retention_menu = None;
+        self.preferences.select_menu = None;
         tx.focus(self.preferences.page.tab_key(), tx.focus_visible());
         self.chat_filter_open = false;
         if !self.preferences.saving {
@@ -205,18 +206,21 @@ impl State {
             *settings = self.snapshot.settings.clone();
             return;
         }
-        let defaults = DesktopSettings::from_settings(settings);
-        self.preferences.legacy_defaults = Some(defaults.clone());
+        // Keep the server's values only for legacy whole-object saves. New
+        // desktops use the same per-device defaults as the alert worker.
+        self.preferences.legacy_defaults = Some(DesktopSettings::from_settings(settings));
         if self.preferences.device.is_none() {
             match DesktopSettings::load(&self.config) {
                 Ok(local) => self.preferences.device = local,
                 Err(error) => {
                     log::warn!("Read desktop preferences: {error:#}");
+                    DesktopSettings::default().overlay(settings);
+                    settings.notifications.preview = false;
                     return;
                 }
             }
         }
-        let mut local = self.preferences.device.clone().unwrap_or(defaults);
+        let mut local = self.preferences.device.clone().unwrap_or_default();
         local.channel = settings.update_channel;
         if self.preferences.device.as_ref() != Some(&local) {
             if let Err(error) = local.save(&self.config) {
@@ -248,6 +252,15 @@ impl State {
                 local.overlay(&mut self.snapshot.settings);
                 self.preferences.device = Some(local);
             }
+        }
+        let value = &self.preferences.value;
+        if value.notifications != previous.notifications
+            || value.appearance.language != previous.appearance.language
+        {
+            let _ = self.tx.send(Command::NotificationSettings(
+                value.notifications.clone(),
+                value.appearance.language.clone(),
+            ));
         }
         self.sync_density_layout();
         self.sync_floating();
@@ -291,7 +304,7 @@ impl State {
         }
         self.preferences.search = Default::default();
         self.preferences.page = page;
-        self.preferences.retention_menu = None;
+        self.preferences.select_menu = None;
         self.preferences.invitation = None;
         self.sync_edit = rune::TextEdit::new("");
         if page == Page::Devices {
@@ -779,6 +792,27 @@ const DANGER: Color = Color {
     a: 1.0,
 };
 
+fn setting_select(
+    s: &State,
+    name: &'static str,
+    options: impl IntoIterator<Item = rune_kit::SelectOption>,
+    change: impl Fn(&mut Settings, &str) + Clone + 'static,
+) -> rune_kit::Select {
+    rune_kit::Select::options(format!("settings-select-{name}"), options)
+        .label(locale::tr(name))
+        .appearance(rune_kit::SelectAppearance::Field)
+        .control_size(rune_kit::ControlSize::ExtraLarge)
+        .open(s.preferences.select_menu == Some(name))
+        .on_toggle(move |s: &mut State| {
+            s.preferences.select_menu = (s.preferences.select_menu != Some(name)).then_some(name);
+        })
+        .on_close(|s: &mut State| s.preferences.select_menu = None)
+        .on_choose(move |s: &mut State, id, _| {
+            s.preferences.select_menu = None;
+            s.edit_preferences(|p| change(p, id));
+        })
+}
+
 fn retention_label(days: u32) -> &'static str {
     match days {
         0 => "Never delete",
@@ -806,49 +840,7 @@ fn page_body(s: &State, mut body: El, content_width: f32, layer: &mut Vec<El>) -
     let p = &s.preferences.value;
     match s.preferences.page {
         Page::Appearance => body = appearance::view(s, body),
-        Page::Notifications => {
-            body = body
-                .child(section(
-                    "Notifications",
-                    "Choose which notifications appear on this device.",
-                ))
-                .child(group([
-                    toggle_row(
-                        s,
-                        "Desktop notifications",
-                        "Show new message notifications.",
-                        p.notifications.enabled,
-                        |p| p.notifications.enabled = !p.notifications.enabled,
-                    ),
-                    toggle_row(
-                        s,
-                        "Notification sound",
-                        "Play a sound when a notification arrives.",
-                        p.notifications.sound,
-                        |p| p.notifications.sound = !p.notifications.sound,
-                    ),
-                    toggle_row(
-                        s,
-                        "Message previews",
-                        "Include the sender and message content in notifications.",
-                        p.notifications.preview,
-                        |p| p.notifications.preview = !p.notifications.preview,
-                    ),
-                ]));
-            #[cfg(target_os = "windows")]
-            {
-                body = body.child(
-                    label(
-                        super::locale::tr(
-                            "Windows Focus Assist and system notification settings also apply.",
-                        ),
-                        11.0,
-                        MUTED,
-                    )
-                    .wrap(),
-                );
-            }
-        }
+        Page::Notifications => body = notifications::view(s, body, layer),
         Page::Privacy => {
             body = body
                 .child(section(
@@ -1016,26 +1008,15 @@ fn page_body(s: &State, mut body: El, content_width: f32, layer: &mut Vec<El>) -
                         locale::tr(retention_label(value)),
                     )
                 });
-                let select = rune_kit::Select::options(format!("retention-{name}"), options)
-                    .label(locale::tr(name))
-                    .current(Some(&days.to_string()))
-                    .current_label(Some(locale::tr(retention_label(days))))
-                    .appearance(rune_kit::SelectAppearance::Field)
-                    .width(locale::scale(144.0))
-                    .control_size(rune_kit::ControlSize::ExtraLarge)
-                    .open(s.preferences.retention_menu == Some(name))
-                    .on_toggle(move |s: &mut State| {
-                        s.preferences.retention_menu =
-                            (s.preferences.retention_menu != Some(name)).then_some(name);
-                    })
-                    .on_close(|s: &mut State| s.preferences.retention_menu = None)
-                    .on_choose(move |s: &mut State, id, _| {
-                        s.preferences.retention_menu = None;
-                        if let Ok(days) = id.parse() {
-                            s.edit_preferences(|p| set_retention(p, name, days));
-                        }
-                    })
-                    .build(kit(), layer);
+                let select = setting_select(s, name, options, move |p, id| {
+                    if let Ok(days) = id.parse() {
+                        set_retention(p, name, days);
+                    }
+                })
+                .current(Some(&days.to_string()))
+                .current_label(Some(locale::tr(retention_label(days))))
+                .width(locale::scale(144.0))
+                .build(kit(), layer);
                 target(
                     s,
                     name,

@@ -823,7 +823,7 @@ checksum = "dc0b364ead1874514c8c2855ab558056ebfeb775653e7ae45ff72f28f8f3166c"
 
 [[package]]
 name = "brazap"
-version = "0.1.37-dev.10"
+version = "0.1.37-dev.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -857,6 +857,7 @@ dependencies = [
  "ringbuf",
  "rune",
  "rune-kit",
+ "rune-notify",
  "semver",
  "serde",
  "serde_json",
@@ -5303,6 +5304,21 @@ dependencies = [
 [[package]]
 name = "rune-motion"
 version = "0.1.0"
+
+[[package]]
+name = "rune-notify"
+version = "0.0.1"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "block2 0.6.2",
+ "futures-lite",
+ "objc2 0.6.5",
+ "windows",
+ "windows-core",
+ "windows-registry",
+ "zbus",
+]
 
 [[package]]
 name = "rune-spell"

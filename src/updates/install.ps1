@@ -3,11 +3,13 @@ $ErrorActionPreference = 'Stop'
 $old = $env:BRAZAP_UPDATE_TARGET -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
 $source = $env:BRAZAP_UPDATE_SOURCE -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
 $expected = $env:BRAZAP_UPDATE_HASH
+$installedHash = $env:BRAZAP_UPDATE_INSTALLED_HASH
 $version = $env:BRAZAP_UPDATE_VERSION
 $setup = $env:BRAZAP_UPDATE_SETUP -eq '1'
 $parentId = [int]$env:BRAZAP_UPDATE_PARENT
 $log = $env:BRAZAP_UPDATE_LOG
 $repair = Join-Path ([IO.Path]::GetDirectoryName($source)) 'repair'
+$key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{85DF23AD-C3D8-448E-B9A6-D3F30AAF4D43}_is1'
 # Start-Process joins arguments with spaces. Quote every argument, doubling
 # trailing backslashes before the closing quote for Windows command parsing.
 $arguments = foreach ($value in (ConvertFrom-Json $env:BRAZAP_UPDATE_ARGS)) {
@@ -26,6 +28,39 @@ function Confirm-Download($path) {
         throw 'Invalid update checksum'
     }
 }
+function Get-RepairFolder {
+    $primary = Join-Path $env:LOCALAPPDATA 'Programs\Brazap'
+    $fallback = Join-Path $env:LOCALAPPDATA 'Programs\Brazap-User'
+    $registered = Get-ItemProperty -LiteralPath $key -ErrorAction SilentlyContinue
+    $location = ([string]$registered.InstallLocation).TrimEnd('\')
+    # Only reuse known per-user locations. A pinned shortcut can still run
+    # a different copy after a previous repair.
+    if ($location -notin @($primary, $fallback) -or
+        ![IO.File]::Exists((Join-Path $location 'brazap.exe'))) {
+        $location = [IO.Path]::GetDirectoryName($old)
+    } elseif ($registered.DisplayVersion -match '^\d+\.\d+\.\d+-dev\.\d+$' -and
+              $version -match '^\d+\.\d+\.\d+-dev\.\d+$' -and
+              [version]$registered.DisplayVersion.Replace('-dev.', '.') -gt [version]$version.Replace('-dev.', '.')) {
+        throw 'A newer development build is already installed'
+    }
+    $folders = if ($location -eq $fallback) { $fallback, $primary } else { $primary, $fallback }
+    foreach ($folder in $folders) {
+        $probe = Join-Path $folder ([guid]::NewGuid().ToString('N'))
+        try {
+            [void][IO.Directory]::CreateDirectory($folder)
+            [IO.File]::Create($probe).Dispose()
+            [IO.File]::Delete($probe)
+            $exe = Join-Path $folder 'brazap.exe'
+            if ([IO.File]::Exists($exe)) {
+                [IO.File]::Open($exe, 'Open', 'ReadWrite', 'Read').Dispose()
+            }
+            return $folder
+        } catch {
+            Write-UpdateLog ("Cannot repair in " + $folder + ': ' + $_.Exception.Message)
+        }
+    }
+    throw 'No writable per-user installation directory'
+}
 
 Wait-Process -Id $parentId -Timeout 120 -ErrorAction SilentlyContinue
 if (Get-Process -Id $parentId -ErrorAction SilentlyContinue) {
@@ -34,19 +69,23 @@ if (Get-Process -Id $parentId -ErrorAction SilentlyContinue) {
 }
 $swapped = $false
 $next = $null
+$previousHash = $null
 try {
     Confirm-Download $source
     if ($setup) {
         # Inno runs per user. Never elevate or force another running copy to exit.
-        $folder = Join-Path $env:LOCALAPPDATA 'Programs\Brazap'
-        if ([IO.Path]::GetDirectoryName($old) -eq $folder) {
-            $folder = Join-Path $env:LOCALAPPDATA 'Programs\Brazap-User'
-        }
+        $folder = Get-RepairFolder
         $target = Join-Path $folder 'brazap.exe'
+        if ($target -eq $old) {
+            $previousHash = (Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash
+        }
         $options = @('/SP-', '/VERYSILENT', '/NORESTART', '/NOCLOSEAPPLICATIONS', '/SUPPRESSMSGBOXES', ('/DIR="' + $folder + '"'))
         $result = Start-Process -FilePath $source -ArgumentList $options -Wait -PassThru
         if ($result.ExitCode -ne 0 -or ![IO.File]::Exists($target)) {
             throw ('Per-user installer failed with exit code ' + $result.ExitCode)
+        }
+        if ($installedHash -and (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash -ne $installedHash) {
+            throw 'Installed executable does not match the requested release'
         }
     } else {
         $target = $old
@@ -71,7 +110,6 @@ try {
     Write-UpdateLog ('Installed ' + $version + ' at ' + $target)
     if (!$setup) {
         try {
-            $key = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{85DF23AD-C3D8-448E-B9A6-D3F30AAF4D43}_is1'
             if ((Get-ItemPropertyValue -LiteralPath $key -Name InstallLocation).TrimEnd('\') -eq [IO.Path]::GetDirectoryName($target)) {
                 Set-ItemProperty -LiteralPath $key -Name DisplayVersion -Value $version
             }
@@ -86,6 +124,12 @@ try {
     if (!$setup) {
         # The next check should fetch the verified per-user installer.
         try { [IO.File]::WriteAllText($repair, $version) } catch {}
+    }
+    # In-place setup can change the file even on failure. Do not run an
+    # unverified replacement under the assumption it is the previous copy.
+    if ($previousHash -and (Get-FileHash -LiteralPath $old -Algorithm SHA256).Hash -ne $previousHash) {
+        Write-UpdateLog 'The previous executable has changed. Skipping automatic relaunch.'
+        exit 1
     }
     Start-Desktop $old ($arguments + '--update-failed')
 } finally {

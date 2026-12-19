@@ -61,6 +61,17 @@ pub(super) struct Panel {
 }
 
 impl State {
+    /// The worker also runs this while the main window is asleep in the tray.
+    /// Check the current snapshot again so a timer cannot hide an answered call.
+    pub(super) fn expire_call(&mut self) -> bool {
+        let Some(previous) = self.snapshot.live_call.take_if(|call| call.expired()) else {
+            return false;
+        };
+        self.update_call(Some(&previous), None);
+        self.sync_floating();
+        true
+    }
+
     pub(super) fn start_call(&mut self, video: bool) {
         if self.snapshot.live_call.as_ref().is_some_and(|c| !c.ended()) {
             self.call.minimized = false;

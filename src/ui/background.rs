@@ -62,6 +62,8 @@ impl Background {
 
 pub(super) fn close(s: &mut State, _: &mut Tx) {
     s.focused = false;
+    let _ = s.tx.send(super::Command::Focused(false));
+    s.set_visibility(false);
     s.update_viewing();
     s.composer_focus_at = None;
     s.search_focus_at = None;

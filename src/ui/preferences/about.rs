@@ -54,7 +54,7 @@ pub(super) fn view(s: &State, width: f32) -> El {
             .gap(12.0)
             .child(title(locale::tr("Update channel"), 17.0).wrap())
             .children(s.config.connect.is_some().then(|| label(locale::format(
-                "Server {version} shares the update channel, privacy, storage, speech model and MCP. Appearance, notifications and the transcribe again button stay on this device.",
+                "Server {version} shares the update channel, privacy, storage, transcription and MCP settings. Appearance, notifications and ringtones stay on this device.",
                 &[("version",s.snapshot.updates.current.clone())]
             ), 11.0, MUTED).wrap()))
             .child(options)

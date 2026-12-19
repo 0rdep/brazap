@@ -50,9 +50,25 @@ pub struct LiveCall {
     #[serde(default)]
     pub outcome: Option<String>,
 }
+const RING_SECONDS: i64 = 60;
+
 impl LiveCall {
     pub fn ended(&self) -> bool {
         self.ended_at.is_some()
+    }
+
+    pub(crate) fn ringing(&self) -> bool {
+        self.incoming && self.phase == "ringing" && !self.ended() && !self.expired()
+    }
+
+    /// The view must expire even if a remote desktop misses the final snapshot.
+    /// Leave a brief opportunity to read connection errors, never a blocking
+    /// summary of a completed call. The history owns that summary.
+    pub(crate) fn expired(&self) -> bool {
+        if let Some(ended) = self.ended_at {
+            return self.error.is_none() || now() >= ended.saturating_add(5);
+        }
+        self.phase == "ringing" && now() >= self.created_at.saturating_add(RING_SECONDS)
     }
 }
 
@@ -227,10 +243,7 @@ impl Service {
                     .as_mut()
                     .filter(|s| s.view.id == id)
                     .context("Call is no longer available")?;
-                ensure!(
-                    session.view.incoming && session.view.phase == "ringing",
-                    "Call is no longer ringing"
-                );
+                ensure!(session.view.ringing(), "Call is no longer ringing");
                 session.view.phase = "preparing".into();
                 self.archive.journal_live_call(&session.view).await?;
                 let video = video && session.view.video;
@@ -260,7 +273,7 @@ impl Service {
                 return Ok(());
             }
             ensure!(
-                !ringing_only || session.view.phase == "ringing",
+                !ringing_only || session.view.ringing(),
                 "Call is no longer ringing"
             );
             session.view.phase = "ending".into();
@@ -521,90 +534,95 @@ impl Service {
                     session.view.name = identity.0;
                     session.view.phone = identity.1;
                 }
+                // A delayed offer gets only the remainder of its ringing window.
+                if let Some(at) = call.timestamp {
+                    session.view.created_at = at.timestamp().min(session.view.created_at);
+                }
+                let remaining = session.view.created_at.saturating_add(RING_SECONDS) - now();
+                if remaining <= 0 {
+                    return Ok(());
+                }
                 session.offer = Some(call.clone());
                 session.view.call_id = Some(call.action.call_id().into());
                 session.view.creator = Some(call.action.call_creator().to_string());
                 let id = session.view.id.clone();
                 {
                     let mut state = self.live_calls.session.lock().await;
-                    if state.as_ref().is_some_and(|s| !s.view.ended()) {
+                    if state
+                        .as_ref()
+                        .is_some_and(|s| !s.view.ended() || s.view.id == id)
+                    {
                         return Ok(());
                     }
                     self.archive.journal_live_call(&session.view).await?;
                     *state = Some(session);
                 }
                 self.changed();
-                #[cfg(all(target_os = "windows", feature = "desktop"))]
-                if !self.config.demo
-                    && let Some(call) = self.live_call().await
-                {
-                    let settings = self.settings.read().await;
-                    if settings.notifications.enabled {
-                        let title = if settings.notifications.preview {
-                            call.name.clone()
-                        } else {
-                            "Brazap".into()
-                        };
-                        let preview = if call.video {
-                            "Incoming video call"
-                        } else {
-                            "Incoming voice call"
-                        };
-                        crate::windows_integration::notify(
-                            title,
-                            crate::ui::call_notification_text(
-                                preview,
-                                &settings.appearance.language,
-                            ),
-                            call.chat,
-                            settings.notifications.sound,
-                        );
-                    }
-                }
                 let weak = Arc::downgrade(self);
                 tokio::spawn(async move {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
-                    if let Some(s) = weak.upgrade() {
-                        if s.live_call()
-                            .await
-                            .is_some_and(|c| c.id == id && c.phase == "ringing")
-                        {
-                            s.finish_call(&id, None).await;
-                        }
+                    tokio::time::sleep(Duration::from_secs(remaining as u64)).await;
+                    if let Some(service) = weak.upgrade() {
+                        service.resolve_ringing(&id, "missed").await;
                     }
                 });
             }
-            CallAction::Terminate { .. } | CallAction::Reject { reason: None, .. } => {
-                let id = {
-                    let state = self.live_calls.session.lock().await;
-                    state
-                        .as_ref()
-                        .filter(|s| {
-                            s.offer
-                                .as_ref()
-                                .is_some_and(|o| o.action.call_id() == call.action.call_id())
-                        })
-                        .map(|s| s.view.id.clone())
+            CallAction::Terminate { reason, .. } => {
+                use whatsapp_rust::wacore::stanza::call::{
+                    TERMINATE_REASON_ACCEPTED_ELSEWHERE, TERMINATE_REASON_REJECTED_ELSEWHERE,
                 };
-                if let Some(id) = id {
-                    self.finish_call(&id, None).await;
-                }
+                let outcome = match reason.as_deref() {
+                    Some(TERMINATE_REASON_ACCEPTED_ELSEWHERE) => Some("accepted_elsewhere"),
+                    Some(TERMINATE_REASON_REJECTED_ELSEWHERE) => Some("declined"),
+                    _ => None,
+                };
+                self.resolve_incoming(call.action.call_id(), outcome).await;
+            }
+            // A device-busy or encryption reject concerns just one endpoint.
+            CallAction::Reject { reason: None, .. } => {
+                self.resolve_incoming(call.action.call_id(), None).await;
             }
             _ => {}
         }
         Ok(())
     }
 
+    pub(crate) async fn resolve_ringing(&self, id: &str, outcome: &str) {
+        // Check the phase under the same lock as completion. Neither a timeout
+        // nor a delayed call-log sync may hang up a desktop that won the answer.
+        self.finish_call_if(id, None, Some(outcome), |s| {
+            s.view.incoming && s.view.phase == "ringing"
+        })
+        .await;
+    }
+
+    pub(crate) async fn resolve_incoming(&self, id: &str, outcome: Option<&str>) {
+        self.finish_call_if(id, None, outcome, |s| s.view.incoming)
+            .await;
+    }
+
     pub(crate) async fn finish_call(&self, id: &str, error: Option<String>) {
+        self.finish_call_if(id, error, None, |_| true).await;
+    }
+
+    async fn finish_call_if(
+        &self,
+        id: &str,
+        error: Option<String>,
+        outcome: Option<&str>,
+        applies: impl Fn(&Session) -> bool,
+    ) {
         let record = {
             let mut state = self.live_calls.session.lock().await;
             let Some(s) = state
                 .as_mut()
-                .filter(|s| s.view.id == id && !s.view.ended())
+                .filter(|s| s.view.id == id && !s.view.ended() && applies(s))
             else {
                 return;
             };
             s.cancel.send_replace(true);
+            if let Some(outcome) = outcome {
+                s.view.outcome = Some(outcome.into());
+            }
             s.view.ended_at = Some(now());
             s.view.phase = if error.is_some() { "failed" } else { "ended" }.into();
             if error.is_some() {
@@ -638,6 +656,8 @@ impl Service {
             s.upgrade = None;
             (s.view.clone(), call_id, creator)
         };
+        // Release every desktop's ringing UI without waiting for storage I/O.
+        self.changed();
         if let Err(e) = self.archive.journal_live_call(&record.0).await {
             log::error!("Could not save call lifecycle: {e}");
         }

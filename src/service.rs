@@ -113,7 +113,6 @@ pub struct Service {
     /// App-side fence for per-connection work. Incremented on every Connected
     /// and Disconnected, because the SDK may auto-reconnect the same Client Arc.
     connection_epoch: AtomicU64,
-    pub(crate) notification_bursts: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     pub(crate) logout_in_progress: AtomicBool,
     reset_session: AtomicBool,
     pub(crate) logout_request: Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>,
@@ -219,7 +218,6 @@ impl Service {
             chat_locks_ready: AtomicBool::new(false),
             connected_at: AtomicU64::new(0),
             connection_epoch: AtomicU64::new(0),
-            notification_bursts: Mutex::new(Default::default()),
             logout_in_progress: AtomicBool::new(false),
             reset_session: AtomicBool::new(false),
             logout_request: Mutex::new(None),
@@ -447,6 +445,7 @@ impl Service {
                     let logout = self.logout_request.lock().await.take();
                     let mut logout_result = Ok(());
                     if logout.is_some() {
+                        self.clear_notices().await;
                         let report = client.logout().await;
                         if let Err(error) = report.shutdown.device {
                             log::error!("Could not flush the session during logout: {error}");
@@ -1026,6 +1025,7 @@ impl Service {
                 refresh_syncing(&mut state);
             }
             Event::LoggedOut(event) => {
+                self.clear_notices().await;
                 // Client::logout emits this event even when the unlink IQ failed.
                 // The explicit logout path must decide from its typed report.
                 if self.logout_in_progress.load(Ordering::Acquire) {
@@ -1130,20 +1130,14 @@ impl Service {
                 for inbound in batch.messages.iter() {
                     let chat = conversation(&inbound.info.source).0;
                     self.name_group(&chat);
-                    if !inbound.info.source.is_from_me
-                        && viewed.insert(chat.clone())
-                        && self.desktop_viewing(&chat).await
-                    {
-                        if let Err(error) = self.mark_chat_read(chat).await {
-                            log::warn!("Could not mark the visible conversation read: {error}");
-                        }
+                    if !inbound.info.source.is_from_me {
+                        viewed.insert(chat);
                     }
                     let row = project_inbound(std::slice::from_ref(inbound)).remove(0);
-                    #[cfg(all(target_os = "windows", feature = "desktop"))]
-                    if !inbound.info.is_offline && inbound.info.unavailable_request_id.is_none() {
-                        if let Err(error) = self.notify_incoming(&row.view).await {
-                            log::warn!("Could not prepare an incoming notification: {error:#}");
-                        }
+                    if self.is_fresh_incoming(&inbound.info)
+                        && let Err(error) = self.notify_incoming(&row.view).await
+                    {
+                        log::warn!("Could not prepare an incoming notification: {error:#}");
                     }
                     let fresh =
                         !inbound.info.is_offline && inbound.info.unavailable_request_id.is_none();
@@ -1153,6 +1147,15 @@ impl Service {
                     }
                     if fresh {
                         self.queue_fresh_voice(&row.view);
+                    }
+                }
+                // Give every desktop the same live batch before the foreground
+                // client's automatic read advances the shared watermark.
+                for chat in viewed {
+                    if self.desktop_viewing(&chat).await
+                        && let Err(error) = self.mark_chat_read(chat).await
+                    {
+                        log::warn!("Could not mark the visible conversation read: {error}");
                     }
                 }
             }
@@ -1181,15 +1184,14 @@ impl Service {
                 if self.archive.store_message_batch(vec![row], true).await? {
                     self.mcp_events_changed.notify_waiters();
                 }
+                if self.is_fresh_incoming(info)
+                    && let Err(error) = self.notify_incoming(&view).await
+                {
+                    log::warn!("Could not prepare an incoming notification: {error:#}");
+                }
                 if !info.source.is_from_me && self.desktop_viewing(&view.chat).await {
                     if let Err(error) = self.mark_chat_read(view.chat.clone()).await {
                         log::warn!("Could not mark the visible conversation read: {error}");
-                    }
-                }
-                #[cfg(all(target_os = "windows", feature = "desktop"))]
-                if !info.is_offline && !info.source.is_from_me {
-                    if let Err(error) = self.notify_incoming(&view).await {
-                        log::warn!("Could not prepare an incoming notification: {error:#}");
                     }
                 }
             }
@@ -1479,13 +1481,37 @@ impl Service {
                 self.incoming_call(call).await?;
             }
             Event::CallEndedElsewhere(call) => {
-                if let Some(current) = self.live_call().await.filter(|c| {
-                    c.call_id.as_deref().unwrap_or(&c.id) == call.call_id.as_str() && !c.ended()
-                }) {
-                    self.finish_call(&current.id, None).await;
-                }
+                use whatsapp_rust::wacore::types::call::ElsewhereOutcome;
+                let outcome = match call.outcome {
+                    ElsewhereOutcome::Accepted => Some("accepted_elsewhere"),
+                    ElsewhereOutcome::Rejected => Some("declined"),
+                    _ => None,
+                };
+                self.resolve_incoming(&call.call_id, outcome).await;
+            }
+            Event::MissedCall(call) => {
+                self.resolve_ringing(&call.call_id, "missed").await;
             }
             Event::CallLogSync(call) => {
+                // A phone can sync a result even if we missed the termination
+                // stanza. Never let a replay or an ongoing entry end a call.
+                use wa::call_log_record::CallResult;
+                if !call.from_full_sync && !call.from_me {
+                    let outcome = match call.record.call_result {
+                        Some(CallResult::ACCEPTEDELSEWHERE | CallResult::CONNECTED) => {
+                            Some("accepted_elsewhere")
+                        }
+                        Some(CallResult::REJECTED) => Some("declined"),
+                        Some(
+                            CallResult::MISSED | CallResult::ABANDONED | CallResult::CANCELLED,
+                        ) => Some("missed"),
+                        Some(CallResult::FAILED | CallResult::UNAVAILABLE) => Some("failed"),
+                        _ => None,
+                    };
+                    if let Some(outcome) = outcome {
+                        self.resolve_ringing(&call.call_id, outcome).await;
+                    }
+                }
                 let device = client.persistence_manager().get_device_snapshot();
                 let own: Vec<_> = [device.pn.as_ref(), device.lid.as_ref()]
                     .into_iter()
@@ -1701,7 +1727,7 @@ impl Service {
             server_instance: self.server_instance.clone(),
             revision,
             calls: self.archive.calls().await?,
-            live_call: self.live_call().await,
+            live_call: self.live_call().await.filter(|call| !call.expired()),
             current_chat,
             settings,
             region: self.account_region().await,

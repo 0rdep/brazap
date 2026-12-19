@@ -454,13 +454,17 @@ impl Archive {
 
     /// Whether the chat has a name of its own (not a placeholder or its address).
     pub async fn chat_named(&self, jid: String) -> Result<bool> {
+        Ok(self.chat_name(&jid).await?.is_some())
+    }
+
+    pub(crate) async fn chat_name(&self, jid: &str) -> Result<Option<String>> {
         #[derive(QueryableByName)]
         struct Row {
             #[diesel(sql_type = Text)]
             name: String,
         }
         let account = self.account as i64;
-        let key = jid.clone();
+        let key = jid.to_owned();
         let row: Option<Row> = self
             .sql()
             .read(move |conn| {
@@ -472,7 +476,9 @@ impl Archive {
                     .map_err(db_error)
             })
             .await?;
-        Ok(row.is_some_and(|row| meaningful_name(&jid, &row.name)))
+        Ok(row
+            .map(|row| row.name)
+            .filter(|name| meaningful_name(jid, name)))
     }
 
     /// Names an unnamed chat's existing rows (any of its addresses) without creating one.

@@ -12,6 +12,8 @@ pub mod config;
 pub mod content;
 mod delivery;
 pub(crate) mod demo;
+#[cfg(feature = "desktop")]
+pub(crate) mod desktop_notifications;
 pub mod diagnostics;
 pub(crate) mod edits;
 pub mod history;

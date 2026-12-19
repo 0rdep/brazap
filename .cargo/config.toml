@@ -3,6 +3,7 @@
 [patch."https://github.com/anomalyco/rune"]
 rune = { path = ".build-deps/rune/crates/rune" }
 rune-kit = { path = ".build-deps/rune/crates/rune-kit" }
+rune-notify = { path = ".build-deps/rune/crates/rune-notify" }
 procwatch = { path = ".build-deps/rune/crates/procwatch" }
 
 [patch."https://github.com/oxidezap/whatsapp-rust"]

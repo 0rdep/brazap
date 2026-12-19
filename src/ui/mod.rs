@@ -1,4 +1,5 @@
 mod actions;
+mod alerts;
 mod animation;
 mod attachments;
 mod audio;
@@ -131,6 +132,7 @@ enum Command {
     Select(String, u64),
     Viewing(Option<String>),
     Focused(bool),
+    NotificationSettings(crate::settings::NotificationSettings, String),
     /// Whether the window is on screen; hidden windows refresh less often.
     Visible(bool),
     Tool(&'static str, Value),
@@ -434,14 +436,12 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
     } else {
         "Brazap"
     };
-    #[cfg(target_os = "windows")]
-    if !config.demo && config.connect.is_none() {
-        crate::windows_integration::initialize(&config);
-    }
+
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (events, incoming) = mpsc::channel();
     let wake = Arc::new(std::sync::Mutex::new(UiWake::default()));
     let thread_wake = wake.clone();
+    let activation_events = events.clone();
     let ready = Arc::new(tokio::sync::Notify::new());
     let worker_ready = ready.clone();
     let ui_config = config.clone();
@@ -603,7 +603,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         queued: Default::default(),
         offline: false,
         authenticated: false,
-        focused: true,
+        focused: false,
         held_mods: rune::Mods::default(),
         messages_hovered: false,
         pointer_since_shift: false,
@@ -654,6 +654,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         .gpu_memory_policy(rune::GpuMemoryPolicy::Manual {
             block_size: 4 * 1024 * 1024..8 * 1024 * 1024,
         })
+        .on_visibility(|s, visible, _| s.set_visibility(visible))
         .on_focus(|s, focused, _| {
             s.focused = focused;
             if !focused {
@@ -704,6 +705,20 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
             false
         });
     }
+    let activation_app = app.handle();
+    let activation_wake = state.wake.clone();
+    crate::desktop_notifications::initialize(&state.config, move |chat, token| {
+        emit(
+            &activation_events,
+            &activation_wake,
+            Event::Activate(Some(chat)),
+        );
+        if let Some(token) = token {
+            activation_app.activate(token);
+        } else {
+            activation_app.open();
+        }
+    });
     state.background.attach(app.handle(), state.config.demo);
     if state.background.tray.is_some() {
         app = app
@@ -869,9 +884,9 @@ async fn worker(
     }
     let mut selected = None;
     let mut viewing = None;
-    let mut focused = true;
+    let mut focused = false;
     let mut visible = true;
-    let mut hidden_ticks = 0u32;
+    let mut alerts = alerts::Alerts::new(&config);
     let attachment_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let avatar_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let media_slots = Arc::new(tokio::sync::Semaphore::new(4));
@@ -900,6 +915,16 @@ async fn worker(
     });
     let (dirty, mut changes) = tokio::sync::mpsc::channel(1);
     if network {
+        let profile = config.clone();
+        let (sender, ui) = (events.clone(), wake.clone());
+        assets.spawn(async move {
+            if let Err(error) =
+                ipc::serve_activation(&profile, |chat| emit(&sender, &ui, Event::Activate(chat)))
+                    .await
+            {
+                log::warn!("Local desktop activation failed: {error:#}");
+            }
+        });
         let watcher = remote.clone();
         assets.spawn(async move {
             let mut cursor = Value::Null;
@@ -935,11 +960,14 @@ async fn worker(
         Option<String>,
         Instant,
         Result<Option<Snapshot>, anyhow::Error>,
+        Value,
     )>();
     let mut snapshot_generation = 0u64;
     let mut snapshot_pending = false;
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
     let mut preview_call: Option<crate::calling::LiveCall> = None;
+    let mut expiry_tick = tokio::time::interval(Duration::from_secs(1));
+    expiry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut preview_id = String::new();
     let sequences = Arc::new(std::sync::Mutex::new([0u64; 2]));
     // At most one unconsumed preview per direction, including minimized windows.
@@ -1367,8 +1395,9 @@ async fn worker(
                         });continue;
                     }
                     Some(Command::Viewing(chat))=>{viewing=chat;}
+                    Some(Command::NotificationSettings(options,language))=>{alerts.configure(options,language); continue;}
                     Some(Command::Focused(now))=>{focused=now;interval.reset_immediately();}
-                    Some(Command::Visible(now))=>{visible=now;hidden_ticks=0;if now {interval.reset_immediately();} continue;}
+                    Some(Command::Visible(now))=>{visible=now;}
                     Some(Command::Select(chat,generation))=>{
                         selected=Some(chat.clone());
                         snapshot_retry_at=None;
@@ -1383,12 +1412,8 @@ async fn worker(
                                 .and_then(|v|Ok(serde_json::from_value(v)?)).map_err(|e|format!("{e:#}"));
                             emit(&loaded,&ready,Event::Conversation(requested,generation,result));
                         });
-                        let remote=remote.clone();let events=events.clone();let wake=wake.clone();
-                        assets.spawn(async move {
-                            if let Err(error)=remote.call("mark_read",json!({"chat":chat})).await {
-                                emit(&events,&wake,Event::Done(Err(format!("Could not mark the chat read: {error}"))));
-                            }
-                        });
+                        // Only the focused, visible conversation advances read state
+                        // via the heartbeat. Selection alone can come from a deep link.
                     }
                     // Nothing here waits on the service: a slow call never holds up the
                     // snapshot, images or other commands behind it.
@@ -1469,7 +1494,11 @@ async fn worker(
                 interval.reset_immediately();
             }
             Some(_)=assets.join_next(), if !assets.is_empty()=>{},
-            Some((generation,requested,started,result))=snapshot_results.recv()=>{
+            Some((generation,requested,started,result,activation))=snapshot_results.recv()=>{
+                // A chat switch invalidates the page, not this device's notifications.
+                let active_chat = if alerts::foreground(focused, visible) {viewing.as_deref()} else {None};
+                let settings = result.as_ref().ok().and_then(Option::as_ref).map(|s| &s.settings);
+                alerts.messages(&activation,active_chat,settings);
                 snapshot_pending=false;
                 if std::mem::take(&mut refresh_again){interval.reset_immediately();}
                 if generation != snapshot_generation || requested != selected { force_refresh=true;interval.reset_immediately();continue; }
@@ -1497,6 +1526,7 @@ async fn worker(
                         snapshot_retry_at=None;
                         snapshot_failures=0;
                         snapshot_loaded=true;
+                        alerts.call(snapshot.live_call.as_ref());
                         preview_call=snapshot.live_call.clone();
                         emit(&events,&wake,Event::Snapshot(snapshot,started));
                     },
@@ -1504,6 +1534,7 @@ async fn worker(
                         if let Some(q)=queue.as_mut(){q.online=false;}
                         if error.is::<ipc::devices::NotLinked>() && let Some(id)=device_id.as_ref(){
                             if let Some(q)=queue.as_mut(){let _=q.clear();}
+                            alerts.call(None);preview_call=None;
                             selected=None;viewing=None;denied=true;
                             emit(&events,&wake,Event::LinkDevice(id.clone(),std::mem::take(&mut new_device)));
                             continue;
@@ -1527,6 +1558,15 @@ async fn worker(
                             emit(&events,&wake,Event::SnapshotFailed(message.into()));
                         }
                     },
+                }
+            },
+            _=expiry_tick.tick(), if preview_call.is_some()=>{
+                if preview_call.as_ref().is_some_and(|call| call.expired()) {
+                    preview_call=None;
+                    alerts.call(None);
+                    if let Some(app)=wake.lock().ok().and_then(|w|w.app.clone()){
+                        app.update_if(|state,_|state.expire_call());
+                    }
                 }
             },
             _=call_tick.tick(), if preview_call.as_ref().is_some_and(|c| !c.ended() && (c.camera || (c.phase=="active" && c.peer_camera)))=>{
@@ -1571,24 +1611,12 @@ async fn worker(
                 });
             },
             _=interval.tick(),if !denied=>{
-                // Hidden in the tray or minimized: the heartbeat keeps its 700 ms
-                // pace (the service's activation lease is five seconds), while
-                // we check for a new snapshot about every 3.5 seconds.
-                if !visible && !network {
-                    hidden_ticks=hidden_ticks.wrapping_add(1);
-                    if hidden_ticks%5!=0 {
-                        let remote=remote.clone();let viewing=viewing.clone();let events=events.clone();let wake=wake.clone();
-                        assets.spawn(async move {
-                            if let Ok(Ok(activation)) = tokio::time::timeout(Duration::from_secs(3), remote.request("brazap/desktop",json!({"pid":std::process::id(),"chat":viewing,"focused":focused}))).await
-                                && activation["activate"].as_bool() == Some(true) {
-                                emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
-                            }
-                        });
-                        continue;
-                    }
-                }
+                // Keep a single cursor in flight, even in the tray. Unchanged
+                // revisions below need only a heartbeat, not a full snapshot.
                 if snapshot_pending || snapshot_retry_at.is_some_and(|at| tokio::time::Instant::now() < at) { continue; }
                 snapshot_pending=true;
+                let notices=alerts.request();
+                let focused=alerts::foreground(focused,visible);
                 let force=std::mem::take(&mut force_refresh)||snapshot_failures>0;
                 let generation=snapshot_generation;
                 let owned=instance.owned.clone();
@@ -1597,11 +1625,12 @@ async fn worker(
                 // Keep the worker available for chat selection and page loads
                 // while the complete sidebar snapshot is being assembled.
                 assets.spawn(async move {
+                    let mut activation = Value::Null;
                     if network {
                         let started=Instant::now();
                         let fetch=async {
-                            let mut value=remote.request("brazap/sync",json!({"pid":std::process::id(),"viewing":viewing,"chat":requested,"focused":focused && visible,"force":force})).await?;
-                            let activation=&value["activation"];
+                            let mut value=remote.request("brazap/sync",json!({"pid":std::process::id(),"viewing":viewing,"chat":requested,"focused":focused,"force":force,"notices":notices})).await?;
+                            activation=value["activation"].take();
                             if activation["activate"]==true{
                                 emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
                             }
@@ -1615,16 +1644,17 @@ async fn worker(
                             Ok(result)=>result,
                             Err(error)=>Err(error.into()),
                         };
-                        let _=done.send((generation,requested,started,result));
+                        let _=done.send((generation,requested,started,result,activation));
                         return;
                     }
-                    if let Ok(Ok(activation)) = tokio::time::timeout(Duration::from_secs(3), remote.request("brazap/desktop",json!({"pid":std::process::id(),"chat":viewing,"focused":focused}))).await {
+                    if let Ok(Ok(heartbeat)) = tokio::time::timeout(Duration::from_secs(3), remote.request("brazap/desktop",json!({"pid":std::process::id(),"chat":viewing,"focused":focused,"notices":notices}))).await {
+                        activation=heartbeat;
                         if activation["activate"]==true {
                             emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
                         }
                         // Older services omit the revision and keep the full poll.
                         if previous.is_some_and(|(revision,_)| activation["revision"].as_u64()==Some(revision)) {
-                            let _=done.send((generation,requested,Instant::now(),Ok(None)));
+                            let _=done.send((generation,requested,Instant::now(),Ok(None),activation));
                             return;
                         }
                     }
@@ -1639,7 +1669,7 @@ async fn worker(
                         Ok(result)=>result.map(Some),
                         Err(error)=>Err(error.into()),
                     };
-                    let _=done.send((generation,requested,started,result));
+                    let _=done.send((generation,requested,started,result,activation));
                 });
             }
         }
@@ -2363,28 +2393,21 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    if state
-        .snapshot
-        .live_call
-        .as_ref()
-        .is_some_and(|c| !c.ended() && c.phase != "elsewhere")
+    if let Some(call) = state.snapshot.live_call.as_ref()
+        && call.phase != "elsewhere"
         && elapsed >= state.call.next_tick
     {
-        state.call.next_tick = elapsed + 1.0;
-        tx.wake_after(Duration::from_secs(1));
+        if !state.expire_call() {
+            state.call.next_tick = elapsed + 1.0;
+            tx.wake_after(Duration::from_secs(1));
+        }
         changed = true;
     }
     changed |= startup::sync_art(state);
     state.update_viewing();
     changed |= state.update_picker_query(tx);
     let visible = tx.window_visible();
-    if visible != state.window_visible {
-        state.window_visible = visible;
-        if visible {
-            state.mcp.force = true;
-        }
-        let _ = state.tx.send(Command::Visible(visible));
-    }
+    state.set_visibility(visible);
     state.poll_mcp(elapsed, tx);
     if visible {
         state.update_animations();
@@ -2649,6 +2672,8 @@ fn receive_snapshot(
             chat.unread = 0;
         }
     }
+    // Older servers retain the ended call until manually dismissed.
+    snapshot.live_call = snapshot.live_call.filter(|call| !call.expired());
     let previous = state.snapshot.live_call.clone();
     let call_changed = previous != snapshot.live_call;
     state.update_call(previous.as_ref(), snapshot.live_call.as_ref());
@@ -3188,8 +3213,18 @@ impl State {
         }
     }
 
+    fn set_visibility(&mut self, visible: bool) {
+        if self.window_visible != visible {
+            self.window_visible = visible;
+            self.mcp.force |= visible;
+            let _ = self.tx.send(Command::Visible(visible));
+            self.update_viewing();
+        }
+    }
+
     fn update_viewing(&mut self) {
         let chat = if self.focused
+            && self.window_visible
             && self.authenticated
             && self.section == Section::Messages
             && !self.preferences.open
@@ -3212,6 +3247,13 @@ impl State {
             None
         };
         if chat != self.viewing_sent {
+            if let Some(chat) = chat.as_deref() {
+                for row in &mut self.snapshot.chats {
+                    if row.matches_jid(chat) {
+                        row.unread = 0;
+                    }
+                }
+            }
             self.viewing_sent = chat.clone();
             let _ = self.tx.send(Command::Viewing(chat));
         }
@@ -3293,11 +3335,6 @@ impl State {
         self.typing_text = self.draft.text.clone();
         self.typing_sent_at = 0;
         self.selected = Some(chat.clone());
-        for row in &mut self.snapshot.chats {
-            if row.matches_jid(&chat) {
-                row.unread = 0;
-            }
-        }
         self.snapshot.current_chat = self.snapshot.chats.iter().find(|c| c.jid == chat).cloned();
         self.snapshot.messages.clear();
         self.clear_timeline();
@@ -4282,11 +4319,6 @@ fn state_call_open(s: &State) -> bool {
         .as_ref()
         .is_some_and(|c| c.phase != "elsewhere")
         && !s.call.minimized
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn call_notification_text(value: &str, language: &str) -> String {
-    locale::in_language(value, language)
 }
 
 /// Shows your reaction on a message: `emoji` replaces yours, or an empty one removes it.

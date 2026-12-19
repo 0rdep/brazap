@@ -122,6 +122,9 @@ struct Staged {
     version: String,
     path: PathBuf,
     sha256: String,
+    // The per-user setup and the executable it installs are separate assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installed_sha256: Option<String>,
 }
 
 /// How this copy of Brazap was installed. It decides which release asset updates it
@@ -513,19 +516,26 @@ fn check(
         .call()?
         .body_mut()
         .read_to_string()?;
-    let expected = sums
-        .lines()
-        .find_map(|line| {
-            let mut p = line.split_whitespace();
-            let digest = p.next()?;
-            let name = p.next()?.trim_start_matches('*');
-            (name == asset).then(|| digest.to_lowercase())
-        })
-        .context("No checksum for this download")?;
-    ensure!(
-        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid release checksum"
-    );
+    let checksum = |file: &str| -> Result<String> {
+        let hash = sums
+            .lines()
+            .find_map(|line| {
+                let mut p = line.split_whitespace();
+                let digest = p.next()?;
+                let name = p.next()?.trim_start_matches('*');
+                (name == file).then(|| digest.to_lowercase())
+            })
+            .with_context(|| format!("No checksum for {file}"))?;
+        ensure!(
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid release checksum"
+        );
+        Ok(hash)
+    };
+    let expected = checksum(&asset)?;
+    let installed_sha256 = (asset == WINDOWS_SETUP)
+        .then(|| checksum("brazap-windows-x86_64.exe"))
+        .transpose()?;
     state.status = "available".into();
     if automatic.is_none() || (config.server && !server::managed()) {
         state.manual = true;
@@ -584,6 +594,7 @@ fn check(
             version: version.to_string(),
             path: target,
             sha256: expected,
+            installed_sha256,
         })?,
     )?;
     prune_downloads(&folder, target_name.as_deref());
@@ -810,6 +821,10 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
             .env("BRAZAP_UPDATE_TARGET", target)
             .env("BRAZAP_UPDATE_VERSION", &staged.version)
             .env("BRAZAP_UPDATE_HASH", &staged.sha256)
+            .env(
+                "BRAZAP_UPDATE_INSTALLED_HASH",
+                staged.installed_sha256.as_deref().unwrap_or_default(),
+            )
             .env("BRAZAP_UPDATE_SETUP", if setup { "1" } else { "0" })
             .env("BRAZAP_UPDATE_ARGS", serde_json::to_string(&args)?)
             .env("BRAZAP_UPDATE_LOG", config.logs_dir().join("update.log"))

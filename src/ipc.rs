@@ -102,7 +102,7 @@ fn profile_lease(config: &Config, name: &str) -> Result<Option<File>> {
 pub async fn activate_existing(config: &Config, chat: Option<&str>) -> Result<Value> {
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            if let Ok(remote) = Remote::load(config)
+            if let Ok(remote) = activation_remote(config)
                 && let Ok(Ok(value)) = tokio::time::timeout(
                     Duration::from_secs(1), remote.request("brazap/activate", json!({"chat":chat})),
                 ).await
@@ -113,6 +113,60 @@ pub async fn activate_existing(config: &Config, chat: Option<&str>) -> Result<Va
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }).await.context("Brazap is already running but its window is not responding yet. Try opening it again shortly.")
+}
+
+// A remote service is shared by several computers. A toast click or a second
+// launch must wake only the desktop on this machine, even when the VPS is offline.
+fn activation_remote(config: &Config) -> Result<Remote> {
+    if config.connect.is_none() {
+        return Remote::load(config);
+    }
+    let local: Local =
+        serde_json::from_slice(&std::fs::read(config.data_dir.join("activation.json"))?)?;
+    ensure!(
+        local.address.ip().is_loopback(),
+        "Non-local activation address"
+    );
+    Ok(Remote(Transport::Local(local)))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) async fn serve_activation(
+    config: &Config,
+    activate: impl Fn(Option<String>),
+) -> Result<()> {
+    let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let local = Local {
+        address: listener.local_addr()?,
+        token: uuid::Uuid::new_v4().to_string(),
+    };
+    let mut file = tempfile::NamedTempFile::new_in(&config.data_dir)?;
+    serde_json::to_writer(&mut file, &local)?;
+    file.persist(config.data_dir.join("activation.json"))?;
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut stream = BufReader::new(stream);
+            let envelope = read_message(&mut (&mut stream).take(65536))
+                .await?
+                .context("Missing activation")?;
+            let request = &envelope["message"];
+            ensure!(
+                envelope["token"].as_str() == Some(&local.token)
+                    && request["method"] == "brazap/activate",
+                "Invalid desktop activation"
+            );
+            let chat = request["params"]["chat"]
+                .as_str()
+                .map(crate::notifications::activation_target)
+                .transpose()?;
+            let response = json!({"result":{"accepted":true, "pid":std::process::id()}});
+            write_message(stream.get_mut(), &response).await?;
+            activate(chat);
+            Ok::<(), anyhow::Error>(())
+        })
+        .await;
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
