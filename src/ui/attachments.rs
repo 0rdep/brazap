@@ -10,7 +10,7 @@ use rune::{
 use rune_kit::glyphs;
 
 use super::{Command, Section, State, locale, view::*};
-use crate::model::{Member, Message, Phase};
+use crate::model::{Member, Message};
 
 const MAX_FILES: usize = 20;
 /// Videos up to this size are read to draw a poster before sending.
@@ -89,6 +89,7 @@ impl Panel {
 }
 
 pub(super) struct Upload {
+    pub preview: Message,
     pub id: String,
     pub path: String,
     pub kind: String,
@@ -467,14 +468,19 @@ impl State {
     }
 
     pub(super) fn send_attachments(&mut self, tx: &mut Tx) {
+        if !self.can_compose() {
+            return;
+        }
+        if self.attachments.as_ref().is_some_and(|p| p.view_once)
+            && (self.offline || self.snapshot.connection.phase != crate::model::Phase::Connected)
+        {
+            self.error = Some("View-once media requires a connection.".into());
+            return;
+        }
         let Some(panel) = &mut self.attachments else {
             return;
         };
-        if self.busy
-            || self.snapshot.connection.phase != Phase::Connected
-            || panel.items.is_empty()
-            || panel.items.iter().any(|i| i.prepared.is_none())
-        {
+        if self.busy || panel.items.is_empty() || panel.items.iter().any(|i| i.prepared.is_none()) {
             return;
         }
         if let Some(item) = panel
@@ -487,8 +493,8 @@ impl State {
         }
         let panel = self.attachments.take().unwrap();
         let view_once = panel.view_once && panel.view_once_allowed();
-        let album = panel.album().then(crate::outbox::new_id);
-        let batch = crate::outbox::new_id();
+        let album = panel.album().then(crate::outbox::desktop_id);
+        let batch = crate::outbox::desktop_id();
         let timestamp = crate::model::now();
         // Keep the draft until the service accepts each item. Nothing is written
         // to SQLite from here: the source files stay in their prepared temp paths.
@@ -550,8 +556,9 @@ impl State {
                 self.images.insert(key.clone(), image);
                 self.image_order.push_back(key);
             }
-            messages.push((message, target.clone()));
+            messages.push((message.clone(), target.clone()));
             uploads.push(Upload {
+                preview: message,
                 id,
                 path: prepared.path.to_string_lossy().into_owned(),
                 kind: prepared.kind.into(),
@@ -577,8 +584,7 @@ impl State {
         self.trim_images();
         self.show_pending(messages, tx);
         if self
-            .tx
-            .send(Command::SendAttachments(
+            .dispatch(Command::SendAttachments(
                 sending.panel.chat.clone(),
                 album,
                 timestamp,
@@ -770,7 +776,7 @@ fn picture(item: &Item, width: f32, height: f32) -> El {
 pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
     let panel = s.attachments.as_ref()?;
     let mut picker_layer = Vec::new();
-    let [x, y, width, height] = s.chat_bounds;
+    let [x, y, width, height] = preview_bounds(s);
     let w = (width - 48.0).clamp(320.0, 700.0);
     let h = (height - 56.0).clamp(430.0, 660.0);
     let heading = row()
@@ -780,21 +786,25 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
         .child(
             col()
                 .grow(1.0)
+                .min_w(0.0)
                 .gap(3.0)
-                .child(title(locale::tr("Send attachments"), 18.0))
-                .child(label(
-                    s.snapshot
-                        .current_chat
-                        .as_ref()
-                        .map(|c| c.name.clone())
-                        .unwrap_or_default(),
-                    12.0,
-                    MUTED,
-                )),
+                .child(title(locale::tr("Send attachments"), 18.0).truncate())
+                .child(
+                    label(
+                        s.snapshot
+                            .current_chat
+                            .as_ref()
+                            .map(|c| c.name.clone())
+                            .unwrap_or_default(),
+                        12.0,
+                        MUTED,
+                    )
+                    .truncate(),
+                ),
         )
-        .child(icon_button(&glyphs::CLOSE, "Cancel", |s, _| {
-            s.cancel_attachments()
-        }));
+        .child(
+            icon_button(&glyphs::CLOSE, "Cancel", |s, _| s.cancel_attachments()).help_keys(["Esc"]),
+        );
     let mut body = col().size(w, h).padding(20.0).gap(12.0).child(heading);
     if let Some(item) = panel.items.get(panel.selected) {
         let display = el()
@@ -923,6 +933,7 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
                 .w_full()
                 .wrap_anywhere()
                 .color(INK)
+                .label(locale::tr("Add a caption…"))
                 .placeholder(locale::tr("Add a caption…"), MUTED)
                 .caret(INK, kit().selection())
                 .spans(spans)
@@ -976,7 +987,7 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
     let ready = !s.busy
         && !panel.items.is_empty()
         && panel.items.iter().all(|i| i.prepared.is_some())
-        && s.snapshot.connection.phase == Phase::Connected;
+        && s.can_compose();
     let view_once_allowed = panel.view_once_allowed();
     let view_once = panel.view_once && view_once_allowed;
     let status = if view_once {
@@ -1023,6 +1034,12 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
                     .role("button")
                     .label(locale::tr("Send attachments"))
                     .help(locale::tr("Send attachments"))
+                    .help_keys(["Enter"])
+                    .help_above()
+                    .disabled(!ready)
+                    .press_on_return()
+                    .hover(Color::WHITE.alpha(0.08))
+                    .press(Color::BLACK.alpha(0.10))
                     .on_press_tx(move |s: &mut State, tx| {
                         if ready {
                             s.send_attachments(tx);
@@ -1043,7 +1060,7 @@ pub(super) fn modal(s: &State) -> Option<(El, Vec<El>)> {
         .on_paste_content(|s: &mut State, content, _| s.paste_chat(content))
         .on_press(|s: &mut State| s.cancel_attachments())
         .child(
-            glass(body)
+            dialog_card(body)
                 .absolute(x + (width - w) / 2.0, y + (height - h) / 2.0)
                 .on_press(|_: &mut State| {}),
         );

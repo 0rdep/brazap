@@ -58,3 +58,12 @@ diff --git a/crates/rune/src/window/win32/cpu_frame.rs b/crates/rune/src/window/
          let phys = window.inner_size();
          let size = drawable_size(None, (phys.width, phys.height), max_surface_dim(None));
          let display = window.current_monitor().map_or((0, 0), |m| (m.size().width, m.size().height));
+diff --git a/vendor/naga/build.rs b/vendor/naga/build.rs
+--- a/vendor/naga/build.rs
++++ b/vendor/naga/build.rs
+@@ -1,4 +1,5 @@
+ fn main() {
++    println!("cargo:rerun-if-changed=build.rs");
+     cfg_aliases::cfg_aliases! {
+         dot_out: { feature = "dot-out" },
+         glsl_out: { feature = "glsl-out" },

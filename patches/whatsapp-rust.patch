@@ -71,3 +71,37 @@ diff --git a/waproto/build.rs b/waproto/build.rs
  ];
  
  fn main() -> std::io::Result<()> {
+diff --git a/src/bot.rs b/src/bot.rs
+index 1561fdb..5dac4b6 100644
+--- a/src/bot.rs
++++ b/src/bot.rs
+@@ -1311,6 +1311,16 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
+         self
+     }
+ 
++    /// Forward the media seam already supported by ClientBuilder.
++    #[cfg(feature = "voip-control")]
++    pub fn with_voip_media_backend_arc(
++        mut self,
++        backend: Arc<dyn wacore::voip_control::VoipMediaBackend>,
++    ) -> Self {
++        self.client_builder = self.client_builder.with_voip_media_backend_arc(backend);
++        self
++    }
++
+     /// Retain self-sent history notifications and chunks before ACK/receipt.
+     /// See [`HistorySyncDurabilityHook`] for backend requirements and replay.
+     pub fn with_history_sync_durability_hook<Hd>(mut self, hook: Hd) -> Self
+diff --git a/src/voip_control/wacore_backend.rs b/src/voip_control/wacore_backend.rs
+index 4a7e04c..7361267 100644
+--- a/src/voip_control/wacore_backend.rs
++++ b/src/voip_control/wacore_backend.rs
+@@ -59,7 +59,7 @@ fn with_platform_audio_codec(engine: CallEngine) -> CallEngine {
+ }
+ 
+ /// Build the engine from the neutral spec, applying the group media the spec carries.
+-fn build_engine(
++pub fn build_engine(
+     spec: MediaSessionSpec,
+     tx_ids: Box<dyn wacore::voip::engine::TxIdSource>,
+ ) -> Result<CallEngine, MediaSetupError> {

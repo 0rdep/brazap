@@ -1,7 +1,6 @@
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
-#[cfg(all(target_os = "windows", feature = "desktop"))]
 use diesel::{
     prelude::*,
     sql_types::{BigInt, Text},
@@ -9,7 +8,6 @@ use diesel::{
 use serde_json::{Value, json};
 
 use crate::service::Service;
-#[cfg(all(target_os = "windows", feature = "desktop"))]
 use crate::{
     model::Message,
     storage::{MESSAGE_SELECT, MessageRow, db_error},
@@ -18,6 +16,11 @@ use crate::{
 /// UI ownership is a lease: a headless service must not consume a deep link.
 #[derive(Default)]
 pub(crate) struct Desktop {
+    // A cursor belongs to the desktop, never to a shared account or RPC connection.
+    notices: std::collections::VecDeque<Notice>,
+    cursor: u64,
+    active: std::collections::HashMap<String, (Instant, Option<String>)>,
+    expiring: bool,
     seen: Option<Instant>,
     pid: u32,
     chat: Option<String>,
@@ -25,6 +28,15 @@ pub(crate) struct Desktop {
     /// The connection (by its start time) and presence last announced to WhatsApp.
     presence: Option<(u64, bool)>,
 }
+
+#[derive(Clone)]
+struct Notice {
+    cursor: u64,
+    at: Instant,
+    message: std::sync::Arc<Message>,
+}
+
+const NOTICE_TTL: Duration = Duration::from_secs(15);
 
 /// What a desktop activation opens: a chat from a notification link, or a WhatsApp
 /// `whatsapp://send?phone=…` link, which is passed on whole to be checked and opened.
@@ -56,21 +68,60 @@ pub fn chat_from_link(link: &str) -> Result<String> {
     );
     let jid: whatsapp_rust::Jid = chat.parse()?;
     ensure!(
-        matches!(jid.server.as_str(), "s.whatsapp.net" | "lid" | "g.us"),
+        matches!(
+            jid.server.as_str(),
+            "s.whatsapp.net" | "lid" | "g.us" | "newsletter"
+        ),
         "Unsupported chat address"
     );
     Ok(jid.to_string())
 }
 
 impl Service {
+    /// A network loss or a closed SSH client must not leave the VPS
+    /// suppressing notifications on the phone indefinitely.
+    fn expire_desktop_presence(self: &std::sync::Arc<Self>) {
+        let weak = std::sync::Arc::downgrade(self);
+        tokio::spawn(async move {
+            loop {
+                let Some(service) = weak.upgrade() else { break };
+                let mut desktop = service.desktop.lock().await;
+                desktop
+                    .active
+                    .retain(|_, (seen, _)| seen.elapsed() < service.desktop_lease());
+                let next = desktop
+                    .active
+                    .values()
+                    .map(|(seen, _)| *seen + service.desktop_lease())
+                    .min();
+                if let Some(next) = next {
+                    drop(desktop);
+                    drop(service);
+                    tokio::time::sleep_until(next.into()).await;
+                } else {
+                    desktop.expiring = false;
+                    drop(desktop);
+                    service.sync_presence(false).await;
+                    service.watch_presence(None).await;
+                    break;
+                }
+            }
+        });
+    }
+
+    fn desktop_lease(&self) -> Duration {
+        Duration::from_secs(if self.config.server { 25 } else { 5 })
+    }
+
     pub async fn activate_desktop(&self, chat: Option<String>) -> Result<Value> {
         let chat = chat.map(|chat| activation_target(&chat)).transpose()?;
         let mut desktop = self.desktop.lock().await;
         let available = desktop
             .seen
-            .is_some_and(|seen| seen.elapsed() < Duration::from_secs(5));
+            .is_some_and(|seen| seen.elapsed() < self.desktop_lease());
         if available {
             desktop.activation = Some(chat);
+            self.changed();
         }
         Ok(json!({"accepted": available, "pid": desktop.pid}))
     }
@@ -80,18 +131,47 @@ impl Service {
         pid: u32,
         chat: Option<String>,
         focused: bool,
+        session: Option<&str>,
+        notices: &Value,
     ) -> Value {
         let mut desktop = self.desktop.lock().await;
         desktop.seen = Some(Instant::now());
         desktop.pid = pid;
-        desktop.chat = chat.clone();
+        let visible = focused.then(|| chat.clone()).flatten();
+        let mut active = focused;
+        let mut check_read = focused;
+        if self.config.server {
+            let id = session.unwrap_or("local");
+            if focused {
+                let prior = desktop
+                    .active
+                    .insert(id.to_owned(), (Instant::now(), visible.clone()));
+                check_read = prior.is_none_or(|(_, old)| old != visible);
+                if !desktop.expiring {
+                    desktop.expiring = true;
+                    self.expire_desktop_presence();
+                }
+            } else {
+                desktop.active.remove(id);
+            }
+            active = !desktop.active.is_empty();
+        }
+        desktop.chat = visible.clone();
         let activation = desktop.activation.take();
         drop(desktop);
         #[cfg(all(target_os = "windows", feature = "desktop"))]
-        let focused = focused && crate::windows_integration::is_foreground(pid);
-        self.sync_presence(focused).await;
-        self.watch_presence(chat.clone()).await;
-        if let Some(chat) = chat {
+        let active =
+            active && (self.config.server || crate::windows_integration::is_foreground(pid));
+        self.sync_presence(active).await;
+        if !self.config.server || focused || !active {
+            self.watch_presence(if self.config.server && !focused {
+                None
+            } else {
+                chat.clone()
+            })
+            .await;
+        }
+        if check_read && let Some(chat) = chat {
             // Both checks resolve the chat's aliases; load them once per poll.
             let unread_on_screen = self
                 .archive
@@ -111,10 +191,17 @@ impl Service {
                 }
             }
         }
-        match activation {
+        let mut reply = match activation {
             Some(chat) => json!({"activate":true,"chat":chat}),
             None => json!({"activate":false}),
+        };
+        if let Err(error) = self
+            .collect_notices(notices, visible.as_deref(), &mut reply)
+            .await
+        {
+            log::warn!("Notification delivery failed: {error:#}");
         }
+        reply
     }
 
     /// WhatsApp treats an "available" device as the place you read, and does not notify your
@@ -153,11 +240,31 @@ impl Service {
     }
 
     pub(crate) async fn desktop_viewing(&self, chat: &str) -> bool {
+        if self.config.server {
+            let chats: Vec<_> = self
+                .desktop
+                .lock()
+                .await
+                .active
+                .values()
+                .filter(|(seen, _)| seen.elapsed() < self.desktop_lease())
+                .filter_map(|(_, chat)| chat.clone())
+                .collect();
+            if chats.is_empty() {
+                return false;
+            }
+            let Ok(ids) = self.archive.identities().await else {
+                return false;
+            };
+            return chats
+                .iter()
+                .any(|active| ids.canonical(active) == ids.canonical(chat));
+        }
         let (active, pid) = {
             let desktop = self.desktop.lock().await;
             if desktop
                 .seen
-                .is_none_or(|seen| seen.elapsed() >= Duration::from_secs(5))
+                .is_none_or(|seen| seen.elapsed() >= self.desktop_lease())
             {
                 return false;
             }
@@ -181,16 +288,14 @@ impl Service {
         }
     }
 
-    #[cfg(all(target_os = "windows", feature = "desktop"))]
+    pub(crate) async fn clear_notices(&self) {
+        self.desktop.lock().await.notices.clear();
+    }
+
+    /// The WA event handler filters offline, recovered and stale messages.
+    /// Claim each event once in SQLite, then fan out independently to live desktops.
     pub(crate) async fn notify_incoming(&self, message: &Message) -> Result<()> {
-        // Only fresh, visible inbound messages. Offline history and protocol updates stay silent.
-        if message.timestamp < self.connected_at.load(std::sync::atomic::Ordering::Acquire) as i64
-            || message.timestamp > crate::model::now() + 30
-            || message.from_me
-            || !message.visible()
-            || message.chat == "status@broadcast"
-            || message.timestamp < crate::model::now() - 120
-        {
+        if !message.visible() || message.deleted_at.is_some() {
             return Ok(());
         }
         let identities = self.archive.identities().await?;
@@ -207,15 +312,13 @@ impl Service {
         if self.archive.incoming_is_read(message).await? {
             return Ok(());
         }
-        let canonical = identities.canonical(&message.chat);
-        let viewing = self.desktop_viewing(&message.chat).await;
+        let delivery_chat = identities.canonical(&message.chat);
         let aliases = identities.aliases_json(&message.chat);
         let delivery_sender = if message.chat.ends_with("@g.us") {
             identities.canonical(&message.sender)
         } else {
             "inbound".into()
         };
-        let delivery_chat = canonical.clone();
         let (account, chat, sender, id) = (
             self.archive.account as i64,
             message.chat.clone(),
@@ -235,56 +338,124 @@ impl Service {
         let Some(row) = rows.into_iter().next() else {
             return Ok(());
         };
-        if viewing {
+        let message = identities.message(crate::search::decode(row)?);
+        if message.deleted_at.is_some() || !message.visible() {
             return Ok(());
         }
-        let message = self
-            .archive
-            .identities()
-            .await?
-            .message(crate::search::decode(row)?);
-        {
-            let mut bursts = self.notification_bursts.lock().await;
-            bursts.retain(|_, at| at.elapsed() < Duration::from_secs(60));
-            if bursts
-                .get(&canonical)
-                .is_some_and(|at| at.elapsed() < Duration::from_secs(4))
+        // Keep just the bounded preview inputs. Never retain media or a full message.
+        let short = |s: String| s.chars().take(256).collect::<String>();
+        let preview = Message {
+            chat: message.chat,
+            id: message.id,
+            sender: message.sender,
+            timestamp: message.timestamp,
+            sender_name: short(message.sender_name),
+            text: short(message.text),
+            title: short(message.title),
+            kind: message.kind,
+            file_name: message.file_name.map(short),
+            view_once: message.view_once,
+            mentions_everyone: message.mentions_everyone,
+            ..Default::default()
+        };
+        let mut desktop = self.desktop.lock().await;
+        let cursor = desktop.cursor.wrapping_add(1);
+        desktop.cursor = cursor;
+        if desktop.notices.len() >= 128 {
+            desktop.notices.pop_front();
+        }
+        desktop.notices.push_back(Notice {
+            cursor,
+            at: Instant::now(),
+            message: preview.into(),
+        });
+        drop(desktop);
+        self.changed();
+        Ok(())
+    }
+
+    async fn collect_notices(
+        &self,
+        request: &Value,
+        viewing: Option<&str>,
+        activation: &mut Value,
+    ) -> Result<()> {
+        // Older desktops do not subscribe.
+        if !request.is_object() {
+            return Ok(());
+        }
+        let pending = {
+            let mut desktop = self.desktop.lock().await;
+            while desktop
+                .notices
+                .front()
+                .is_some_and(|n| n.at.elapsed() > NOTICE_TTL)
             {
+                desktop.notices.pop_front();
+            }
+            activation["notice_cursor"] = json!(desktop.cursor);
+            // First heartbeat establishes a baseline. An offline desktop never
+            // consumes the previous session's backlog when it starts again.
+            let Some(after) = request["after"].as_u64() else {
+                return Ok(());
+            };
+            if after >= desktop.cursor || request["enabled"] != true {
                 return Ok(());
             }
-            bursts.insert(canonical, Instant::now());
-        }
-        let language = self.settings.read().await.appearance.language.clone();
-        let translate = |text: &str| crate::ui::call_notification_text(text, &language);
-        let title = if message.chat.ends_with("@g.us") {
-            self.archive
-                .chats()
-                .await?
-                .into_iter()
-                .find(|chat| chat.jid == message.chat)
-                .map(|chat| chat.name)
-                .unwrap_or_else(|| translate("Group message"))
-        } else {
-            message.sender_name.clone()
+            desktop
+                .notices
+                .iter()
+                .filter(|n| n.cursor > after)
+                .cloned()
+                .collect::<Vec<_>>()
         };
-        let preview = if message.chat.ends_with("@g.us") {
-            format!(
-                "{}: {}",
-                message.sender_name,
-                message.preview_with(&translate)
-            )
-        } else {
-            message.preview_with(&translate)
-        };
-        let options = self.settings.read().await.notifications.clone();
-        if options.enabled {
-            let (title, preview) = if options.preview {
-                (title, preview)
-            } else {
-                ("Brazap".into(), translate("New message"))
-            };
-            crate::windows_integration::notify(title, preview, message.chat, options.sound);
+        if pending.is_empty() {
+            return Ok(());
         }
+        let ids = self.archive.identities().await?;
+        let language = request["language"].as_str().unwrap_or("en");
+        let translate = |key: &str| crate::i18n::tr(language, key);
+        let viewing = viewing.map(|jid| ids.canonical(jid));
+        let mut notices = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for event in pending {
+            let message = &event.message;
+            let chat = ids.canonical(&message.chat);
+            if viewing.as_ref() == Some(&chat)
+                || ids.is_locked(&chat)
+                || event.at.elapsed() > NOTICE_TTL
+                || seen.contains(&chat)
+            {
+                continue;
+            }
+            // A simultaneous foreground read on another desktop must not
+            // consume a live alert. Otherwise honor synced reads, including
+            // phone reads received since the incoming message was queued.
+            let live =
+                event.at.elapsed() < Duration::from_secs(2) && self.desktop_viewing(&chat).await;
+            if !live && self.archive.incoming_is_read(message).await? {
+                continue;
+            }
+            let mut notice = json!({"chat":chat});
+            seen.insert(chat);
+            if request["preview"] == true {
+                let body = message.preview_with(&translate);
+                if message.chat.ends_with("@g.us") {
+                    notice["title"] = json!(
+                        self.archive
+                            .chat_name(&message.chat)
+                            .await?
+                            .unwrap_or_else(|| translate("Group message"))
+                    );
+                    notice["body"] = json!(format!("{}: {}", message.sender_name, body));
+                } else {
+                    notice["title"] = json!(message.sender_name);
+                    notice["body"] = json!(body);
+                }
+            }
+            notices.push(notice);
+        }
+        activation["notices"] = json!(notices);
         Ok(())
     }
 }

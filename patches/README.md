@@ -20,6 +20,12 @@ own API:
 
 ## What the patch still changes
 
+- **Naga build inputs** (`vendor/naga/build.rs`). The script generates cfg
+  aliases from Cargo features and the target. Its only file input is itself.
+  Explicitly track that input so restoring a source tree on Linux does not
+  rerun the build script and invalidate the GPU stack. Cargo still tracks the
+  crate's Rust sources, features, target and build dependencies.
+
 - **Ctrl+Up/Down by paragraph** (`rune-edit`: `TextEdit::paragraph_edge`). On
   Windows and Linux, Ctrl+Up/Down moves (Shift: selects) to the previous/next
   paragraph start, as Windows text editors do. Upstream moves by visual line.
@@ -68,6 +74,10 @@ check the Windows UI, image/video/voice playback, and renderer allocations. Do
 not add tests unless explicitly requested, as required by `AGENTS.md`.
 
 ## whatsapp-rust build patch
+
+For remote 1:1 calls the patch forwards `ClientBuilder`'s media backend
+injection through `BotBuilder` and exposes the existing `build_engine` so
+the desktop can use the same codec setup without a second WhatsApp client.
 
 `whatsapp-rust.patch` exposes an awaited callback for a full app-state
 snapshot recovered from the primary phone. Brazap uses it to commit recovered

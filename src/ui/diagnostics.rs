@@ -282,6 +282,7 @@ pub(super) fn modal(s: &State) -> Option<El> {
     let header = row()
         .px(22.0)
         .h(60.0)
+        .gap(8.0)
         .center_y()
         .child(title(super::locale::tr("Memory diagnostics"), 18.0))
         .child(el().grow(1.0))
@@ -322,9 +323,10 @@ pub(super) fn modal(s: &State) -> Option<El> {
             .fill(Color::BLACK.alpha(0.72))
             // Inspecting memory must not allocate a full-window blur pyramid.
             .role("dialog")
+            .modal(false, |s: &mut State| s.diagnostics.open = false)
             .label(super::locale::tr("Memory diagnostics"))
             .on_press(|s: &mut State| s.diagnostics.open = false)
-            .child(super::view::panel(
+            .child(dialog_entrance(super::view::panel(
                 col()
                     .w(660.0)
                     .h_full()
@@ -335,6 +337,6 @@ pub(super) fn modal(s: &State) -> Option<El> {
                         stick_bottom: false,
                     }))
                     .child(footer),
-            )),
+            ))),
     )
 }

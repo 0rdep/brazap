@@ -98,6 +98,14 @@ fn text_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
 }
 
 pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Value> {
+    if service.config.server
+        && matches!(
+            name,
+            "start_call" | "answer_call" | "camera_call" | "mute_call" | "end_call"
+        )
+    {
+        anyhow::bail!("Use the desktop call channel");
+    }
     match name {
         "sticker_catalog" | "sync_stickers" => Ok(json!({
             "stickers": service.sticker_catalog(name == "sync_stickers").await?,
@@ -125,8 +133,22 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
             Ok(json!({"saved":true}))
         }
         "get_status" => {
-            let snapshot = service.snapshot(None).await?;
-            Ok(json!({"phase":snapshot.connection.phase,"notice":snapshot.connection.notice}))
+            let connection = service.connection.read().await;
+            Ok(json!({"phase":connection.phase,"notice":connection.notice}))
+        }
+        "get_privacy" => Ok(json!(service.whatsapp_privacy().await?)),
+        "set_privacy" => {
+            service
+                .set_whatsapp_privacy(text_arg(&args, "category")?, text_arg(&args, "value")?)
+                .await?;
+            Ok(json!({"saved":true}))
+        }
+        "set_typing" => {
+            let active = args["active"]
+                .as_bool()
+                .context("active must be a boolean")?;
+            service.typing(text_arg(&args, "chat")?, active).await?;
+            Ok(json!({}))
         }
         "list_chats" => Ok(json!({"chats":service.archive.chats().await?})),
         "delete_chat" => service
@@ -383,8 +405,6 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                 )
                 .await?,
         )?),
-        // Internal desktop bridge over `brazap/call`. It is not listed in
-        // `tools()`, and HTTP sessions cannot use `brazap/call`.
         "delete_messages" => {
             let scope: crate::message_actions::DeleteScope =
                 serde_json::from_value(args["scope"].clone())
@@ -519,6 +539,16 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                 .await?;
             Ok(json!({"saved":true}))
         }
+        "save_profile_image" => {
+            let jid = text_arg(&args, "jid")?.to_owned();
+            let path = text_arg(&args, "path")?;
+            let image = service
+                .asset(crate::assets::AssetRequest::Profile { jid })
+                .await?
+                .context("This profile has no picture")?;
+            tokio::fs::write(path, image.bytes()?).await?;
+            Ok(json!({"saved":true}))
+        }
         "favorite_sticker" => {
             let sync_pending = service
                 .set_sticker_favorite(
@@ -536,7 +566,7 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                 .await?;
             Ok(json!({"removed":true,"sync_pending":sync_pending}))
         }
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "media")]
         "create_sticker" => {
             let sync_pending = service
                 .create_sticker(
@@ -548,7 +578,7 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
                 .await?;
             Ok(json!({"created":true,"sync_pending":sync_pending}))
         }
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "media")]
         "save_gif" => {
             service
                 .save_gif(
@@ -589,6 +619,11 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
 }
 
 pub(crate) fn tools() -> Value {
+    let cursor = json!({
+        "type":"object",
+        "properties":{"timestamp":{"type":"integer"},"id":{"type":"string"},"sender":{"type":"string"}},
+        "required":["timestamp","id","sender"]
+    });
     let definitions = [
         (
             "delete_chat",
@@ -612,6 +647,20 @@ pub(crate) fn tools() -> Value {
             false,
         ),
         (
+            "mark_read",
+            "Mark a chat read on linked devices and send read receipts when enabled.",
+            json!({"chat":{"type":"string"}}),
+            vec!["chat"],
+            false,
+        ),
+        (
+            "chat_action",
+            "Pin, mute or archive a chat. Set enabled to false to undo that action. These settings sync to linked devices.",
+            json!({"chat":{"type":"string"},"action":{"type":"string","enum":["pin","mute","archive"]},"enabled":{"type":"boolean"}}),
+            vec!["chat", "action", "enabled"],
+            false,
+        ),
+        (
             "reply_status",
             "Reply privately to a status, quoting the original update in the author's chat.",
             json!({"sender":{"type":"string"},"id":{"type":"string"},"text":{"type":"string"},"message_id":{"type":"string"}}),
@@ -620,7 +669,7 @@ pub(crate) fn tools() -> Value {
         ),
         (
             "list_statuses",
-            "List the newest 500 kept status updates (oldest first, including expired ones, with deleted_at when the sender deleted them) and their viewed state, excluding locked contacts.",
+            "List up to 500 recent status updates from the last 24 hours (oldest first, with deleted_at when the sender deleted them) and their viewed state, excluding locked contacts.",
             json!({}),
             vec![],
             true,
@@ -645,6 +694,34 @@ pub(crate) fn tools() -> Value {
             json!({}),
             vec![],
             true,
+        ),
+        (
+            "reconnect",
+            "Request a WhatsApp reconnect using the existing linked session.",
+            json!({}),
+            vec![],
+            false,
+        ),
+        (
+            "get_privacy",
+            "Read the account's WhatsApp privacy settings as category/value pairs.",
+            json!({}),
+            vec![],
+            true,
+        ),
+        (
+            "set_privacy",
+            "Change an account-level WhatsApp privacy setting using a category from get_privacy. Contact exclusion lists are managed on the phone.",
+            json!({"category":{"type":"string"},"value":{"type":"string","description":"WhatsApp privacy value, such as contacts, none, or all, where supported"}}),
+            vec!["category", "value"],
+            false,
+        ),
+        (
+            "set_typing",
+            "Show or stop showing a typing indicator in a chat. Respects Brazap's Send typing indicators setting.",
+            json!({"chat":{"type":"string"},"active":{"type":"boolean"}}),
+            vec!["chat", "active"],
+            false,
         ),
         (
             "list_chats",
@@ -677,6 +754,13 @@ pub(crate) fn tools() -> Value {
         (
             "end_call",
             "Decline or hang up a WhatsApp call.",
+            json!({"id":{"type":"string"}}),
+            vec!["id"],
+            false,
+        ),
+        (
+            "dismiss_call",
+            "Dismiss an ended call from the active-call view. This does not remove its history.",
             json!({"id":{"type":"string"}}),
             vec!["id"],
             false,
@@ -725,7 +809,7 @@ pub(crate) fn tools() -> Value {
         ),
         (
             "transcribe_audio",
-            "Transcribe a voice message on this computer with the speech model selected in Settings (Whisper or Parakeet, automatic language detection). Voice messages already transcribed also carry a transcript in read_messages. Waits up to wait_seconds (default 120) and returns status done, failed, queued or running, plus the model that produced the text. Pass retranscribe to replace a finished transcript with a fresh one from the model selected in Settings.",
+            "Transcribe a voice message on this computer with Parakeet v3 (automatic language detection) when transcription is enabled. Voice messages already transcribed also carry a transcript in read_messages. Waits up to wait_seconds (default 120) and returns status done, failed, queued or running, plus the model that produced the text. Pass retranscribe to replace a finished transcript with a fresh one from Parakeet v3.",
             json!({"chat":{"type":"string"},"sender":{"type":"string"},"id":{"type":"string"},"wait_seconds":{"type":"integer","minimum":0,"maximum":600},"retranscribe":{"type":"boolean","description":"Transcribe again even if a transcript exists"}}),
             vec!["chat", "sender", "id"],
             false,
@@ -733,7 +817,35 @@ pub(crate) fn tools() -> Value {
         (
             "read_messages",
             "Read persisted messages chronologically. Pass the oldest message timestamp, id and sender as cursor to page without skipping same-second messages.",
-            json!({"chat":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500},"before":{"type":"integer","description":"Exclusive Unix timestamp; prefer cursor"},"cursor":{"type":"object","properties":{"timestamp":{"type":"integer"},"id":{"type":"string"},"sender":{"type":"string"}},"required":["timestamp","id","sender"]}}),
+            json!({"chat":{"type":"string"},"limit":{"type":"integer","minimum":1,"maximum":500},"before":{"type":"integer","description":"Exclusive Unix timestamp; prefer cursor"},"cursor":cursor}),
+            vec!["chat"],
+            true,
+        ),
+        (
+            "message_window",
+            "Read a saved message and surrounding conversation, using its id and sender from search or read_messages.",
+            json!({"chat":{"type":"string"},"id":{"type":"string"},"sender":{"type":"string"}}),
+            vec!["chat", "id", "sender"],
+            true,
+        ),
+        (
+            "newer_messages",
+            "Read saved messages after a message cursor, starting with those closest to the cursor.",
+            json!({"chat":{"type":"string"},"cursor":cursor,"limit":{"type":"integer","minimum":1,"maximum":500}}),
+            vec!["chat", "cursor"],
+            true,
+        ),
+        (
+            "older_messages",
+            "Load older messages before the oldest saved cursor, requesting history from the linked phone when the archive has no older page.",
+            json!({"chat":{"type":"string"},"cursor":cursor}),
+            vec!["chat", "cursor"],
+            false,
+        ),
+        (
+            "chat_media",
+            "Browse the photos and videos, documents, audio, or links saved in a chat. Pass the returned next cursor for another page.",
+            json!({"chat":{"type":"string"},"kind":{"type":"string","enum":["media","files","audio","links"]},"cursor":cursor}),
             vec!["chat"],
             true,
         ),
@@ -773,6 +885,13 @@ pub(crate) fn tools() -> Value {
             false,
         ),
         (
+            "delete_messages",
+            "Delete saved messages using timestamp, id and sender from read_messages. Scope 'me' removes them for you and your linked devices; 'everyone' permanently revokes eligible messages you sent. Returns deleted targets and any per-message failures.",
+            json!({"chat":{"type":"string"},"targets":{"type":"array","minItems":1,"maxItems":50,"items":cursor},"scope":{"type":"string","enum":["me","everyone"]}}),
+            vec!["chat", "targets", "scope"],
+            false,
+        ),
+        (
             "send_voice",
             "Send a local Ogg Opus recording as a WhatsApp voice message. With view_once, the recipient can play it only once and Brazap keeps no copy of the audio.",
             json!({"chat":{"type":"string"},"path":{"type":"string"},"duration_seconds":{"type":"integer","minimum":1,"maximum":600},"waveform":{"type":"array","maxItems":64,"items":{"type":"integer","minimum":0,"maximum":255}},"reply_to":{"type":"object","properties":{"timestamp":{"type":"integer"},"id":{"type":"string"},"sender":{"type":"string"}},"required":["timestamp","id","sender"]},"view_once":{"type":"boolean","description":"Send as a view-once voice message"}}),
@@ -781,15 +900,15 @@ pub(crate) fn tools() -> Value {
         ),
         (
             "send_attachment",
-            "Upload and send a local file as an image, video, audio file, WebP sticker, or document. Captions are supported for images, videos, and documents. Images and videos can be sent view once: the recipient can open them only once, and Brazap keeps no copy and shows only a placeholder.",
-            json!({"chat":{"type":"string"},"path":{"type":"string"},"kind":{"type":"string","enum":["image","video","audio","sticker","file"]},"caption":{"type":"string"},"view_once":{"type":"boolean","description":"Send an image or video as view once; rejected for other kinds"},"reply_to":{"type":"object","description":"The message this answers, as read_messages returns it","properties":{"timestamp":{"type":"integer"},"id":{"type":"string"},"sender":{"type":"string"}},"required":["timestamp","id","sender"]}}),
+            "Upload and send a local file as an image, video, audio file, WebP sticker, or document. Images, videos, and documents support captions and group mentions using the same syntax as send_message. Images and videos can be sent view once.",
+            json!({"chat":{"type":"string"},"path":{"type":"string"},"kind":{"type":"string","enum":["image","video","audio","sticker","file"]},"caption":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"}},"mention_everyone":{"type":"boolean"},"view_once":{"type":"boolean","description":"Send an image or video as view once; rejected for other kinds"},"reply_to":cursor}),
             vec!["chat", "path", "kind"],
             false,
         ),
         (
             "send_album",
             "Upload and send 2 to 100 local photos and videos together as one album, in order. WhatsApp has no caption for the album itself: each item may have its own caption, and an album caption is usually given on its first item. Returns the sent photos and videos.",
-            json!({"chat":{"type":"string"},"items":{"type":"array","minItems":2,"maxItems":100,"items":{"type":"object","properties":{"path":{"type":"string"},"kind":{"type":"string","enum":["image","video"]},"caption":{"type":"string"}},"required":["path","kind"]}}}),
+            json!({"chat":{"type":"string"},"items":{"type":"array","minItems":2,"maxItems":100,"items":{"type":"object","properties":{"path":{"type":"string"},"kind":{"type":"string","enum":["image","video"]},"caption":{"type":"string"},"mentions":{"type":"array","items":{"type":"string"}},"mention_everyone":{"type":"boolean"}},"required":["path","kind"]}}}),
             vec!["chat", "items"],
             false,
         ),
@@ -822,6 +941,20 @@ pub(crate) fn tools() -> Value {
             false,
         ),
         (
+            "save_sticker_sound",
+            "Save the audio track of a sticker with sound to a path on the computer running Brazap.",
+            json!({"chat":{"type":"string"},"sender":{"type":"string"},"id":{"type":"string"},"path":{"type":"string"}}),
+            vec!["chat", "sender", "id", "path"],
+            false,
+        ),
+        (
+            "save_profile_image",
+            "Save the profile picture shown for a chat or contact as PNG to a path on the computer running Brazap.",
+            json!({"jid":{"type":"string"},"path":{"type":"string"}}),
+            vec!["jid", "path"],
+            false,
+        ),
+        (
             "favorite_sticker",
             "Add the sticker in a message to My stickers (favorite: true, the default) or remove it (favorite: false). The result reports sync_pending when the change is saved locally and still needs to sync to linked devices.",
             json!({"chat":{"type":"string"},"sender":{"type":"string"},"id":{"type":"string"},"favorite":{"type":"boolean"}}),
@@ -835,7 +968,7 @@ pub(crate) fn tools() -> Value {
             vec!["hash"],
             false,
         ),
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "media")]
         (
             "create_sticker",
             "Make a sticker from a photo, video, GIF, or video sent as a file, and add it to My stickers. Uses up to 10 seconds of video, optionally with sound. The result reports sync_pending when the sticker is saved locally and still needs to sync to linked devices.",
@@ -843,7 +976,7 @@ pub(crate) fn tools() -> Value {
             vec!["chat", "sender", "id"],
             false,
         ),
-        #[cfg(feature = "desktop")]
+        #[cfg(feature = "media")]
         (
             "save_gif",
             "Save the GIF or animated sticker in a message to a local path as a .gif file.",
@@ -854,14 +987,41 @@ pub(crate) fn tools() -> Value {
     ];
     Value::Array(definitions.into_iter().map(|(name,description,properties,required,read)|json!({
         "name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required},
-        "annotations":{"readOnlyHint":read,"destructiveHint":false,"openWorldHint":!read}
+        "annotations":{"readOnlyHint":read,"destructiveHint":matches!(name, "delete_chat" | "delete_messages"),"openWorldHint":!read}
     })).collect())
 }
 
 /// Tools visible to a session. Streamable HTTP clients only see what their
 /// scopes allow; the desktop and IPC sessions see the full catalog.
-pub(crate) fn tools_for(session: &Session) -> Value {
-    let all = tools();
+pub(crate) fn tools_for_host(server: bool) -> Value {
+    let mut all = tools();
+    if server && let Some(list) = all.as_array_mut() {
+        // An MCP action grant is not permission to read or overwrite VPS files.
+        list.retain(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some(
+                    "send_attachment"
+                        | "send_voice"
+                        | "send_album"
+                        | "save_attachment"
+                        | "save_sticker_sound"
+                        | "save_profile_image"
+                        | "save_gif"
+                        | "start_call"
+                        | "answer_call"
+                        | "end_call"
+                        | "mute_call"
+                        | "camera_call"
+                )
+            )
+        });
+    }
+    all
+}
+
+fn tools_for(session: &Session, server: bool) -> Value {
+    let all = tools_for_host(server);
     let Some(scopes) = session.scopes else {
         return all;
     };
@@ -923,7 +1083,41 @@ pub async fn handle(
             )
         }
         "ping" => Ok(json!({})),
+        "brazap/server" => Ok(
+            json!({"server":service.config.server, "demo":service.config.demo,
+            "protocol":crate::ipc::BRIDGE_VERSION, "channel": service.settings.read().await.update_channel}),
+        ),
         "brazap/mcp/status" => Ok(service.mcp_status().await),
+        "brazap/devices" => service.devices.manage(service, &params).await,
+        "brazap/watch" if service.config.server => Ok(service.watch_revision(&params).await),
+        "brazap/sync" if service.config.server => {
+            let mut activation = service
+                .poll_desktop(
+                    params["pid"].as_u64().unwrap_or_default() as u32,
+                    params["viewing"].as_str().map(str::to_owned),
+                    params["focused"] == true,
+                    params["session"].as_str(),
+                    &params["notices"],
+                )
+                .await;
+            if crate::mcp_http::pending_approval().await {
+                activation["pending"] = json!(true);
+            }
+            let revision = service.revision();
+            if params["since"].as_u64() == Some(revision) {
+                Ok(json!({"activation":activation}))
+            } else {
+                service
+                    .snapshot(params["chat"].as_str().map(str::to_owned))
+                    .await
+                    .map(|mut snapshot| {
+                        // A concurrent commit must trigger the next refresh even
+                        // if it lands between two queries of this snapshot.
+                        snapshot.revision = revision;
+                        json!({"snapshot":snapshot,"activation":activation})
+                    })
+            }
+        }
         "brazap/mcp_clients" => crate::mcp_http::clients_snapshot().await,
         "brazap/mcp_decide" => {
             let id = text_arg(&params, "id");
@@ -958,14 +1152,32 @@ pub async fn handle(
                 )
                 .await
         }
-        "brazap/desktop" => Ok(service
-            .poll_desktop(
-                params["pid"].as_u64().unwrap_or(0) as u32,
-                params["chat"].as_str().map(str::to_owned),
-                params["focused"].as_bool().unwrap_or(false),
-            )
-            .await),
+        "brazap/desktop" => {
+            let mut activation = service
+                .poll_desktop(
+                    params["pid"].as_u64().unwrap_or(0) as u32,
+                    params["chat"].as_str().map(str::to_owned),
+                    params["focused"].as_bool().unwrap_or(false),
+                    None,
+                    &params["notices"],
+                )
+                .await;
+            activation["revision"] = json!(service.revision());
+            Ok(activation)
+        }
         "brazap/settings" => service.settings_view().await,
+        "brazap/settings/patch" if service.config.server => {
+            match service
+                .change_settings(|current| current.patched(&params))
+                .await
+            {
+                Ok((revision, settings)) => {
+                    crate::mcp_http::settings_changed().await;
+                    Ok(json!({"saved": true, "revision":revision, "settings": settings}))
+                }
+                Err(error) => Err(error),
+            }
+        }
         "brazap/settings/save" => match serde_json::from_value(params) {
             Ok(settings) => match service.save_settings(settings).await {
                 Ok(revision) => {
@@ -989,10 +1201,17 @@ pub async fn handle(
             .clear_derived_cache()
             .await
             .map(|_| json!({"cleared":true})),
+        "brazap/updates/install" => match text_arg(&params, "version") {
+            Ok(version) => service
+                .install_server_update(version)
+                .await
+                .map(|_| json!({"restarting":true})),
+            Err(error) => Err(error),
+        },
         "brazap/updates" => service
             .check_updates(params["download"].as_bool().unwrap_or(false))
             .await
-            .map(|v| json!(v)),
+            .map(|v| json!(v.for_desktop(service.config.server))),
         "brazap/logout" => service
             .request_logout()
             .await
@@ -1027,6 +1246,8 @@ pub async fn handle(
                 .and_then(|asset| Ok(serde_json::to_value(asset)?)),
             Err(error) => Err(error.into()),
         },
+        "brazap/delivery_status" => service.delivery_status(params).await,
+        "brazap/deliver" => service.deliver(params).await,
         "brazap/call" => match text_arg(&params, "name") {
             Ok(name) => {
                 call(
@@ -1041,13 +1262,15 @@ pub async fn handle(
             }
             Err(e) => Err(e),
         },
-        "tools/list" if session.initialized => Ok(json!({"tools":tools_for(session)})),
+        "tools/list" if session.initialized => {
+            Ok(json!({"tools":tools_for(session, service.config.server)}))
+        }
         "tools/call" if session.initialized => {
             let name = match text_arg(&params, "name") {
                 Ok(name) => name,
                 Err(e) => return Some(error(-32602, e.to_string())),
             };
-            let available = tools_for(session);
+            let available = tools_for(session, service.config.server);
             if !available
                 .as_array()
                 .is_some_and(|tools| tools.iter().any(|tool| tool["name"].as_str() == Some(name)))
@@ -1098,7 +1321,11 @@ pub async fn handle(
         _ => return Some(error(-32601, format!("Method not found: {method}"))),
     };
     Some(match result {
-        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+        Ok(result) => {
+            let mut response = json!({"jsonrpc":"2.0","id":id});
+            response["result"] = result;
+            response
+        }
         Err(e) => error(-32602, format!("{e:#}")),
     })
 }
@@ -1110,7 +1337,12 @@ mod tests {
 
     async fn demo_service(dir: &std::path::Path, mcp: Option<bool>) -> Arc<Service> {
         let config = Config {
+            desktop_route: dir.join("desktop-mode.json"),
+            mcp_port: crate::mcp_http::DEFAULT_PORT,
+            mcp_origin: None,
             data_dir: dir.to_owned(),
+            server: false,
+            connect: None,
             demo: true,
             demo_density: false,
             mcp,
@@ -1171,7 +1403,14 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(status["result"], json!({"enabled":false,"override":null}));
+        assert_eq!(
+            status["result"],
+            json!({
+                "enabled": false,
+                "override": null,
+                "address": format!("http://127.0.0.1:{}/mcp", crate::mcp_http::DEFAULT_PORT),
+            })
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

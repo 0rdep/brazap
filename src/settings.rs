@@ -35,25 +35,15 @@ impl Default for Settings {
 #[serde(default)]
 pub struct TranscriptionSettings {
     pub enabled: bool,
-    /// A [`crate::transcription::SpeechModel::id`]. Settings saved before this
-    /// option existed keep the original base model; ids of the earlier
-    /// whisper.cpp models (`base`, `small`, `large-v3-turbo`) read as their
-    /// transcribe.cpp successors.
-    #[serde(deserialize_with = "speech_model_id")]
+    /// Keep the wire field for older desktops, ignoring retired model choices.
+    #[serde(skip_deserializing)]
     pub model: String,
-    /// Offer "Transcribe again" on finished transcripts.
-    pub retranscribe: bool,
-}
-fn speech_model_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    let id = String::deserialize(deserializer)?;
-    Ok(crate::transcription::SpeechModel::migrate(&id))
 }
 impl Default for TranscriptionSettings {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             model: crate::transcription::DEFAULT_MODEL.into(),
-            retranscribe: false,
         }
     }
 }
@@ -110,12 +100,40 @@ impl RetentionSettings {
         ]
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationTone {
+    Silent,
+    System,
+    Chime,
+    Pop,
+    Bell,
+    VoiceCall,
+    VideoCall,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundEvent {
+    Message,
+    Voice,
+    Video,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NotificationSettings {
     pub enabled: bool,
     pub sound: bool,
     pub preview: bool,
+    // Keep the original key so previous desktop choices apply to direct chats.
+    pub message_tone: NotificationTone,
+    pub group_tone: NotificationTone,
+    pub channel_tone: NotificationTone,
+    pub voice_tone: NotificationTone,
+    pub video_tone: NotificationTone,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    chat_tones: BTreeMap<String, BTreeMap<SoundEvent, NotificationTone>>,
 }
 impl Default for NotificationSettings {
     fn default() -> Self {
@@ -123,9 +141,90 @@ impl Default for NotificationSettings {
             enabled: true,
             sound: true,
             preview: true,
+            message_tone: NotificationTone::Chime,
+            group_tone: NotificationTone::Pop,
+            channel_tone: NotificationTone::Bell,
+            voice_tone: NotificationTone::VoiceCall,
+            video_tone: NotificationTone::VideoCall,
+            chat_tones: BTreeMap::new(),
         }
     }
 }
+
+impl NotificationSettings {
+    fn audible(&self, tone: NotificationTone) -> Option<NotificationTone> {
+        (self.enabled && self.sound && tone != NotificationTone::Silent).then_some(tone)
+    }
+
+    // Chats, notices and calls use the same canonical address. Keep phone
+    // numbers and group identifiers out of the saved preference keys.
+    fn chat_key(chat: &str) -> String {
+        blake3::hash(chat.as_bytes()).to_hex().to_string()
+    }
+
+    pub fn custom_tone(&self, chat: &str, event: SoundEvent) -> Option<NotificationTone> {
+        if self.chat_tones.is_empty() {
+            return None;
+        }
+        self.chat_tones
+            .get(&Self::chat_key(chat))?
+            .get(&event)
+            .copied()
+    }
+
+    pub fn set_custom_tone(
+        &mut self,
+        chat: &str,
+        event: SoundEvent,
+        tone: Option<NotificationTone>,
+    ) {
+        let key = Self::chat_key(chat);
+        if let Some(tone) = tone {
+            self.chat_tones.entry(key).or_default().insert(event, tone);
+        } else if let Some(tones) = self.chat_tones.get_mut(&key) {
+            tones.remove(&event);
+            if tones.is_empty() {
+                self.chat_tones.remove(&key);
+            }
+        }
+    }
+
+    pub fn category_tone(&self, chat: &str, event: SoundEvent) -> NotificationTone {
+        use crate::model::ChatKind;
+        match event {
+            SoundEvent::Voice => self.voice_tone,
+            SoundEvent::Video => self.video_tone,
+            SoundEvent::Message => match ChatKind::of_jid(chat) {
+                ChatKind::Groups => self.group_tone,
+                ChatKind::Channels => self.channel_tone,
+                _ => self.message_tone,
+            },
+        }
+    }
+
+    fn sound_for(&self, chat: &str, event: SoundEvent) -> Option<NotificationTone> {
+        self.audible(
+            self.custom_tone(chat, event)
+                .unwrap_or_else(|| self.category_tone(chat, event)),
+        )
+    }
+
+    pub fn message_sound(&self, chat: &str) -> Option<NotificationTone> {
+        self.sound_for(chat, SoundEvent::Message)
+    }
+
+    pub fn call_sound(&self, chat: &str, video: bool) -> Option<NotificationTone> {
+        self.sound_for(
+            chat,
+            if video {
+                SoundEvent::Video
+            } else {
+                SoundEvent::Voice
+            },
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PrivacySettings {
@@ -208,10 +307,16 @@ impl Archive {
 
 impl Service {
     pub async fn settings_view(&self) -> Result<Value> {
+        let revision = self.revision();
         let settings = self.settings.read().await.clone();
-        let updates = self.updates.read().await.clone();
+        let updates = self
+            .updates
+            .read()
+            .await
+            .clone()
+            .for_desktop(self.config.server);
         Ok(
-            json!({"settings": settings, "revision": self.revision(), "storage": self.archive.storage_usage(&self.config).await?, "updates": updates, "mcp": self.mcp_status().await}),
+            json!({"settings": settings, "revision": revision, "storage": self.archive.storage_usage(&self.config).await?, "updates": updates, "mcp": self.mcp_status().await}),
         )
     }
     /// Whether MCP clients may use this service, checked on every request so
@@ -220,11 +325,31 @@ impl Service {
         self.settings.read().await.mcp.effective(self.config.mcp)
     }
     pub async fn mcp_status(&self) -> Value {
-        json!({"enabled": self.mcp_enabled().await, "override": self.config.mcp})
+        json!({"enabled": self.mcp_enabled().await, "override": self.config.mcp, "address":format!("{}/mcp", self.config.mcp_base())})
     }
     pub async fn save_settings(&self, value: Settings) -> Result<u64> {
-        value.validate()?;
+        self.change_settings(|current| {
+            let mut value = value;
+            if self.config.server {
+                // Legacy desktops submit the entire object.
+                DesktopSettings::from_settings(current).overlay(&mut value);
+                value
+                    .transcription
+                    .model
+                    .clone_from(&current.transcription.model);
+            }
+            Ok(value)
+        })
+        .await
+        .map(|(revision, _)| revision)
+    }
+    pub(crate) async fn change_settings(
+        &self,
+        change: impl FnOnce(&Settings) -> Result<Settings>,
+    ) -> Result<(u64, Settings)> {
         let mut settings = self.settings.write().await;
+        let value = change(&settings)?;
+        value.validate()?;
         self.archive
             .set_preference("app_settings".into(), serde_json::to_string(&value)?)
             .await?;
@@ -232,12 +357,13 @@ impl Service {
             *self.updates.write().await = self.initial_update_state(value.update_channel);
             self.update_channel_changed.notify_one();
         }
+        if settings.transcription.enabled != value.transcription.enabled {
+            self.transcription_toggled(value.transcription.enabled);
+        }
         *settings = value.clone();
-        drop(settings);
-        self.transcription_toggled(value.transcription.enabled);
         // Presence follows the window focus and this setting on the next desktop poll.
         self.changed();
-        Ok(self.revision())
+        Ok((self.revision(), value))
     }
     pub async fn whatsapp_privacy(&self) -> Result<BTreeMap<String, String>> {
         if self.config.demo {
@@ -303,6 +429,7 @@ impl Service {
         if !self.settings.read().await.privacy.send_typing {
             return Ok(());
         }
+        self.archive.allow_chat(chat).await?;
         let client = self.connected().await?;
         let jid = chat.parse()?;
         if active {
@@ -353,6 +480,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn notification_defaults_distinguish_conversations_and_calls() {
+        use NotificationTone::*;
+        let n = NotificationSettings::default();
+        assert_eq!(n.message_sound("123@s.whatsapp.net"), Some(Chime));
+        assert_eq!(n.message_sound("456@lid"), Some(Chime));
+        assert_eq!(n.message_sound("123@g.us"), Some(Pop));
+        assert_eq!(n.message_sound("123@newsletter"), Some(Bell));
+        assert_eq!(n.call_sound("123@lid", false), Some(VoiceCall));
+        assert_eq!(n.call_sound("123@lid", true), Some(VideoCall));
+    }
+
+    #[test]
+    fn notification_preferences_upgrade_and_round_trip_per_device() {
+        use NotificationTone::*;
+        let mut old = json!(DesktopSettings::default());
+        old["notifications"] = json!({"message_tone":"bell", "voice_tone":"system",
+            "video_tone":"pop", "preview":false});
+        let mut desktop: DesktopSettings = serde_json::from_value(old).unwrap();
+        let n = &mut desktop.notifications;
+        assert!(!n.preview);
+        assert_eq!(n.message_sound("123@lid"), Some(Bell));
+        assert_eq!(n.message_sound("123@g.us"), Some(Pop));
+        assert_eq!(n.call_sound("123@lid", false), Some(System));
+        assert_eq!(n.call_sound("123@lid", true), Some(Pop));
+        n.group_tone = Silent;
+        n.channel_tone = Chime;
+        n.video_tone = Silent;
+        let restored: DesktopSettings = serde_json::from_value(json!(desktop)).unwrap();
+        let mut local = Settings::default();
+        restored.overlay(&mut local);
+        #[cfg(feature = "desktop")]
+        assert_eq!(Settings::default().changes(&local), json!({}));
+        let n = &mut local.notifications;
+        assert_eq!(n.message_sound("123@g.us"), None);
+        assert_eq!(n.message_sound("123@newsletter"), Some(Chime));
+        assert_eq!(n.call_sound("123@lid", true), None);
+        assert_eq!(n.call_sound("123@lid", false), Some(System));
+        n.sound = false;
+        assert_eq!(n.message_sound("123@lid"), None);
+        assert_eq!(n.call_sound("123@lid", false), None);
+    }
+
+    #[test]
     fn mcp_is_disabled_by_default() {
         assert!(!Settings::default().mcp.enabled);
         assert!(!Settings::default().mcp.effective(None));
@@ -383,5 +553,85 @@ mod tests {
         let disabled = McpSettings::default();
         assert!(!enabled.effective(Some(false)));
         assert!(disabled.effective(Some(true)));
+    }
+}
+
+/// Per-device preferences for a remote profile. The last channel is a cache
+/// for installing a verified update offline, never a source of server settings.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DesktopSettings {
+    appearance: AppearanceSettings,
+    notifications: NotificationSettings,
+    pub channel: crate::updates::UpdateChannel,
+}
+
+impl DesktopSettings {
+    pub(crate) fn load(config: &crate::config::Config) -> Result<Option<Self>> {
+        match std::fs::read(config.data_dir.join("desktop-settings.json")) {
+            Ok(data) => Ok(Some(serde_json::from_slice(&data)?)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub(crate) fn from_settings(settings: &Settings) -> Self {
+        Self {
+            appearance: settings.appearance.clone(),
+            notifications: settings.notifications.clone(),
+            channel: settings.update_channel,
+        }
+    }
+
+    pub(crate) fn overlay(&self, settings: &mut Settings) {
+        settings.appearance.clone_from(&self.appearance);
+        settings.notifications.clone_from(&self.notifications);
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) fn save(&self, config: &crate::config::Config) -> Result<()> {
+        let mut file = tempfile::NamedTempFile::new_in(&config.data_dir)?;
+        serde_json::to_writer(&mut file, self)?;
+        file.persist(config.data_dir.join("desktop-settings.json"))?;
+        Ok(())
+    }
+}
+
+// Leaf-level updates keep independent changes from different desktops intact.
+// The speech model is fixed. Only the opt-in switch is shared.
+const SHARED: &[&str] = &[
+    "/update_channel",
+    "/mcp/enabled",
+    "/privacy/retain_deleted",
+    "/privacy/send_read_receipts",
+    "/privacy/send_typing",
+    "/privacy/show_online",
+    "/transcription/enabled",
+    "/storage/retention/photos",
+    "/storage/retention/videos",
+    "/storage/retention/stickers",
+    "/storage/retention/audio",
+];
+
+impl Settings {
+    #[cfg(feature = "desktop")]
+    pub(crate) fn changes(&self, next: &Self) -> Value {
+        let before = json!(self);
+        let after = json!(next);
+        let mut patch = json!({});
+        for &path in SHARED {
+            if before.pointer(path) != after.pointer(path) {
+                patch[path] = after.pointer(path).cloned().unwrap_or_default();
+            }
+        }
+        patch
+    }
+
+    pub(crate) fn patched(&self, patch: &Value) -> Result<Self> {
+        let mut settings = json!(self);
+        for (path, value) in patch.as_object().context("Expected shared preferences")? {
+            ensure!(SHARED.contains(&path.as_str()), "Unknown shared preference");
+            *settings.pointer_mut(path).context("Missing preference")? = value.clone();
+        }
+        Ok(serde_json::from_value(settings)?)
     }
 }

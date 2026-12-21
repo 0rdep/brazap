@@ -1,4 +1,4 @@
-use super::{Command, State, media, view::*};
+use super::{Command, State, locale, media, view::*};
 use crate::{
     assets::AssetRequest,
     model::{Message, StatusUpdate},
@@ -18,7 +18,7 @@ pub(super) struct Playback {
     replying: bool,
     reply_error: bool,
     replied: bool,
-    queue: Vec<StatusUpdate>,
+    queue: Vec<Slide>,
     index: usize,
     elapsed: f64,
     last_tick: Option<f64>,
@@ -26,33 +26,62 @@ pub(super) struct Playback {
     marked: bool,
 }
 
-fn author(s: &State, sender: &str) -> String {
-    s.snapshot
-        .chats
-        .iter()
-        .find(|c| c.matches_jid(sender))
-        .map_or_else(|| sender.to_owned(), |c| c.jid.clone())
+struct Slide {
+    message: Message,
+    group: usize,
+}
+
+struct Author<'a> {
+    updates: Vec<&'a StatusUpdate>,
+    first_unseen: Option<usize>,
+}
+
+// Resolve phone/LID aliases once per sender. Keep each author's chronological
+// order and use the same grouping for the sidebar, search and playback.
+fn grouped(s: &State) -> Vec<Author<'_>> {
+    let mut groups = Vec::<Author>::new();
+    let mut by_sender = std::collections::HashMap::new();
+    for update in &s.snapshot.statuses {
+        let sender = update.message.sender.as_str();
+        let index = *by_sender.entry(sender).or_insert_with(|| {
+            let index = groups.len();
+            groups.push(Author {
+                updates: Vec::new(),
+                first_unseen: None,
+            });
+            index
+        });
+        let group = &mut groups[index];
+        if group.updates.is_empty()
+            && let Some(chat) = s.snapshot.chats.iter().find(|c| c.matches_jid(sender))
+        {
+            by_sender.insert(chat.jid.as_str(), index);
+            for alias in chat.aliases.iter() {
+                by_sender.insert(alias.as_str(), index);
+            }
+        }
+        if !update.viewed {
+            group.first_unseen.get_or_insert(group.updates.len());
+        }
+        group.updates.push(update);
+    }
+    groups.sort_by_key(|group| {
+        (
+            group.first_unseen.is_none(),
+            std::cmp::Reverse(group.updates.last().unwrap().message.timestamp),
+        )
+    });
+    groups
 }
 
 pub(super) fn authors(s: &State) -> Vec<StatusUpdate> {
-    let mut rows: Vec<StatusUpdate> = Vec::new();
-    for update in &s.snapshot.statuses {
-        let key = author(s, &update.message.sender);
-        if let Some(row) = rows
-            .iter_mut()
-            .find(|r| author(s, &r.message.sender) == key)
-        {
-            let viewed = row.viewed && update.viewed;
-            if update.message.timestamp > row.message.timestamp {
-                *row = update.clone();
-            }
-            row.viewed = viewed;
-        } else {
-            rows.push(update.clone());
-        }
-    }
-    rows.sort_by_key(|r| (r.viewed, std::cmp::Reverse(r.message.timestamp)));
-    rows
+    grouped(s)
+        .into_iter()
+        .map(|group| StatusUpdate {
+            message: group.updates.last().unwrap().message.clone(),
+            viewed: group.first_unseen.is_none(),
+        })
+        .collect()
 }
 
 pub(super) fn status_name(message: &Message) -> String {
@@ -70,47 +99,55 @@ impl State {
         }
     }
     pub(super) fn close_story(&mut self) {
+        self.close_context_menu();
         self.story = None;
         self.close_viewer();
         self.stop_voice();
     }
 
     pub(super) fn open_story(&mut self, sender: &str) {
+        self.open_story_at(sender, None);
+    }
+
+    fn open_story_at(&mut self, sender: &str, id: Option<&str>) {
+        let mut groups = grouped(self);
+        let Some(selected) = groups
+            .iter()
+            .position(|group| group.updates.iter().any(|u| u.message.sender == sender))
+        else {
+            self.error = Some("This status has expired or is unavailable".into());
+            return;
+        };
+        let first = groups.remove(selected);
+        let index = if let Some(id) = id {
+            let Some(index) = first
+                .updates
+                .iter()
+                .position(|u| u.message.sender == sender && u.message.id == id)
+            else {
+                self.error = Some("This status has expired or is unavailable".into());
+                return;
+            };
+            index
+        } else {
+            first.first_unseen.unwrap_or(0)
+        };
+        let mut queue = Vec::new();
+        for (group, author) in std::iter::once(first).chain(groups).enumerate() {
+            let start = if group == 0 {
+                0
+            } else if let Some(i) = author.first_unseen {
+                i
+            } else {
+                continue;
+            };
+            queue.extend(author.updates.into_iter().skip(start).map(|u| Slide {
+                message: u.message.clone(),
+                group,
+            }));
+        }
         self.draft.focused = false;
         self.chat_search.edit.focused = false;
-        let key = author(self, sender);
-        let mut queue: Vec<_> = self
-            .snapshot
-            .statuses
-            .iter()
-            .filter(|s| author(self, &s.message.sender) == key)
-            .cloned()
-            .collect();
-        // Statuses are kept past WhatsApp's expiry, so with nothing unseen start
-        // at the last day's updates (or the newest one) instead of the oldest kept.
-        let recent = crate::model::now() - 86400;
-        let index = queue
-            .iter()
-            .position(|s| !s.viewed)
-            .or_else(|| queue.iter().position(|s| s.message.timestamp > recent))
-            .unwrap_or(queue.len().saturating_sub(1));
-        for person in authors(self) {
-            let other = author(self, &person.message.sender);
-            if other != key && !person.viewed {
-                let updates: Vec<_> = self
-                    .snapshot
-                    .statuses
-                    .iter()
-                    .filter(|s| author(self, &s.message.sender) == other)
-                    .cloned()
-                    .collect();
-                let first_unread = updates.iter().position(|s| !s.viewed).unwrap_or(0);
-                queue.extend(updates.into_iter().skip(first_unread));
-            }
-        }
-        if queue.is_empty() {
-            return;
-        }
         self.story = Some(Playback {
             reply: rune::TextEdit::new(""),
             request: None,
@@ -152,6 +189,7 @@ impl State {
     }
 
     pub(super) fn step_story(&mut self, forward: bool) {
+        self.close_context_menu();
         let Some(story) = &mut self.story else {
             return;
         };
@@ -246,34 +284,19 @@ impl State {
     }
 
     pub(super) fn open_quoted_status(&mut self, sender: &str, id: &str) {
-        if !self
-            .snapshot
-            .statuses
-            .iter()
-            .any(|s| s.message.id == id && s.message.sender == sender)
-        {
-            self.error = Some("This status has expired or is unavailable".into());
-            return;
-        }
-        self.open_story(sender);
-        if let Some(story) = &mut self.story
-            && let Some(index) = story.queue.iter().position(|s| s.message.id == id)
-        {
-            story.index = index;
-            self.show_story();
-        }
+        self.open_story_at(sender, Some(id));
     }
 }
 
 pub(super) fn chat_avatar(s: &State, chat: &crate::model::Chat) -> El {
     let compact = super::view::compact(s);
     let size = if compact { 28.0 } else { 38.0 };
-    let unread = s.snapshot.statuses.iter().any(|u| {
-        !u.viewed
-            && chat.matches_jid(&u.message.sender)
-            && u.message.timestamp > crate::model::now() - 86400
-    });
-    if !unread {
+    let Some(unread) = s
+        .snapshot
+        .statuses
+        .iter()
+        .find(|u| !u.viewed && chat.matches_jid(&u.message.sender))
+    else {
         return media::avatar(
             s,
             &chat.jid,
@@ -281,8 +304,8 @@ pub(super) fn chat_avatar(s: &State, chat: &crate::model::Chat) -> El {
             chat.photo_version,
             size,
         );
-    }
-    let sender = chat.jid.clone();
+    };
+    let sender = unread.message.sender.clone();
     let ring = if compact { 34.0 } else { 42.0 };
     el().size(ring, ring)
         .key(format!("status-avatar-{}", chat.jid))
@@ -346,9 +369,12 @@ pub(super) fn list(s: &State, query: &str) -> El {
                 .key(format!("status-author-{sender}"))
                 .w_full()
                 .gap(12.0)
-                .padding(10.0)
+                .padding(if compact(s) { 6.0 } else { 10.0 })
                 .center_y()
                 .radius(12.0)
+                .press(MINT.alpha(0.09))
+                .focusable(true)
+                .press_on_return()
                 .hover(Color::WHITE.alpha(0.04))
                 .role("button")
                 .label(super::locale::format(
@@ -368,7 +394,7 @@ pub(super) fn list(s: &State, query: &str) -> El {
                         .gap(5.0)
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(title(name, 13.0).truncate())
+                        .child(title(&name, 13.0).truncate().help_when_truncated(name))
                         .child(label(super::times::chat_date(m.timestamp), 11.0, MUTED)),
                 ),
         );
@@ -376,7 +402,7 @@ pub(super) fn list(s: &State, query: &str) -> El {
     list
 }
 
-/// The status pane: every kept status update as a group conversation, oldest
+/// The status pane: every active status update as a group conversation, oldest
 /// first, each with its author, content and time.
 pub(super) fn feed(s: &State) -> El {
     let count = s.snapshot.statuses.len();
@@ -386,15 +412,18 @@ pub(super) fn feed(s: &State) -> El {
         .iter()
         .filter(|u| !u.viewed && !u.message.from_me)
         .count();
+    let dense = compact(s);
+    let inset = if dense { 15.0 } else { 24.0 };
+    let badge = if dense { 32.0 } else { 39.0 };
     let header = row()
         .w_full()
-        .h(76.0)
-        .px(24.0)
+        .h(density(s, 76.0, 48.0))
+        .px(inset)
         .gap(12.0)
         .center_y()
-        .border(1.0, BORDER)
+        .border_sides([0.0, 0.0, 1.0, 0.0], BORDER)
         .child(
-            el().size(39.0, 39.0)
+            el().size(badge, badge)
                 .radius(12.0)
                 .fill(MINT.alpha(0.10))
                 .border(1.0, MINT.alpha(0.08))
@@ -405,10 +434,12 @@ pub(super) fn feed(s: &State) -> El {
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(4.0)
+                .gap(if dense { 1.0 } else { 4.0 })
                 .child(title(super::locale::tr("Status"), 16.0).truncate())
                 .child(label(
-                    if unseen > 0 {
+                    if unseen == 1 {
+                        locale::tr("1 unseen update")
+                    } else if unseen > 1 {
                         super::locale::format(
                             "{count} unseen updates",
                             &[("count", unseen.to_string())],
@@ -447,8 +478,8 @@ pub(super) fn feed(s: &State) -> El {
                     .key("status-feed-rows")
                     .instant_changes()
                     .w_full()
-                    .px(24.0)
-                    .py(16.0)
+                    .px(inset)
+                    .py(if dense { 8.0 } else { 16.0 })
                     .growth(rune::GrowthSpec::default())
                     .virtual_rows(
                         count,
@@ -502,23 +533,27 @@ fn feed_row(s: &State, index: usize) -> El {
         || super::times::day(m.timestamp)
             != super::times::day(statuses[index - 1].message.timestamp)
     {
-        row = row.child(row_day(s, m.timestamp));
+        row = row.child(row_day(s, m.timestamp).key("status-day"));
     }
-    row.child(feed_bubble(s, update))
+    row.child(feed_bubble(s, update).key("status-content"))
 }
 
 fn feed_bubble(s: &State, update: &StatusUpdate) -> El {
     let m = &update.message;
     let mine = m.from_me;
-    let width =
-        (s.chat_bounds[2] - 48.0 - 113.0 - if mine { 0.0 } else { 39.0 }).clamp(120.0, 480.0);
+    // The feed has no floating chat actions. Only the avatar and insets
+    // compete with the update for space in a narrow pane.
+    let insets = if compact(s) { 30.0 } else { 48.0 };
+    let width = (s.chat_bounds[2] - insets - if mine { 0.0 } else { 39.0 }).clamp(160.0, 480.0);
     let name = if mine {
         super::locale::tr("My status")
     } else {
         m.sender_name.clone()
     };
     let (sender, id) = (m.sender.clone(), m.id.clone());
+    let target = m.clone();
     let mut bubble = col()
+        .on_secondary_press(move |s: &mut State, p, _| s.message_menu(target.clone(), p))
         .key(format!("status-bubble-{}-{}", m.sender, m.id))
         .max_w(width)
         .padding(13.0)
@@ -541,23 +576,29 @@ fn feed_bubble(s: &State, update: &StatusUpdate) -> El {
             &[("name", name.clone())],
         ))
         .help(super::locale::tr("Open in the status viewer"))
+        .focusable(true)
+        .press_on_return()
+        .press(MINT.alpha(0.1))
         .on_press(move |s: &mut State| s.open_quoted_status(&sender, &id))
         .instant_changes();
-    if !mine {
-        let mut heading = row()
-            .gap(6.0)
-            .center_y()
-            .child(label(name.clone(), 10.0, MINT).truncate());
-        if !update.viewed {
-            heading = heading.child(
-                el().size(6.0, 6.0)
-                    .radius(3.0)
-                    .fill(MINT)
-                    .help(super::locale::tr("Not viewed yet")),
-            );
-        }
-        bubble = bubble.child(heading);
+    let mut heading = row().w_full().gap(8.0).center_y().child(
+        title(&name, 12.0)
+            .min_w(0.0)
+            .truncate()
+            .help_when_truncated(&name),
+    );
+    if !mine && !update.viewed {
+        heading = heading.child(
+            el().size(6.0, 6.0)
+                .radius(3.0)
+                .fill(MINT)
+                .help(locale::tr("Not viewed yet")),
+        );
     }
+    bubble =
+        bubble.child(heading.child(el().grow(1.0)).child(
+            label(clock(m.timestamp), 10.0, MUTED).help(super::times::day_label(m.timestamp)),
+        ));
     if let Some(at) = m.deleted_at {
         bubble = bubble.child(
             label(super::times::deleted_label(m.timestamp, at), 10.0, MUTED)
@@ -577,27 +618,18 @@ fn feed_bubble(s: &State, update: &StatusUpdate) -> El {
         _ => {
             let mut text = col()
                 .w_full()
-                .min_w(180.0)
-                .padding(18.0)
+                .min_w((width - 26.0).min(220.0))
+                .padding(16.0)
                 .radius(10.0)
                 .center()
                 .child(super::links::text(&m.text, 16.0).center());
             text = match m.background_argb {
-                Some(argb) => text.fill(Color {
-                    r: story_channel((argb >> 16) & 255),
-                    g: story_channel((argb >> 8) & 255),
-                    b: story_channel(argb & 255),
-                    a: 1.0,
-                }),
+                Some(argb) => text.fill(story_background(argb)),
                 None => text.fill(Color::WHITE.alpha(0.04)),
             };
             bubble = bubble.child(text);
         }
     }
-    bubble =
-        bubble.child(row().gap(6.0).center_y().child(el().grow(1.0)).child(
-            label(clock(m.timestamp), 9.0, MUTED).help(super::times::day_label(m.timestamp)),
-        ));
     let mut line = row().w_full().gap(9.0).center_y();
     if mine {
         line = line.child(el().grow(1.0));
@@ -626,22 +658,63 @@ fn image_key(m: &Message) -> String {
     .key()
 }
 
+/// Snapshots are oldest first. Schedule one local wake so an offline
+/// desktop also drops expired items without waiting for another snapshot.
+pub(super) fn sync_statuses(s: &mut State, tx: &mut Tx) {
+    const EXPIRY: rune::WakeKey = rune::WakeKey::new(1);
+    if let Some(first) = s.snapshot.statuses.first() {
+        tx.wake_after_key(EXPIRY, first.remaining());
+    } else {
+        tx.cancel_wake(EXPIRY);
+    }
+
+    s.close_expired_status_menu();
+    // The viewer owns a copy of the queue. Drop expired or newly locked
+    // entries from both directions, preserving playback of the current item.
+    let Some(story) = &mut s.story else { return };
+    let active: std::collections::HashSet<_> = s
+        .snapshot
+        .statuses
+        .iter()
+        .map(|u| (&u.message.sender, &u.message.id))
+        .collect();
+    let current = &story.queue[story.index].message;
+    let key = (current.sender.clone(), current.id.clone());
+    story
+        .queue
+        .retain(|u| active.contains(&(&u.message.sender, &u.message.id)));
+    if let Some(index) = story
+        .queue
+        .iter()
+        .position(|u| u.message.sender == key.0 && u.message.id == key.1)
+    {
+        story.index = index;
+    } else {
+        s.close_story();
+    }
+}
+
+pub(super) fn expire(s: &mut State, tx: &mut Tx) -> bool {
+    let Some(first) = s.snapshot.statuses.first() else {
+        return false;
+    };
+    let now = crate::model::now();
+    if first.expires_at() > now {
+        return false;
+    }
+    s.snapshot.statuses.retain(|u| u.expires_at() > now);
+    sync_statuses(s, tx);
+    true
+}
+
 pub(super) fn poll(s: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     let Some(story) = &s.story else {
         return false;
     };
     let m = story.queue[story.index].message.clone();
-    // A contact locked since opening must disappear from the active viewer too.
-    if !s
-        .snapshot
-        .statuses
-        .iter()
-        .any(|u| u.message.id == m.id && u.message.sender == m.sender)
-    {
-        s.close_story();
-        return true;
-    }
     let paused = story.paused
+        || s.context_menu.is_some()
+        || s.media_menu.is_some()
         || !s.focused
         || story.reply.focused
         || !story.reply.text.is_empty()
@@ -737,6 +810,22 @@ fn story_channel(value: u32) -> f32 {
     linear * 0.5
 }
 
+// Bright author-selected backgrounds also carry pale text and mint links.
+// Bound their luminance without changing the hue of the original color.
+fn story_background(argb: u32) -> Color {
+    let r = story_channel((argb >> 16) & 255);
+    let g = story_channel((argb >> 8) & 255);
+    let b = story_channel(argb & 255);
+    let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    let factor = 0.08 / luminance.max(0.08);
+    Color {
+        r: r * factor,
+        g: g * factor,
+        b: b * factor,
+        a: 1.0,
+    }
+}
+
 pub(super) fn viewer(s: &State) -> Option<El> {
     let story = s.story.as_ref()?;
     let m = &story.queue[story.index].message;
@@ -752,13 +841,15 @@ pub(super) fn viewer(s: &State) -> Option<El> {
             p.duration.map_or(0.0, |d| p.position / d.max(0.1))
         })
         .clamp(0.0, 1.0);
-    let mut bars = row().w_full().gap(4.0);
-    for (i, update) in story
-        .queue
-        .iter()
-        .enumerate()
-        .filter(|(_, u)| author(s, &u.message.sender) == author(s, &m.sender))
-    {
+    // Slides stay contiguous by author even when an expired item is removed.
+    let group = story.queue[story.index].group;
+    let start = story.queue.partition_point(|slide| slide.group < group);
+    let end = story.queue.partition_point(|slide| slide.group <= group);
+    let mut bars = row()
+        .key("story-progress")
+        .w_full()
+        .gap((100.0 / (end - start) as f32).min(4.0));
+    for i in start..end {
         let amount = if i < story.index {
             1.0
         } else if i == story.index {
@@ -766,7 +857,6 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         } else {
             0.0
         };
-        let _ = update;
         bars = bars.child(
             el().grow(1.0)
                 .h(3.0)
@@ -785,7 +875,13 @@ pub(super) fn viewer(s: &State) -> Option<El> {
     } else {
         m.sender_name.clone()
     };
+    let target = m.clone();
     let mut display = el()
+        .on_secondary_press(move |s: &mut State, p, _| s.message_menu(target.clone(), p))
+        .key(format!("story-content-{}-{}", m.sender, m.id))
+        .transition(rune::Transition::opacity())
+        .transition_motion(rune::tok::motion::SNAP, rune::Anim::INSTANT)
+        .enter_in_instant()
         .grow(1.0)
         .min_h(0.0)
         .w_full()
@@ -830,12 +926,7 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         }
         _ => {
             if let Some(argb) = m.background_argb {
-                display = display.fill(Color {
-                    r: story_channel((argb >> 16) & 255),
-                    g: story_channel((argb >> 8) & 255),
-                    b: story_channel(argb & 255),
-                    a: 1.0,
-                });
+                display = display.fill(story_background(argb));
             }
             display = display
                 .padding(28.0)
@@ -843,18 +934,20 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         }
     }
     let mut card = col()
+        .key("story-card")
         .w_full()
         .max_w(560.0)
         .h_full()
-        .gap(14.0)
+        .gap(12.0)
         .padding(18.0)
         .radius(22.0)
-        .fill(PANEL)
+        .fill(PANEL.alpha(0.99))
         .border(1.0, BORDER)
         .on_press(|_: &mut State| {})
         .child(bars)
         .child(
             row()
+                .key("story-header")
                 .w_full()
                 .gap(10.0)
                 .center_y()
@@ -863,47 +956,72 @@ pub(super) fn viewer(s: &State) -> Option<El> {
                     col()
                         .grow(1.0)
                         .min_w(0.0)
-                        .child(title(name, 14.0).truncate())
+                        .child(title(&name, 14.0).truncate().help_when_truncated(&name))
                         .child(label(super::times::chat_date(m.timestamp), 11.0, MUTED)),
                 )
-                .child(icon_button(
-                    if story.paused {
-                        &super::audio::PLAY
-                    } else {
-                        &super::audio::PAUSE
-                    },
-                    if story.paused {
-                        "Resume status"
-                    } else {
-                        "Pause status"
-                    },
-                    |s, _| s.pause_story(),
-                ))
-                .child(icon_button(&glyphs::CLOSE, "Close status", |s, _| {
-                    s.close_story()
-                })),
+                .child(
+                    icon_button(
+                        if story.paused {
+                            &super::audio::PLAY
+                        } else {
+                            &super::audio::PAUSE
+                        },
+                        if story.paused {
+                            "Resume status"
+                        } else {
+                            "Pause status"
+                        },
+                        |s, _| s.pause_story(),
+                    )
+                    // A modal normally focuses its first text field, which pauses playback.
+                    .focusable(true)
+                    .autofocus()
+                    .help_keys([locale::tr("Space")]),
+                )
+                .child(
+                    icon_button(&glyphs::CLOSE, "Close status", |s, _| s.close_story())
+                        .focusable(true)
+                        .help_keys(["Esc"]),
+                ),
         )
         .child(display);
     if matches!(m.kind.as_str(), "image" | "video") && !m.text.is_empty() {
-        card = card.child(super::links::text(&m.text, 14.0));
+        let target = m.clone();
+        card = card.child(
+            col()
+                .on_secondary_press(move |s: &mut State, p, _| s.message_menu(target.clone(), p))
+                .key(format!("story-caption-{}", m.id))
+                .max_h(96.0)
+                .w_full()
+                .scroll_edge_fade(6.0)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(super::links::text(&m.text, 14.0)),
+        );
     }
     if m.kind == "audio"
         && let Some(error) = status.as_ref().and_then(|p| p.error.as_ref())
     {
-        card = card.child(label(super::locale::tr(error), 12.0, MUTED).wrap());
+        card = card.child(
+            label(super::locale::tr(error), 12.0, MUTED)
+                .key("story-audio-error")
+                .wrap(),
+        );
     }
     if let Some(at) = m.deleted_at {
-        card = card.child(label(
-            super::times::deleted_label(m.timestamp, at),
-            12.0,
-            MUTED,
-        ));
+        card = card.child(
+            label(super::times::deleted_label(m.timestamp, at), 12.0, MUTED).key("story-deleted"),
+        );
     }
     if !m.from_me && m.deleted_at.is_none() {
         let enabled =
             s.snapshot.connection.phase == crate::model::Phase::Connected && !story.replying;
         let edit = rune::text_input(&story.reply, super::locale::style(13.0, 450.0))
             .key("status-reply-input")
+            .disabled(!enabled)
+            .label(locale::tr("Reply to this status…"))
+            .wrap_anywhere()
             .w_full()
             .color(INK)
             .placeholder(
@@ -923,8 +1041,10 @@ pub(super) fn viewer(s: &State) -> Option<El> {
         } else {
             edit
         };
+        let ready = enabled && !story.reply.text.trim().is_empty();
         card = card.child(
             row()
+                .key("status-reply")
                 .w_full()
                 .gap(10.0)
                 .center_y()
@@ -935,13 +1055,20 @@ pub(super) fn viewer(s: &State) -> Option<El> {
                         .padding(10.0)
                         .radius(12.0)
                         .fill(Color::WHITE.alpha(0.05))
-                        .border(1.0, CONTROL_BORDER),
+                        .border(
+                            1.0,
+                            if enabled && story.reply.focused {
+                                MINT.alpha(0.55)
+                            } else {
+                                CONTROL_BORDER
+                            },
+                        ),
                 )
-                .child(icon_button(&SEND, "Send status reply", |s, _| {
+                .child(send_button("Send status reply", &SEND, ready, |s, _| {
                     s.send_status_reply(None)
                 })),
         );
-        let mut quick = row().gap(10.0).center();
+        let mut quick = row().key("status-quick-replies").gap(10.0).center();
         for emoji in ["❤️", "😂", "🔥", "👏", "😮", "😢"] {
             quick = quick.child(
                 el().size(36.0, 32.0)
@@ -953,6 +1080,11 @@ pub(super) fn viewer(s: &State) -> Option<El> {
                         "Reply with {emoji}",
                         &[("emoji", emoji.into())],
                     ))
+                    .focusable(true)
+                    .press_on_return()
+                    .press(MINT.alpha(0.14))
+                    .disabled(!enabled)
+                    .opacity(if enabled { 1.0 } else { 0.45 })
                     .on_press(move |s: &mut State| s.send_status_reply(Some(emoji)))
                     .child(label(emoji, 21.0, INK)),
             );
@@ -965,21 +1097,41 @@ pub(super) fn viewer(s: &State) -> Option<El> {
                     12.0,
                     MUTED,
                 )
+                .key("story-reply-error")
+                .role("alert")
                 .wrap(),
             );
         }
         if story.replied {
-            card = card.child(label(super::locale::tr("Reply sent"), 12.0, MINT));
+            card = card.child(
+                label(super::locale::tr("Reply sent"), 12.0, MINT)
+                    .key("story-replied")
+                    .role("status"),
+            );
         }
     }
-    card = card.child(
-        row()
-            .w_full()
-            .gap(12.0)
-            .child(button("Previous status", |s, _| s.step_story(false)))
-            .child(el().grow(1.0))
-            .child(button("Next status", |s, _| s.step_story(true))),
-    );
+    let previous = icon_button(&glyphs::CHEVRON_LEFT, "Previous status", |s, _| {
+        s.step_story(false)
+    })
+    .key("story-previous")
+    .focusable(true)
+    .size(44.0, 44.0)
+    .radius(22.0)
+    .help_keys(["←"]);
+    let next = icon_button(
+        &glyphs::CHEVRON_RIGHT,
+        if story.index + 1 == story.queue.len() {
+            "Close status"
+        } else {
+            "Next status"
+        },
+        |s, _| s.step_story(true),
+    )
+    .key("story-next")
+    .focusable(true)
+    .size(44.0, 44.0)
+    .radius(22.0)
+    .help_keys(["→"]);
     Some(
         el().key("status-viewer")
             .absolute(0.0, 0.0)
@@ -990,7 +1142,23 @@ pub(super) fn viewer(s: &State) -> Option<El> {
             .center()
             .role("dialog")
             .label(super::locale::tr("Status viewer"))
+            .modal(false, |s: &mut State| {
+                if s.context_menu.is_some() || s.media_menu.is_some() {
+                    s.close_context_menu()
+                } else {
+                    s.close_story()
+                }
+            })
             .on_press(|s: &mut State| s.close_story())
-            .child(card),
+            .child(
+                row()
+                    .w_full()
+                    .h_full()
+                    .center()
+                    .gap(18.0)
+                    .child(previous)
+                    .child(dialog_entrance(card))
+                    .child(next),
+            ),
     )
 }

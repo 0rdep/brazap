@@ -92,7 +92,7 @@ fn copy_row(value: &str, description: &str) -> El {
         }))
 }
 
-pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
+pub(super) fn modal(s: &State, layer: &mut Vec<El>) -> Option<El> {
     if !s.details {
         return None;
     }
@@ -118,6 +118,7 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
         .px(24.0)
         .h(58.0)
         .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], BORDER)
         .child(title(super::locale::tr("Chat details"), 17.0))
         .child(el().grow(1.0))
         .child(icon_button(&glyphs::CLOSE, "Close chat details", |s, _| {
@@ -149,6 +150,8 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
                         super::locale::tr(
                             &(if chat.jid.ends_with("@g.us") {
                                 "Group conversation"
+                            } else if chat.jid.ends_with("@newsletter") {
+                                "Channel"
                             } else {
                                 "Phone number unavailable"
                             }),
@@ -175,16 +178,21 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
         ),
     ] {
         let jid = chat.jid.clone();
+        let action_name = super::locale::tr(if active { undo } else { name });
         actions = actions.child(
             row()
                 .grow(1.0)
-                .h(40.0)
+                .min_h(super::locale::scale(40.0))
+                .py(6.0)
+                .px(10.0)
                 .gap(8.0)
                 .center()
-                .radius(20.0)
+                .radius(12.0)
                 .role("button")
-                .label(if active { undo } else { name })
-                .help(if active { undo } else { name })
+                .label(&action_name)
+                .press_on_return()
+                .press(MINT.alpha(0.12))
+                .disabled(!enabled)
                 .fill(if active {
                     MINT.alpha(0.14)
                 } else {
@@ -197,14 +205,15 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
                     s.manage_chat(&jid, Change::Setting(action, !active))
                 })
                 .child(icon(glyph, 16.0).color(if active { MINT } else { MUTED }))
-                .child(label(
-                    super::locale::tr(if active { undo } else { name }),
-                    12.0,
-                    INK,
-                )),
+                .child(label(action_name, 12.0, INK).wrap()),
         );
     }
     body = body.child(actions);
+    if crate::model::ChatKind::of_jid(&chat.jid) != crate::model::ChatKind::Lists {
+        body = body.child(super::preferences::notifications::chat_sounds(
+            s, &chat.jid, layer,
+        ));
+    }
     if let Some(error) = &s.error {
         body = body.child(label(super::locale::tr(error), 12.0, INK).wrap());
     }
@@ -213,7 +222,14 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
     {
         body = body.child(super::business::section(s, jid, profile));
     }
-    let mut tabs = row().gap(8.0);
+    let mut tabs = row()
+        .gap(4.0)
+        .padding(4.0)
+        .radius(13.0)
+        .fill(Color::BLACK.alpha(0.18))
+        .border(1.0, BORDER)
+        .role("tablist")
+        .label(super::locale::tr("Shared in this chat"));
     for (kind, name) in [
         ("media", "Media"),
         ("links", "Links"),
@@ -222,10 +238,14 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
     ] {
         tabs = tabs.child(
             el().grow(1.0)
-                .h(34.0)
+                .h(super::locale::scale(34.0))
                 .center()
-                .radius(10.0)
+                .radius(9.0)
                 .role("tab")
+                .checked(s.gallery_kind == kind)
+                .hover(Color::WHITE.alpha(0.04))
+                .press(MINT.alpha(0.09))
+                .press_on_return()
                 .label(super::locale::tr(name))
                 .fill(if s.gallery_kind == kind {
                     MINT.alpha(0.10)
@@ -259,23 +279,34 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
         .child(tabs);
     let mut gallery = col().w_full().gap(10.0);
     if s.gallery.is_empty() {
+        let description = super::locale::tr(if s.gallery_loading {
+            "Loading shared media…"
+        } else {
+            "No shared items in the saved history"
+        });
         gallery = gallery.child(
-            label(
-                super::locale::tr(
-                    &(if s.gallery_loading {
-                        "Loading shared media…"
-                    } else {
-                        "No shared items in the saved history"
-                    }),
-                ),
-                12.0,
-                MUTED,
-            )
-            .py(30.0)
-            .center(),
+            col()
+                .w_full()
+                .py(38.0)
+                .gap(12.0)
+                .center()
+                .role("status")
+                .label(&description)
+                .child(
+                    icon(
+                        match s.gallery_kind.as_str() {
+                            "audio" => &AUDIO,
+                            "links" => &LINK,
+                            "files" => &FILE,
+                            _ => &MEDIA,
+                        },
+                        28.0,
+                    )
+                    .color(MUTED),
+                )
+                .child(label(description, 13.0, MUTED).wrap()),
         );
-    }
-    if s.gallery_kind == "media" {
+    } else if s.gallery_kind == "media" {
         gallery = gallery.child(
             col()
                 .w_full()
@@ -391,7 +422,7 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
             );
         }
     }
-    if s.gallery_loading {
+    if s.gallery_loading && !s.gallery.is_empty() {
         gallery = gallery.child(row().w_full().center().child(label(
             super::locale::tr("Loading…"),
             12.0,
@@ -399,7 +430,7 @@ pub(super) fn modal(s: &State, _layer: &mut Vec<El>) -> Option<El> {
         )));
     }
     body = body.child(gallery);
-    let card = glass(
+    let card = dialog_card(
         col()
             .w(656.0)
             .max_w(656.0)
@@ -496,7 +527,7 @@ pub(super) fn contact_modal(s: &State) -> Option<El> {
         ));
     }
     body = body
-        .child(button(&super::locale::tr("Open chat"), move |s, _| {
+        .child(button("Open chat", move |s, _| {
             s.contact = None;
             s.busy = true;
             let _ = s.tx.send(super::Command::Open(open.clone()));
@@ -512,6 +543,7 @@ pub(super) fn contact_modal(s: &State) -> Option<El> {
             .role("dialog")
             .label(super::locale::tr("Contact details"))
             .on_press(|s: &mut State| s.contact = None)
-            .child(glass(body)),
+            .modal(false, |s: &mut State| s.contact = None)
+            .child(dialog_card(body)),
     )
 }

@@ -11,222 +11,71 @@ on:
       - build.rs
       - rust-toolchain.toml
       - .cargo/config.toml
-      - assets/macos/Info.plist
+      - assets/macos/**
       - patches/**
       - packaging/**
       - scripts/**
-      - .github/workflows/release.yml
+      - .github/workflows/release*.yml
   workflow_dispatch:
+    inputs:
+      dev_platform:
+        description: 'Optional build-only cache warmup on dev. Publications always build all platforms.'
+        type: choice
+        options: [all, linux, windows, macos, linux-windows]
+        default: all
+      dev_macos:
+        description: 'Apple Silicon runner for dev builds'
+        type: choice
+        options: [macos-15, macos-26]
+        default: macos-15
+      dev_tag:
+        description: 'Publish from dev only (e.g. v0.1.37-dev.3). Leave empty to build only.'
+        required: false
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ github.ref == 'refs/heads/dev' && !inputs.dev_tag && inputs.dev_platform || 'all' }}
   cancel-in-progress: false
 
-env:
-  CARGO_BUILD_JOBS: 2
-  CARGO_TERM_COLOR: always
-  SCCACHE_VERSION: v0.21.0
-
 jobs:
+  platforms:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        env:
+          PLATFORMS: ${{ github.ref == 'refs/heads/dev' && !inputs.dev_tag && inputs.dev_platform || 'all' }}
+          MACOS: ${{ github.ref == 'refs/heads/dev' && inputs.dev_macos == 'macos-15' && 'macos-15' || 'macos-26' }}
+        shell: python
+        run: |
+          import json, os
+          platforms = {
+              "windows": dict(os="windows-latest", target="x86_64-pc-windows-msvc", binary="brazap.exe", asset="brazap-windows-x86_64.exe"),
+              "linux": dict(os="ubuntu-24.04", target="x86_64-unknown-linux-gnu", binary="brazap", asset="brazap-linux-x86_64"),
+              "macos": dict(os=os.environ["MACOS"], target="aarch64-apple-darwin", binary="brazap", asset="brazap-macos-aarch64", arch="aarch64"),
+          }
+          selection = os.environ["PLATFORMS"]
+          jobs = list(platforms.values()) if selection == "all" else [platforms[key] for key in selection.split("-")]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print("matrix=" + json.dumps({"include": jobs}), file=output)
+
   build:
+    needs: platforms
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            binary: brazap.exe
-            asset: brazap-windows-x86_64.exe
-          - os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            binary: brazap
-            asset: brazap-linux-x86_64
-          - os: macos-26
-            target: aarch64-apple-darwin
-            binary: brazap
-            asset: brazap-macos-aarch64
-            arch: aarch64
-          - os: macos-26-intel
-            target: x86_64-apple-darwin
-            binary: brazap
-            asset: brazap-macos-x86_64
-            arch: x86_64
-    runs-on: ${{ matrix.os }}
-    # Cold Intel builds can take over an hour before packaging and notarization.
-    timeout-minutes: ${{ matrix.arch && 180 || 60 }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Set up MSVC resource compiler
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
-        with:
-          arch: x64
-      - name: Select the Visual Studio linker
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $linker = Join-Path $env:VCToolsInstallDir 'bin/Hostx64/x64/link.exe'
-          if (-not (Test-Path $linker)) { throw "MSVC linker not found: $linker" }
-          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" >> $env:GITHUB_ENV
-      - name: Install Linux libraries
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y cmake g++ libclang-dev libasound2-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev
-      - name: Install Rust toolchain
-        shell: bash
-        run: |
-          rustup toolchain install 1.99.1 --profile minimal --component rustfmt
-          rustup override set 1.99.1
-          rustup target add '${{ matrix.target }}'
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          key: ${{ matrix.target }}
-          # Compiled artifacts are kept in the compiler cache instead.
-          cache-targets: false
-          cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: Check version and formatting
-        shell: bash
-        env:
-          BUILD_REF: ${{ github.ref_name }}
-          BUILD_REF_TYPE: ${{ github.ref_type }}
-        run: |
-          if [[ "$BUILD_REF_TYPE" == tag ]]; then
-            version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
-            [[ "$BUILD_REF" == "v$version" ]] || { echo 'Tag must match Cargo.toml version'; exit 1; }
-          fi
-          ./scripts/cargo fmt --all -- --check
-      - name: Install sccache
-        id: install-sccache
-        uses: Mozilla-Actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        continue-on-error: true
-        with:
-          version: ${{ env.SCCACHE_VERSION }}
-          disable_annotations: true
-      - name: Restore compiler cache
-        id: compiler-cache
-        if: steps.install-sccache.outcome == 'success'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: sccache-${{ env.SCCACHE_VERSION }}-${{ matrix.os }}-${{ matrix.target }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml', 'patches/**', '.github/workflows/release.yml') }}
-          restore-keys: sccache-${{ env.SCCACHE_VERSION }}-${{ matrix.os }}-${{ matrix.target }}-
-      - name: Build
-        shell: bash
-        env:
-          USE_SCCACHE: ${{ steps.install-sccache.outcome == 'success' }}
-          SCCACHE_DIR: ${{ runner.temp }}/sccache
-          SCCACHE_CACHE_SIZE: 2G
-          SCCACHE_IDLE_TIMEOUT: '0'
-        run: |
-          if [[ "$RUNNER_OS" == macOS ]]; then
-            MACOSX_DEPLOYMENT_TARGET=$(plutil -extract LSMinimumSystemVersion raw assets/macos/Info.plist)
-            export MACOSX_DEPLOYMENT_TARGET
-          fi
-          if [[ "$USE_SCCACHE" == true ]]; then
-            export RUSTC_WRAPPER=sccache
-            export CMAKE_C_COMPILER_LAUNCHER=sccache CMAKE_CXX_COMPILER_LAUNCHER=sccache
-          fi
-          ./scripts/cargo build --locked --release --features memory-profiling --target '${{ matrix.target }}'
-      - name: Show compiler cache stats and flush writes
-        if: ${{ !cancelled() && steps.install-sccache.outcome == 'success' }}
-        continue-on-error: true
-        shell: bash
-        run: sccache --stop-server
-      - name: Save compiler cache
-        if: github.ref == 'refs/heads/main' && steps.install-sccache.outcome == 'success' && steps.compiler-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/sccache
-          key: ${{ steps.compiler-cache.outputs.cache-primary-key }}
-      - name: Package binary
-        shell: bash
-        run: |
-          mkdir -p release
-          # Bare executables stay published: releases up to v0.1.21 update from them.
-          cp 'target/${{ matrix.target }}/release/${{ matrix.binary }}' 'release/${{ matrix.asset }}'
-          cp LICENSE THIRD_PARTY_NOTICES.md release/
-      - name: Install Inno Setup
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: choco install innosetup --version 6.7.1 --yes --no-progress --allow-downgrade
-      - name: Package Windows installer
-        if: runner.os == 'Windows'
-        shell: bash
-        run: ./scripts/package-windows 'target/${{ matrix.target }}/release/${{ matrix.binary }}' release
-      - name: Package Linux .deb and AppImage
-        if: runner.os == 'Linux'
-        shell: bash
-        run: ./scripts/package-linux 'target/${{ matrix.target }}/release/${{ matrix.binary }}' release
-      - name: Package macOS app and disk image
-        if: runner.os == 'macOS'
-        shell: bash
-        env:
-          # Signing and notarization are optional and run only when these secrets
-          # exist; otherwise the app is signed ad hoc. Notarize only release tags.
-          APPLE_CERTIFICATE_P12_BASE64: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ github.ref_type == 'tag' && secrets.APPLE_ID || '' }}
-          APPLE_TEAM_ID: ${{ github.ref_type == 'tag' && secrets.APPLE_TEAM_ID || '' }}
-          APPLE_APP_PASSWORD: ${{ github.ref_type == 'tag' && secrets.APPLE_APP_PASSWORD || '' }}
-        run: |
-          binary='target/${{ matrix.target }}/release/${{ matrix.binary }}'
-          [[ "$(lipo -archs "$binary")" == '${{ matrix.arch == 'aarch64' && 'arm64' || matrix.arch }}' ]]
-          build_info=$(xcrun vtool -show-build "$binary")
-          printf '%s\n' "$build_info"
-          minos=$(awk '$1 == "minos" { print $2 }' <<< "$build_info")
-          expected=$(plutil -extract LSMinimumSystemVersion raw assets/macos/Info.plist)
-          if [[ "$minos" != "$expected" && "$minos" != "$expected.0" ]]; then
-            printf 'Expected macOS deployment target %s, got %s\n' "$expected" "$minos" >&2
-            exit 1
-          fi
-          "$binary" --version
-          ./scripts/package-macos "$binary" '${{ matrix.arch }}' release
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: ${{ matrix.asset }}
-          path: release/
-          if-no-files-found: error
-          retention-days: 14
-
-  publish:
-    if: github.ref_type == 'tag'
-    needs: build
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
+      matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}
     permissions:
       contents: write
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
-        with:
-          path: release
-          merge-multiple: true
-      - name: Generate checksums
-        working-directory: release
-        # Covers every executable, installer, package and update archive.
-        run: sha256sum brazap-* > checksums.sha256
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          flags=(--latest)
-          if [[ "$RELEASE_TAG" == *-* ]]; then
-            flags=(--prerelease --latest=false)
-          fi
-          notes=(--generate-notes)
-          if [[ -f "docs/releases/$RELEASE_TAG.md" ]]; then
-            notes=(--notes-file "docs/releases/$RELEASE_TAG.md")
-          fi
-          gh release create "$RELEASE_TAG" release/* --verify-tag "${notes[@]}" --title "Brazap $RELEASE_TAG" "${flags[@]}"
+    uses: ./.github/workflows/release-platform.yml
+    secrets: inherit
+    with:
+      os: ${{ matrix.os }}
+      target: ${{ matrix.target }}
+      binary: ${{ matrix.binary }}
+      asset: ${{ matrix.asset }}
+      arch: ${{ matrix.arch || '' }}
+      dev_tag: ${{ inputs.dev_tag || '' }}

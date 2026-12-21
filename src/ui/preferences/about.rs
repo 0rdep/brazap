@@ -1,8 +1,9 @@
 use super::{BORDER, INK, MINT, MUTED, State, card, label, logo, title};
 use crate::{ui::locale, updates::UpdateChannel};
 use rune::{Color, El, col, el, row, tok::motion};
+use rune_kit::headless::RadioItem;
 
-pub(super) fn view(s: &State) -> El {
+pub(super) fn view(s: &State, width: f32) -> El {
     let version = locale::format(
         "Version {version}",
         &[("version", env!("CARGO_PKG_VERSION").into())],
@@ -34,24 +35,29 @@ pub(super) fn view(s: &State) -> El {
         ),
     );
     let channel = s.preferences.value.update_channel;
-    let stable = channel_option(UpdateChannel::Main, channel);
-    let testing = channel_option(UpdateChannel::Dev, channel);
-    let options = if s.preferences.about_width < locale::scale(480.0) {
-        col().child(stable.w_full()).child(testing.w_full())
+    let channels = [UpdateChannel::Main, UpdateChannel::Dev];
+    let container = if width < locale::scale(480.0) {
+        col()
     } else {
-        row().child(stable).child(testing)
+        row()
     };
+    let options = super::choices("Update channel")
+        .container(container.w_full().gap(8.0))
+        .selected_opt(channels.iter().position(|c| *c == channel))
+        .items(channels.map(|choice| channel_option(choice, channel)))
+        .on_select(move |s: &mut State, index, _| {
+            s.edit_preferences(|settings| settings.update_channel = channels[index])
+        })
+        .build();
     let updates = card(
         col()
             .gap(12.0)
-            .child(title(locale::tr("Update channel"), 17.0))
-            .child(
-                options
-                    .w_full()
-                    .gap(8.0)
-                    .role("radiogroup")
-                    .label(locale::tr("Update channel")),
-            )
+            .child(title(locale::tr("Update channel"), 17.0).wrap())
+            .children(s.config.connect.is_some().then(|| label(locale::format(
+                "Server {version} shares the update channel, privacy, storage, transcription and MCP settings. Appearance, notifications and ringtones stay on this device.",
+                &[("version",s.snapshot.updates.current.clone())]
+            ), 11.0, MUTED).wrap()))
+            .child(options)
             .child(
                 label(update_status(s, channel), 11.0, MUTED)
                     .wrap()
@@ -72,25 +78,28 @@ pub(super) fn view(s: &State) -> El {
     col()
         .key("about-page")
         .w_full()
-        .on_layout(|s: &mut State, bounds| s.preferences.about_width = bounds[2])
         .gap(14.0)
         .child(identity)
-        .child(updates)
-        .child(card(
-            col()
-                .gap(10.0)
-                .child(title(locale::tr("Project and credits"), 15.0))
-                .child(links)
-                .child(
-                    label(
-                        locale::tr(
-                            "MIT · Independent project; not affiliated with WhatsApp or Meta.",
-                        ),
-                        11.0,
-                        MUTED,
-                    )
-                    .wrap(),
-                ),
+        .child(super::target(s, "Update channel", updates))
+        .child(super::target(
+            s,
+            "Project and credits",
+            card(
+                col()
+                    .gap(10.0)
+                    .child(title(locale::tr("Project and credits"), 15.0).wrap())
+                    .child(links)
+                    .child(
+                        label(
+                            locale::tr(
+                                "MIT · Independent project; not affiliated with WhatsApp or Meta.",
+                            ),
+                            11.0,
+                            MUTED,
+                        )
+                        .wrap(),
+                    ),
+            ),
         ))
 }
 
@@ -103,9 +112,9 @@ fn badge(text: String) -> El {
         .border(1.0, BORDER)
 }
 
-fn channel_option(channel: UpdateChannel, current: UpdateChannel) -> El {
+fn channel_option(channel: UpdateChannel, current: UpdateChannel) -> RadioItem {
     let (id, name, description) = match channel {
-        UpdateChannel::Main => ("main", "Stable", "Stable updates. This is the default."),
+        UpdateChannel::Main => ("main", "Stable", "Stable releases only."),
         UpdateChannel::Dev => ("dev", "Testing", "Preview builds may be less stable."),
     };
     let selected = channel == current;
@@ -119,33 +128,13 @@ fn channel_option(channel: UpdateChannel, current: UpdateChannel) -> El {
         } else {
             Color::TRANSPARENT
         }));
-    row()
+    let content = row()
         .key(format!("update-channel-{id}"))
-        .w(locale::scale(210.0))
+        .w_full()
         .shrink()
         .grow(1.0)
         .gap(10.0)
         .center_y()
-        .padding(12.0)
-        .radius(10.0)
-        .fill(if selected {
-            MINT.alpha(0.09)
-        } else {
-            Color::WHITE.alpha(0.025)
-        })
-        .border(1.0, if selected { MINT.alpha(0.32) } else { BORDER })
-        .hover(Color::WHITE.alpha(0.055))
-        .motion(motion::SNAPPY)
-        .cursor(rune::Cursor::Pointer)
-        .role("radio")
-        .label(locale::tr(name))
-        .description(locale::tr(description))
-        .checked(selected)
-        .focusable(true)
-        .focus_ring(1.0, -1.0, MINT)
-        .on_press(move |s: &mut State| {
-            s.edit_preferences(|settings| settings.update_channel = channel)
-        })
         .child(dot)
         .child(
             col()
@@ -160,12 +149,15 @@ fn channel_option(channel: UpdateChannel, current: UpdateChannel) -> El {
                         .child(title(locale::tr(name), 13.0))
                         .child(badge(id.into())),
                 )
-                .child(label(locale::tr(description), 11.0, MUTED).wrap()),
-        )
+                .child(label(locale::tr(description), 12.0, MUTED).wrap()),
+        );
+    RadioItem::new(id, locale::tr(name))
+        .description(locale::tr(description))
+        .visual(super::option_surface(content, selected).py(12.0))
 }
 
 fn update_status(s: &State, channel: UpdateChannel) -> String {
-    let update = &s.snapshot.updates;
+    let update = s.desktop_update.as_ref().unwrap_or(&s.snapshot.updates);
     if update.channel != channel {
         return locale::tr("Checking for updates…");
     }

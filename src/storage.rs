@@ -248,6 +248,7 @@ impl Archive {
                     .map_err(db_error)?;
                 conn.batch_execute(include_str!("../migrations/032_hidden_stickers.sql"))
                     .map_err(db_error)?;
+                conn.batch_execute(include_str!("../migrations/033_delivery.sql")).map_err(db_error)?;
                 crate::transcription::upgrade_schema(conn)
             })
             .await?;
@@ -341,14 +342,29 @@ impl Archive {
     }
 
     pub async fn chats(&self) -> Result<Vec<Chat>> {
+        self.chat_rows(None).await
+    }
+
+    /// Use the same preview, alias merging and visibility rules for a conversation
+    /// search as for the full list. SQLite pushes the JID restriction down to
+    /// the (account, jid) key before fetching each chat's latest message.
+    pub(crate) async fn chat_rows(&self, aliases: Option<String>) -> Result<Vec<Chat>> {
+        const CHATS: &str = include_str!("../queries/chats.sql");
         let account = self.account as i64;
         let chats: Vec<Chat> = self
             .sql()
-            .read(move |conn| {
-                diesel::sql_query(include_str!("../queries/chats.sql"))
+            .read(move |conn| match aliases {
+                Some(jids) => diesel::sql_query(format!(
+                    "SELECT * FROM ({CHATS}) WHERE jid IN (SELECT value FROM json_each(?))"
+                ))
+                .bind::<BigInt, _>(account)
+                .bind::<Text, _>(jids)
+                .load(conn)
+                .map_err(db_error),
+                None => diesel::sql_query(CHATS)
                     .bind::<BigInt, _>(account)
                     .load(conn)
-                    .map_err(db_error)
+                    .map_err(db_error),
             })
             .await?;
         let chats = self
@@ -438,13 +454,17 @@ impl Archive {
 
     /// Whether the chat has a name of its own (not a placeholder or its address).
     pub async fn chat_named(&self, jid: String) -> Result<bool> {
+        Ok(self.chat_name(&jid).await?.is_some())
+    }
+
+    pub(crate) async fn chat_name(&self, jid: &str) -> Result<Option<String>> {
         #[derive(QueryableByName)]
         struct Row {
             #[diesel(sql_type = Text)]
             name: String,
         }
         let account = self.account as i64;
-        let key = jid.clone();
+        let key = jid.to_owned();
         let row: Option<Row> = self
             .sql()
             .read(move |conn| {
@@ -456,7 +476,9 @@ impl Archive {
                     .map_err(db_error)
             })
             .await?;
-        Ok(row.is_some_and(|row| meaningful_name(&jid, &row.name)))
+        Ok(row
+            .map(|row| row.name)
+            .filter(|name| meaningful_name(jid, name)))
     }
 
     /// Names an unnamed chat's existing rows (any of its addresses) without creating one.
@@ -826,9 +848,33 @@ pub fn outgoing(chat: String, id: String, message: &wa::Message) -> StoredMessag
 }
 
 pub(crate) fn message_payload(message: &Message) -> serde_json::Result<String> {
-    let mut value = serde_json::to_value(message)?;
-    value["preview"] = serde_json::Value::String(message.preview());
-    Ok(serde_json::to_string(&value)?)
+    // Compact only the SQLite projection. The wire format and the original
+    // protobuf/envelope are independent. Keep fields used by SQL predicates
+    // (in particular from_me=false) and verify each row with the normal reader.
+    let full = || -> serde_json::Result<serde_json::Value> {
+        let mut value = serde_json::to_value(message)?;
+        value["preview"] = serde_json::Value::String(message.preview());
+        Ok(value)
+    };
+    let mut value = full()?;
+    if let Some(fields) = value.as_object_mut() {
+        fields.retain(|key, v| {
+            !v.is_null()
+                && !match key.as_str() {
+                    "title" | "footer" | "sender_name" | "sender_phone" => v == "",
+                    "actions" | "reactions" | "waveform" => v.as_array().is_some_and(Vec::is_empty),
+                    "forwarded" => v == false,
+                    "sender_photo_version" => v == 0,
+                    _ => false,
+                }
+        });
+    }
+    let compact = serde_json::to_string(&value)?;
+    if serde_json::from_str::<Message>(&compact).is_ok_and(|decoded| &decoded == message) {
+        Ok(compact)
+    } else {
+        serde_json::to_string(&full()?)
+    }
 }
 pub(crate) fn searchable(message: &Message) -> String {
     format!(

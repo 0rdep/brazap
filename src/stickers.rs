@@ -873,7 +873,7 @@ impl Service {
     }
 
     /// The media envelope used by sticker creation and GIF export.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "media")]
     async fn sticker_source(
         &self,
         chat: &str,
@@ -905,7 +905,7 @@ impl Service {
     /// Makes a sticker from a photo, video or GIF and adds it to My stickers. With
     /// `sound`, a video's sound plays with it, as WhatsApp's stickers with sound do.
     /// Returns whether sync to linked devices is pending.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "media")]
     pub async fn create_sticker(
         self: &std::sync::Arc<Self>,
         chat: String,
@@ -973,7 +973,7 @@ impl Service {
     }
 
     /// Writes an animated sticker or a WhatsApp GIF to `path` as a GIF file.
-    #[cfg(feature = "desktop")]
+    #[cfg(feature = "media")]
     pub async fn save_gif(
         &self,
         chat: String,

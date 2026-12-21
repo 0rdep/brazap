@@ -4,10 +4,11 @@ use std::{
     sync::{OnceLock, mpsc},
 };
 
+use crate::settings::NotificationTone as Tone;
 use anyhow::{Context, Result};
 use windows::{
     Data::Xml::Dom::XmlDocument,
-    UI::Notifications::{ToastNotification, ToastNotificationManager},
+    UI::Notifications::{NotificationSetting, ToastNotification, ToastNotificationManager},
     Win32::{
         Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, PROPERTYKEY, WPARAM},
         Graphics::Gdi::{CreateBitmap, DeleteObject},
@@ -62,7 +63,17 @@ const ACTIVATOR_KEY: PROPERTYKEY = PROPERTYKEY {
 };
 // Protocol-only activation uses a stub identity to retain toasts in Action Center.
 const ACTIVATOR: GUID = GUID::from_u128(0xc50284da_78b7_45b0_a68d_c89fc01edc21);
-static NOTIFIER: OnceLock<mpsc::SyncSender<(String, String, String, bool)>> = OnceLock::new();
+enum Toast {
+    Show {
+        title: String,
+        preview: String,
+        chat: String,
+        sound: Option<Tone>,
+        call_id: Option<String>,
+    },
+    DismissCall(String),
+}
+static NOTIFIER: OnceLock<mpsc::SyncSender<Toast>> = OnceLock::new();
 
 fn wide(value: impl AsRef<std::ffi::OsStr>) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
@@ -77,7 +88,7 @@ pub fn initialize(config: &crate::config::Config) {
         }
     }
     NOTIFIER.get_or_init(|| {
-        let (sender, receiver) = mpsc::sync_channel::<(String, String, String, bool)>(32);
+        let (sender, receiver) = mpsc::sync_channel(32);
         let config = config.clone();
         std::thread::spawn(move || {
             procwatch::alloc::tag_thread("Windows notifications");
@@ -89,9 +100,25 @@ pub fn initialize(config: &crate::config::Config) {
                 log::warn!("Windows notification runtime failed: {error}");
                 return;
             }
-            for (title, preview, chat, sound) in receiver {
-                if let Err(error) = show(&config, &title, &preview, &chat, sound) {
-                    log::warn!("Could not show Windows notification: {error:#}");
+            for event in receiver {
+                let result = match event {
+                    Toast::Show {
+                        title,
+                        preview,
+                        chat,
+                        sound,
+                        call_id,
+                    } => crate::desktop_notifications::deliver(
+                        sound,
+                        call_id,
+                        |system_sound, call| {
+                            show(&config, &title, &preview, &chat, system_sound, call)
+                        },
+                    ),
+                    Toast::DismissCall(id) => dismiss(&config, &id),
+                };
+                if let Err(error) = result {
+                    log::warn!("Windows notification failed: {error:#}");
                 }
             }
             unsafe {
@@ -117,9 +144,29 @@ pub fn is_foreground(pid: u32) -> bool {
     }
 }
 
-pub fn notify(title: String, preview: String, chat: String, sound: bool) {
+pub(crate) fn notify(
+    title: String,
+    preview: String,
+    chat: String,
+    sound: Option<Tone>,
+    call_id: Option<String>,
+) {
+    send(Toast::Show {
+        title,
+        preview,
+        chat,
+        sound,
+        call_id,
+    });
+}
+
+pub(crate) fn dismiss_call(id: &str) {
+    send(Toast::DismissCall(id.to_owned()));
+}
+
+fn send(event: Toast) {
     if let Some(sender) = NOTIFIER.get() {
-        if let Err(error) = sender.try_send((title, preview, chat, sound)) {
+        if let Err(error) = sender.try_send(event) {
             log::warn!("Windows notification queue unavailable: {error}");
         }
     } else {
@@ -377,6 +424,12 @@ fn registry_value(path: &str, name: &str, value: &str) -> Result<()> {
 
 fn register(config: &crate::config::Config) -> Result<()> {
     let exe = std::env::current_exe()?;
+    // Shortcuts and protocol activations always start at the base profile.
+    // A remote client data directory is already nested under clients/<hash>.
+    let profile = config
+        .desktop_route
+        .parent()
+        .context("Missing desktop profile")?;
     let icon = config.data_dir.join("notification-logo.png");
     let bytes = include_bytes!(concat!(env!("OUT_DIR"), "/notification-logo.png"));
     if std::fs::read(&icon).ok().as_deref() != Some(bytes) {
@@ -399,12 +452,12 @@ fn register(config: &crate::config::Config) -> Result<()> {
         &format!(
             "\"{}\" --open-chat \"%1\" --data-dir \"{}\"",
             exe.display(),
-            config.data_dir.display()
+            profile.display()
         ),
     )?;
     // Demo profiles never claim WhatsApp links; they belong to the real profile.
     if !config.demo
-        && let Err(error) = register_whatsapp_links(&exe, config)
+        && let Err(error) = register_whatsapp_links(&exe, profile)
     {
         log::warn!("Could not register WhatsApp links: {error:#}");
     }
@@ -425,7 +478,7 @@ fn register(config: &crate::config::Config) -> Result<()> {
             link.SetIconLocation(PCWSTR(wide(&exe).as_ptr()), 0)?;
             link.SetArguments(&HSTRING::from(format!(
                 "--data-dir \"{}\"",
-                config.data_dir.display()
+                profile.display()
             )))?;
             let properties: IPropertyStore = link.cast()?;
             properties.SetValue(&APP_ID_KEY, &PROPVARIANT::from(app_id(config)))?;
@@ -444,11 +497,11 @@ fn register(config: &crate::config::Config) -> Result<()> {
 /// Handles `whatsapp://send?phone=…` links, which `wa.me` pages also open. The scheme key
 /// makes Brazap the handler when no app was chosen, and the capabilities list Brazap in
 /// Settings → Apps → Default apps, where Windows keeps the user's own choice of app.
-fn register_whatsapp_links(exe: &Path, config: &crate::config::Config) -> Result<()> {
+fn register_whatsapp_links(exe: &Path, profile: &Path) -> Result<()> {
     let command = format!(
         "\"{}\" --open-chat \"%1\" --data-dir \"{}\"",
         exe.display(),
-        config.data_dir.display()
+        profile.display()
     );
     let icon = format!("\"{}\",0", exe.display());
     for class in [
@@ -487,30 +540,65 @@ fn xml(value: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+fn tag(id: &str) -> HSTRING {
+    HSTRING::from(&blake3::hash(id.as_bytes()).to_hex()[..16])
+}
+
+fn dismiss(config: &crate::config::Config, id: &str) -> Result<()> {
+    ToastNotificationManager::History()?.RemoveGroupedTagWithId(
+        &tag(id),
+        &HSTRING::from("calls"),
+        &HSTRING::from(app_id(config)),
+    )?;
+    Ok(())
+}
+
 fn show(
     config: &crate::config::Config,
     title: &str,
     preview: &str,
     chat: &str,
-    sound: bool,
+    system_sound: bool,
+    call_id: Option<&str>,
 ) -> Result<()> {
+    let notifier =
+        ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id(config)))?;
+    anyhow::ensure!(
+        notifier.Setting()? == NotificationSetting::Enabled,
+        "Windows notifications disabled"
+    );
     let image = config.data_dir.join("notification-logo.png");
     let document = XmlDocument::new()?;
+    let launch = if chat.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#" activationType="protocol" launch="{}://chat/{}""#,
+            protocol(config),
+            xml(chat)
+        )
+    };
+    let audio = if system_sound {
+        r#"<audio src="ms-winsoundevent:Notification.IM"/>"#
+    } else {
+        r#"<audio silent="true"/>"#
+    };
     document.LoadXml(&HSTRING::from(format!(
-        "<toast activationType=\"protocol\" launch=\"{}://chat/{}\"><visual><binding template=\"ToastGeneric\"><image placement=\"appLogoOverride\" hint-crop=\"circle\" src=\"{}\"/><text>{}</text><text>{}</text></binding></visual>{}</toast>",
-        protocol(config), xml(chat), xml(&image.to_string_lossy()), xml(title), xml(preview), if sound { "<audio src=\"ms-winsoundevent:Notification.IM\"/>" } else { "<audio silent=\"true\"/>" }
+        r#"<toast{launch}><visual><binding template="ToastGeneric"><image placement="appLogoOverride" hint-crop="circle" src="{}"/><text>{}</text><text>{}</text></binding></visual>{audio}</toast>"#,
+        xml(&image.to_string_lossy()), xml(title), xml(preview),
     )))?;
     let notification = ToastNotification::CreateToastNotification(&document)?;
-    notification.SetTag(&HSTRING::from(
-        &blake3::hash(chat.as_bytes()).to_hex()[..16],
-    ))?;
-    notification.SetGroup(&HSTRING::from("messages"))?;
+    // Keep one notification per conversation, separate from dismissible calls.
+    notification.SetTag(&tag(call_id.unwrap_or(chat)))?;
+    notification.SetGroup(&HSTRING::from(if call_id.is_some() {
+        "calls"
+    } else {
+        "messages"
+    }))?;
     if preview == "Notifications are ready. Click to open your chat." {
         notification.SetTag(&HSTRING::from("local-preview"))?;
     }
-    // Keep one current notification per conversation instead of stacking a burst.
-    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app_id(config)))?
-        .Show(&notification)?;
+    notifier.Show(&notification)?;
     Ok(())
 }
 
@@ -526,6 +614,7 @@ pub fn preview(config: &crate::config::Config, chat: &str) -> Result<()> {
         "Notifications are ready. Click to open your chat.",
         chat,
         true,
+        None,
     );
     if result.is_ok() {
         std::thread::sleep(std::time::Duration::from_millis(500));

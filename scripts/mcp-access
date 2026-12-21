@@ -1,0 +1,301 @@
+#!/usr/bin/env python3
+"""Configure the OAuth origin of the Brazap systemd user service."""
+import argparse
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import time
+import sys
+import tempfile
+from urllib.parse import urlsplit
+
+UNIT = "brazap-server.service"
+DIRECTORY = Path(os.getenv("XDG_CONFIG_HOME") or Path.home() / ".config") / "systemd/user" / (UNIT + ".d")
+FILE = DIRECTORY / "90-mcp-access.conf"
+HEADER = "# Managed by scripts/mcp-access"
+PORT = 9443
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True, stdin=subprocess.DEVNULL, timeout=120).strip()
+
+
+def restart():
+    run("systemctl", "--user", "daemon-reload")
+    run("systemctl", "--user", "restart", UNIT)
+    run("systemctl", "--user", "is-active", "--quiet", UNIT)
+
+
+def check_service(origin):
+    pid = run("systemctl", "--user", "show", UNIT, "-p", "MainPID", "--value")
+    process = Path("/proc") / pid
+    if b"--server" not in (process / "cmdline").read_bytes().split(b"\0"):
+        raise ValueError("Start brazap-server in --server mode first")
+    env = (process / "environ").read_bytes().split(b"\0")
+    settings = dict(item.split(b"=", 1) for item in env if item.startswith(b"BRAZAP_MCP_"))
+    if settings.get(b"BRAZAP_MCP_PORT", b"3789") != b"3789":
+        raise ValueError("This helper requires the default MCP port 3789")
+    if settings.get(b"BRAZAP_MCP_ORIGIN", b"").decode() != (origin or ""):
+        raise ValueError("Check conflicting BRAZAP_MCP_ORIGIN overrides in the unit")
+    return process
+
+
+def verify_listener(process, port):
+    # Confirm ownership before directing other devices to a loopback port.
+    sockets = {os.readlink(fd) for fd in (process / "fd").iterdir() if fd.is_symlink()}
+    for line in (process / "net/tcp").read_text().splitlines()[1:]:
+        fields = line.split()
+        if (fields[1] == f"0100007F:{port:04X}" and fields[3] == "0A"
+                and f"socket:[{fields[9]}]" in sockets):
+            return
+    raise ValueError(f"Brazap is not listening on 127.0.0.1:{port}")
+
+
+def write_config(content):
+    if content is None:
+        FILE.unlink(missing_ok=True)
+        return
+    with tempfile.NamedTemporaryFile(mode="w", dir=DIRECTORY, delete=False) as tmp:
+        tmp.write(content)
+    os.replace(tmp.name, FILE)
+
+
+def https_origin(value):
+    url = urlsplit(value)
+    if (url.scheme != "https" or not re.fullmatch(r"[a-zA-Z0-9.-]+(:[0-9]+)?", url.netloc)
+            or url.port == 0 or url.path not in ("", "/") or url.query or url.fragment):
+        raise ValueError("Use https://HOST[:PORT] without a path")
+    return "https://" + url.hostname + (f":{url.port}" if url.port not in (None, 443) else "")
+
+
+def configure(mode, address):
+    previous = FILE.read_text() if FILE.exists() else None
+    if previous and not previous.startswith(HEADER + " "):
+        raise ValueError(f"Existing unmanaged file: {FILE}")
+    old_tail = bool(previous and previous.startswith(HEADER + " tailscale\n"))
+    origin = https_origin(address) if address else None
+    target = "http://127.0.0.1:3789"
+    proxy_active = False
+    if mode == "tailscale" or old_tail:
+        dns = json.loads(run("tailscale", "status", "--json"))["Self"]["DNSName"].rstrip(".")
+        host = f"{dns}:{PORT}"
+        status = json.loads(run("tailscale", "serve", "status", "--json")) or {}
+        proxy_active = str(PORT) in status.get("TCP", {})
+        if proxy_active:
+            handlers = status.get("Web", {}).get(host, {}).get("Handlers")
+            if (not old_tail or handlers != {"/": {"Proxy": target}}
+                    or status.get("AllowFunnel", {}).get(host)):
+                raise ValueError(f"Tailscale port {PORT} is already in use or has changed")
+        if mode == "tailscale":
+            origin = https_origin("https://" + host)
+    directive = "Environment=BRAZAP_MCP_ORIGIN=" + origin if origin else "UnsetEnvironment=BRAZAP_MCP_ORIGIN"
+    content = f"{HEADER} {mode}\n[Service]\n{directive}\n"
+    changed = previous != content
+    serve = ["tailscale", "serve", "--bg", f"--https={PORT}"]
+    remove = proxy_active and mode != "tailscale"
+    if remove:
+        run(*serve, "off")
+    try:
+        if changed:
+            write_config(content)
+            restart()
+        process = check_service(origin)
+        if mode == "tailscale" and not proxy_active:
+            verify_listener(process, 3789)
+            run(*serve, target)
+    except (Exception, KeyboardInterrupt):
+        if changed:
+            write_config(previous)
+            restart()
+        if remove:
+            run(*serve, target)
+        raise
+    print((origin or target) + "/mcp")
+
+
+def tailscale_host():
+    if not shutil.which("tailscale"):
+        return None
+    try:
+        state = json.loads(run("tailscale", "status", "--json"))
+        dns = state["Self"]["DNSName"].rstrip(".")
+        if state["BackendState"] == "Running" and dns in (state.get("CertDomains") or []):
+            return dns
+    except (KeyError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def route_needed(host, port, target):
+    status = json.loads(run("tailscale", "serve", "status", "--json")) or {}
+    name = f"{host}:{port}"
+    if status.get("AllowFunnel", {}).get(name):
+        raise ValueError(f"Funnel enabled on {name}")
+    if str(port) not in status.get("TCP", {}):
+        return True
+    handlers = status.get("Web", {}).get(name, {}).get("Handlers")
+    if handlers != {"/": {"Proxy": target}}:
+        raise ValueError(f"Tailscale port {port} is already in use")
+    return False
+
+
+def install(binary, template, argv):
+    parser = argparse.ArgumentParser(prog="brazap --install-service")
+    modes = ["auto", "ssh", "tailscale", "lan", "public"]
+    parser.add_argument("--access", choices=modes)
+    parser.add_argument("--origin", help="HTTPS proxy origin for lan or public")
+    parser.add_argument("--mcp", action="store_true", help="Force MCP on in the service")
+    parser.add_argument("--headless", action="store_true", help="No prompts, emit JSON")
+    parser.add_argument("--dry-run", action="store_true", help="Inspect without installing")
+    args = parser.parse_args(argv)
+    if not (args.headless or args.dry_run or sys.stdin.isatty()):
+        parser.error("Use --headless for unattended installation")
+    if args.headless and not args.access and not args.dry_run:
+        parser.error("Select --access ssh, auto, tailscale, lan or public")
+    if os.environ.get("BRAZAP_DATA_DIR"):
+        parser.error("Custom BRAZAP_DATA_DIR requires a matching manual unit. See docs/SYSTEMD.md")
+    if os.getuid() == 0:
+        parser.error("Run as the unprivileged service user")
+    dns = tailscale_host()
+    suggested = "tailscale" if dns else "ssh"
+    interactive = not args.headless and not args.dry_run
+    access = args.access
+    if interactive:
+        print("Tailscale HTTPS:", dns or "unavailable")
+        print("SSH uses a tunnel. LAN and public access require a configured HTTPS proxy.")
+        if not access:
+            access = input(f"Access (ssh/tailscale/lan/public) [{suggested}]: ").strip()
+            if access and access not in modes:
+                parser.error("Unknown access mode")
+        if not args.mcp:
+            args.mcp = input("Force MCP on for agents? [y/N] ").lower() == "y"
+    if not access or access == "auto":
+        access = suggested
+    if access == "tailscale" and not dns:
+        parser.error("Tailscale requires a running node, MagicDNS and HTTPS certificates")
+    if access in ("lan", "public"):
+        if interactive and not args.origin:
+            args.origin = input("HTTPS origin of your configured reverse proxy: ")
+        if not args.origin:
+            parser.error("Provide --origin https://HOST[:PORT]")
+        origin = https_origin(args.origin)
+    else:
+        if args.origin:
+            parser.error("--origin requires lan or public")
+        origin = f"https://{dns}:8443" if access == "tailscale" else None
+    mcp_origin = f"https://{dns}:{PORT}" if access == "tailscale" else origin
+    unit = DIRECTORY.parent / UNIT
+    if not re.fullmatch(r"/[A-Za-z0-9_./+@-]+", binary) or binary.startswith("/tmp/.mount_"):
+        parser.error("Install the binary in a stable absolute path without spaces or special characters")
+    command = binary + " --server" + (" --sync-port 3790" if origin else "")
+    content = template.replace("/usr/local/bin/brazap --server", command)
+    if args.mcp:
+        content = content.replace("[Service]", "[Service]\nEnvironment=BRAZAP_MCP=1")
+        if mcp_origin:
+            content = content.replace("[Service]", "[Service]\nEnvironment=BRAZAP_MCP_ORIGIN=" + mcp_origin)
+    current = run("systemctl", "--user", "show", UNIT, "-p", "FragmentPath", "--value")
+    existing = bool(current or unit.exists())
+    conflicts = []
+    if existing and (not unit.exists() or unit.read_text() != content or current and Path(current) != unit):
+        conflicts.append("Existing service differs. Preserve it and follow docs/SYSTEMD.md")
+    if list(DIRECTORY.glob("*.conf")) or run("systemctl", "--user", "show", UNIT, "-p", "DropInPaths", "--value"):
+        conflicts.append("Existing systemd overrides need manual review")
+    routes = []
+    if access == "tailscale":
+        for port, local in [(8443, 3790)] + ([(PORT, 3789)] if args.mcp else []):
+            target = f"http://127.0.0.1:{local}"
+            if route_needed(dns, port, target):
+                routes.append((port, target))
+    active = run("systemctl", "--user", "show", UNIT, "-p", "ActiveState", "--value") == "active"
+    if not active:
+        for port in ([3790] if origin else []) + ([3789] if args.mcp else []):
+            with socket.socket() as sock:
+                try:
+                    sock.bind(("127.0.0.1", port))
+                except OSError:
+                    conflicts.append(f"Local port {port} unavailable")
+    linger = run("loginctl", "show-user", str(os.getuid()), "-p", "Linger", "--value") == "yes"
+    result = dict(access=access, tailscale=dns, executable=binary, linger=linger,
+                  sync="wss://" + origin[8:] if origin else "ssh",
+                  mcp=(mcp_origin or "http://127.0.0.1:3789") + "/mcp" if args.mcp else None,
+                  conflicts=conflicts, dry_run=args.dry_run)
+    if args.dry_run or interactive or conflicts:
+        print(json.dumps(result, indent=None if args.headless else 2))
+    if args.dry_run:
+        return
+    if conflicts:
+        raise ValueError("Installation blocked by existing configuration")
+    if interactive and input("Enable the user service with these settings? [y/N] ").lower() != "y":
+        return
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    with (unit.parent / ".brazap-install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        added = []
+        enabled = existing and run("systemctl", "--user", "show", UNIT, "-p", "UnitFileState", "--value") == "enabled"
+        if not existing:
+            with unit.open("x") as stream:
+                stream.write(content)
+        try:
+            run("systemctl", "--user", "daemon-reload")
+            run("systemctl", "--user", "enable", "--now", UNIT)
+            for attempt in range(60):
+                try:
+                    process = check_service(mcp_origin if args.mcp else None)
+                    if origin:
+                        verify_listener(process, 3790)
+                    if args.mcp:
+                        verify_listener(process, 3789)
+                    run(binary, "--devices")
+                    break
+                except (OSError, ValueError, subprocess.CalledProcessError):
+                    if attempt == 59:
+                        raise
+                    time.sleep(0.5)
+            for port, target in routes:
+                if route_needed(dns, port, target):
+                    run("tailscale", "serve", "--bg", f"--https={port}", target)
+                    added.append(port)
+        except (Exception, KeyboardInterrupt):
+            for port in reversed(added):
+                run("tailscale", "serve", f"--https={port}", "off")
+            if not active:
+                run("systemctl", "--user", "stop", UNIT)
+            if not enabled:
+                run("systemctl", "--user", "disable", UNIT)
+            if not existing:
+                unit.unlink()
+                run("systemctl", "--user", "daemon-reload")
+            raise
+    result["installed"] = True
+    print(json.dumps(result))
+    if interactive:
+        if not linger:
+            print("For startup at boot, enable linger with loginctl enable-linger", os.getuid())
+        print("Run", binary, "--invite and enter the invitation on your desktop.")
+
+
+if sys.argv[0] == "-c" and sys.argv[1:2] == ["install"]:
+    try:
+        install(sys.argv[2], sys.argv[3], sys.argv[4:])
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError, EOFError) as error:
+        sys.exit(str(error))
+    sys.exit(0)
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("mode", choices=["local", "tailscale", "lan", "public"])
+parser.add_argument("origin", nargs="?", help="HTTPS origin of your LAN or public reverse proxy")
+args = parser.parse_args()
+if (args.mode in ("lan", "public")) != bool(args.origin):
+    parser.error("Only lan and public require an HTTPS origin")
+try:
+    DIRECTORY.mkdir(parents=True, exist_ok=True)
+    with (DIRECTORY / ".mcp-access.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        configure(args.mode, args.origin)
+except (ValueError, KeyError, OSError, subprocess.CalledProcessError) as error:
+    sys.exit(str(error))

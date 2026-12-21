@@ -657,6 +657,12 @@ pub struct SearchResults {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snapshot {
     #[serde(default)]
+    pub(crate) device_requests: Vec<crate::ipc::devices::Request>,
+    #[serde(skip)]
+    pub offline: bool,
+    #[serde(default)]
+    pub delivery_scope: Option<String>,
+    #[serde(default)]
     pub statuses: Vec<StatusUpdate>,
     #[serde(default)]
     pub updates: crate::updates::UpdateState,
@@ -666,6 +672,9 @@ pub struct Snapshot {
     pub chats: Vec<Chat>,
     pub messages: Vec<Message>,
     pub selected_chat: Option<String>,
+    /// Revisions are process-local; an SSH desktop can outlive the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_instance: Option<String>,
     pub revision: u64,
     #[serde(default)]
     pub calls: Vec<Call>,

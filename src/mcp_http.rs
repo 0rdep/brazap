@@ -78,7 +78,7 @@ static MANAGER: OnceLock<Arc<Manager>> = OnceLock::new();
 /// listener: it binds only while MCP is enabled and closes the listener when
 /// MCP is switched off. Spawn it once for the process that owns the service.
 pub async fn serve(service: Arc<Service>, data_dir: PathBuf) -> Result<()> {
-    let port = DEFAULT_PORT;
+    let port = service.config.mcp_port;
     let manager = match MANAGER.get() {
         Some(existing) => {
             ensure!(
@@ -183,6 +183,13 @@ pub async fn clients_snapshot() -> Result<Value> {
         value["listener_error"] = json!(error);
     }
     Ok(value)
+}
+
+pub(crate) async fn pending_approval() -> bool {
+    match MANAGER.get() {
+        Some(manager) => !manager.state.lock().await.pending.is_empty(),
+        None => false,
+    }
 }
 
 /// Approve or deny a pending authorization request. `write` only has an effect
@@ -486,7 +493,7 @@ struct SessionInner {
 
 impl Manager {
     async fn new(service: Arc<Service>, data_dir: PathBuf, port: u16) -> Result<Self> {
-        let base_url = format!("http://127.0.0.1:{port}");
+        let base_url = service.config.mcp_base();
         migrate(&service).await?;
         let (clients, access, refresh) = load_persisted(&service).await?;
         Ok(Self {
@@ -1428,7 +1435,15 @@ async fn authorize_inner(manager: &Arc<Manager>, params: HashMap<String, String>
     let pending = Pending {
         id: id.clone(),
         client_id: client.id.clone(),
-        name: client.name.clone(),
+        name: if manager.service.config.mcp_origin.is_some() {
+            format!(
+                "{} · {}",
+                &blake3::hash(id.as_bytes()).to_hex()[..8],
+                client.name
+            )
+        } else {
+            client.name.clone()
+        },
         redirect_uri: redirect_uri.clone(),
         challenge: challenge.clone(),
         state: state.clone(),
@@ -1490,7 +1505,16 @@ async fn authorize_inner(manager: &Arc<Manager>, params: HashMap<String, String>
         .appearance
         .language
         .clone();
-    html_response(approval::page(&language, &id, &client.name, requested))
+    let name = if manager.service.config.mcp_origin.is_some() {
+        format!(
+            "{} · {}",
+            &blake3::hash(id.as_bytes()).to_hex()[..8],
+            client.name
+        )
+    } else {
+        client.name
+    };
+    html_response(approval::page(&language, &id, &name, requested))
 }
 
 async fn authorize_status(
@@ -2123,7 +2147,16 @@ async fn guard(
     headers: &HeaderMap,
     cors: bool,
 ) -> Result<Option<String>, Response> {
-    if !host_allowed(headers, manager.port) {
+    // Never derive an OAuth issuer from Host or forwarded headers.
+    let public = manager.base_url.strip_prefix("https://");
+    let valid_host = match public {
+        Some(expected) => headers
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|h| h.eq_ignore_ascii_case(expected)),
+        None => host_allowed(headers, manager.port),
+    };
+    if !valid_host || headers.get_all(header::HOST).iter().count() != 1 {
         return Err(text_response(
             StatusCode::MISDIRECTED_REQUEST,
             "Invalid Host for the local Brazap MCP server",
@@ -2134,7 +2167,13 @@ async fn guard(
         .and_then(|value| value.to_str().ok())
     {
         None => None,
-        Some(origin) if origin_allowed(origin) => Some(origin.to_owned()),
+        Some(origin)
+            if origin == manager.base_url
+                || (public.is_none() && origin_allowed(origin))
+                || (public.is_some() && explicitly_allowed(origin)) =>
+        {
+            Some(origin.to_owned())
+        }
         Some(_) => {
             return Err(text_response(
                 StatusCode::FORBIDDEN,
@@ -2179,8 +2218,8 @@ fn host_allowed(headers: &HeaderMap, port: u16) -> bool {
         || host == "[::1]"
 }
 
-fn origin_allowed(origin: &str) -> bool {
-    if std::env::var("BRAZAP_MCP_ALLOWED_ORIGINS")
+fn explicitly_allowed(origin: &str) -> bool {
+    std::env::var("BRAZAP_MCP_ALLOWED_ORIGINS")
         .ok()
         .is_some_and(|allowed| {
             allowed
@@ -2188,7 +2227,10 @@ fn origin_allowed(origin: &str) -> bool {
                 .map(str::trim)
                 .any(|allowed| allowed == origin)
         })
-    {
+}
+
+fn origin_allowed(origin: &str) -> bool {
+    if explicitly_allowed(origin) {
         return true;
     }
     if origin == "null" || origin.contains('@') {
@@ -2801,15 +2843,17 @@ async fn load_persisted(
         );
     }
     let clients = approved;
+    let resource = format!("{}/mcp", service.config.mcp_base());
     let tokens = service
         .archive
         .sql()
         .read(move |connection| {
             diesel::sql_query(
                 "SELECT token_hash,kind,client_id,scopes,grant_id,expires_at,revoked_at \
-                 FROM brazap_mcp_tokens WHERE revoked_at IS NULL AND expires_at > ?",
+                 FROM brazap_mcp_tokens WHERE revoked_at IS NULL AND expires_at > ? AND resource = ?",
             )
             .bind::<BigInt, _>(now)
+            .bind::<Text,_>(resource)
             .load::<TokenRow>(connection)
             .map_err(db_error)
         })

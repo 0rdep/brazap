@@ -278,9 +278,9 @@ pub(super) const RETRANSCRIBE: Icon = Icon {
     body: r#"<path d="M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16m0 4v-4h-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// "Transcribe again" on a finished transcript, when enabled in Settings.
+/// A single manual redo stays available when automatic transcription is off.
 fn retranscribe(s: &State, message: &Message) -> Option<El> {
-    if !s.snapshot.settings.transcription.retranscribe {
+    if s.snapshot.transcription.status == "unsupported" {
         return None;
     }
     let target = (message.sender.clone(), message.id.clone());
@@ -292,20 +292,22 @@ fn retranscribe(s: &State, message: &Message) -> Option<El> {
             .hover(Color::WHITE.alpha(0.1))
             .role("button")
             .label(super::locale::tr("Transcribe again"))
-            .help(super::locale::tr(
-                "Transcribe this voice message again with the selected model",
-            ))
+            .help(super::locale::tr("Transcribe this voice message again"))
             .on_press(move |s: &mut State| s.request_transcripts(vec![target.clone()], true))
             .child(icon(&RETRANSCRIBE, 12.0).color(MINT)),
     )
 }
 
 /// Which model produced a transcript, for its caption's tooltip.
-fn produced_by(transcript: &crate::transcription::Transcript) -> Option<String> {
-    let model = crate::transcription::SpeechModel::by_name(&transcript.model)?;
+fn produced_by(s: &State, transcript: &crate::transcription::Transcript) -> Option<String> {
+    let model = crate::transcription::SpeechModel::transcript_title(&transcript.model)?;
     Some(super::locale::format(
-        "Transcribed on this computer with {model}",
-        &[("model", model.title.to_owned())],
+        if s.config.connect.is_some() {
+            "Transcribed on the server with {model}"
+        } else {
+            "Transcribed on this computer with {model}"
+        },
+        &[("model", model.to_owned())],
     ))
 }
 
@@ -322,7 +324,8 @@ fn transcript(s: &State, message: &Message, width: f32) -> Option<El> {
         .iter()
         .any(|(sender, id)| *sender == message.sender && *id == message.id);
     let engine = &s.snapshot.transcription;
-    let enabled = s.snapshot.settings.transcription.enabled && engine.status != "unsupported";
+    let enabled =
+        (s.snapshot.settings.transcription.enabled || requested) && engine.status != "unsupported";
     let unfinished = current.is_some_and(|t| !t.finished() && t.error.is_none());
     if unfinished && !enabled {
         return None;
@@ -369,7 +372,10 @@ fn transcript(s: &State, message: &Message, width: f32) -> Option<El> {
                     .label(super::locale::tr("Try again"))
                     .help(super::locale::tr("Transcribe this voice message again"))
                     .on_press(move |s: &mut State| {
-                        s.request_transcripts(vec![target.clone()], false)
+                        s.request_transcripts(
+                            vec![target.clone()],
+                            !s.snapshot.settings.transcription.enabled,
+                        )
                     })
                     .child(label(super::locale::tr("Try again"), 10.0, MINT)),
             )
@@ -379,7 +385,7 @@ fn transcript(s: &State, message: &Message, width: f32) -> Option<El> {
             .center_y()
             .max_w(width)
             .child(note(super::locale::tr("No speech detected")).shrink());
-        if let Some(help) = produced_by(t) {
+        if let Some(help) = produced_by(s, t) {
             line = line.help(help);
         }
         if let Some(button) = retranscribe(s, message) {
@@ -404,7 +410,7 @@ fn transcript(s: &State, message: &Message, width: f32) -> Option<El> {
             .center_y()
             .child(icon(&TRANSCRIPT, 12.0).color(MINT.alpha(0.8)))
             .child(label(super::locale::tr("Transcript"), 10.0, MUTED));
-        if let Some(help) = produced_by(t) {
+        if let Some(help) = produced_by(s, t) {
             caption = caption.help(help);
         }
         let mut header = row().gap(8.0).center_y().child(caption);

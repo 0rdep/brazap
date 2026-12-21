@@ -129,7 +129,13 @@ fn group(name: &str, rows: Vec<El>) -> El {
     )
 }
 
-pub(super) fn view(body: El) -> El {
+pub(super) fn view(s: &super::State, body: El) -> El {
+    let shortcut = |name: &str, description: Option<&str>, keys| {
+        super::target(s, name, shortcut(name, description, keys))
+    };
+    let shortcut_stacked = |name: &str, description: &str, keys| {
+        super::target(s, name, shortcut_stacked(name, description, keys))
+    };
     // Keys people read as words translate; the modifiers and arrows beside them
     // stay as the keyboard prints them.
     let click = locale::tr("Click");

@@ -1,12 +1,10 @@
 use std::collections::HashMap;
 
+use super::preferences::{card, search::target};
 use super::{Command, State, view::*};
 use rune::{ClipboardContent, Color, El, ScrollSpec, Transition, col, el, icon, row, tok::motion};
 use rune_kit::{Switch, glyphs};
 use serde_json::{Value, json};
-
-/// The loopback endpoint shared with the service's MCP HTTP listener.
-const ADDRESS: &str = "http://127.0.0.1:3789/mcp";
 
 const DANGER: Color = Color {
     r: 0.95,
@@ -52,10 +50,23 @@ pub(super) struct Panel {
     failures: u32,
     /// Whether the effective `BRAZAP_MCP` override has been read this session.
     status_checked: bool,
+    endpoint: Option<String>,
     pub(super) force: bool,
 }
 
 impl Panel {
+    pub(super) fn refresh_status(&mut self) {
+        self.status_checked = false;
+        self.endpoint = None;
+        self.force = true;
+    }
+
+    fn address(&self) -> String {
+        self.endpoint
+            .clone()
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}/mcp", crate::mcp_http::DEFAULT_PORT))
+    }
+
     pub(super) fn awaiting(&self) -> bool {
         !self.pending.is_empty()
     }
@@ -187,7 +198,9 @@ impl State {
         }
         // While the server is off, only the settings page needs the authorized
         // list, and only to offer revocation.
-        let base = if !enabled {
+        let base = if self.config.connect.is_some() && !page_open && self.mcp.pending.is_empty() {
+            60.0
+        } else if !enabled {
             5.0
         } else if self.window_visible {
             2.0
@@ -220,16 +233,19 @@ impl State {
         match action {
             "status" => match result {
                 Ok(value) => {
+                    self.mcp.endpoint = value["address"].as_str().map(str::to_owned);
                     self.preferences.mcp_override = value["override"].as_bool();
-                    self.mcp.force = true;
                 }
                 Err(error) => {
                     log::debug!("Could not read MCP status: {error}");
-                    // Fall back to the saved choice without blocking the UI.
-                    self.mcp.force = true;
                 }
             },
-            "clients" => self.mcp.receive(result, self.mcp_enabled()),
+            "clients" => {
+                if result.is_ok() && self.config.connect.is_some() && self.mcp.endpoint.is_none() {
+                    self.mcp.status_checked = false;
+                }
+                self.mcp.receive(result, self.mcp_enabled());
+            }
             "decide" | "revoke" => {
                 let busy = self.mcp.busy.take();
                 match result {
@@ -280,14 +296,6 @@ impl State {
 
 fn access(write: bool) -> &'static str {
     if write { "Read and act" } else { "Read only" }
-}
-
-fn card(body: El) -> El {
-    body.w_full()
-        .padding(18.0)
-        .radius(14.0)
-        .fill(Color::WHITE.alpha(0.025))
-        .border(1.0, BORDER)
 }
 
 fn quiet_button(
@@ -341,7 +349,7 @@ fn listener_warning(s: &State) -> Option<El> {
                 label(
                     super::locale::format(
                         "MCP could not listen at {address}. The address or port is unavailable, possibly because another Brazap profile or process is using it. Authorized agents remain listed below and can be revoked.",
-                        &[("address", ADDRESS.to_owned())],
+                        &[("address", s.mcp.address())],
                     ),
                     11.0,
                     MUTED,
@@ -360,21 +368,17 @@ pub(super) fn view(s: &State, mut body: El) -> El {
         .mcp
         .effective(s.preferences.mcp_override);
     body = body
-        .child(title(super::locale::tr("MCP · AI agents"), 22.0))
-        .child(
-            label(
-                super::locale::tr(
-                    "Connect an MCP-compatible agent to your WhatsApp account through Brazap.",
-                ),
-                12.0,
-                MUTED,
-            )
-            .wrap(),
-        )
-        .child(super::preferences::toggle(
-            s,
+        .child(super::preferences::section(
+            "MCP · AI agents",
+            "Connect an MCP-compatible agent to your WhatsApp account through Brazap.",
+        ))
+        .child(super::preferences::toggle(s,
             "Enable MCP server",
-            "Let local AI agents read and send WhatsApp messages through Brazap. Off by default.",
+            if s.config.connect.is_some() {
+                "MCP runs on the remote server. Choose how agents reach it on that server."
+            } else {
+                "Let local AI agents read and send WhatsApp messages through Brazap. Off by default."
+            },
             saved,
             |p| p.mcp.enabled = !p.mcp.enabled,
         ));
@@ -384,31 +388,64 @@ pub(super) fn view(s: &State, mut body: El) -> El {
     {
         body = body.child(label(super::locale::tr("The BRAZAP_MCP environment variable overrides this setting until Brazap restarts without it."), 11.0, MUTED).wrap());
     }
+    if s.config.connect.is_some() {
+        body = body.child(quiet_button("Remote MCP setup guide", INK, false, |s, tx| {
+            if let Err(error) = tx.open_url("https://github.com/0rdep/brazap/blob/main/docs/SERVER.md#3-mcp-on-another-machine") {
+                s.preferences.error = Some(error.to_string());
+            }
+        }));
+    }
     if let Some(warning) = listener_warning(s) {
         body = body.child(warning);
     }
     if !enabled {
         body = body.child(label(super::locale::tr("The MCP server is off. Agents cannot connect and no tools are offered until you turn it on."), 12.0, MUTED).wrap());
+    } else if s.config.connect.is_some() && s.mcp.endpoint.is_none() {
+        body = body.child(
+            label(
+                super::locale::tr("Waiting for the server’s MCP address…"),
+                12.0,
+                MUTED,
+            )
+            .wrap(),
+        );
     } else {
-        let copy = ADDRESS.to_owned();
-        body = body.child(card(col()
+        let copy = s.mcp.address();
+        let public = copy.starts_with("https://");
+        body = body.child(target(s,"Connect your agent",card(col()
             .gap(12.0)
             .child(title(super::locale::tr("Connect your agent"), 15.0))
-            .child(label(super::locale::tr("1. Keep Brazap open and connected to WhatsApp.\n2. Add this MCP address to your agent.\n3. Approve the agent when Brazap asks."), 12.0, MUTED).wrap())
+            .child(label(super::locale::tr(if public {
+                "Connect with OAuth. Approve only requests whose code matches the browser."
+            } else if s.config.connect.is_some() {
+                "This address is local to the server. For another computer, use an SSH tunnel or configure HTTPS on the server."
+            } else {
+                "1. Keep Brazap open and connected to WhatsApp.\n2. Add this MCP address to your agent.\n3. Approve the agent when Brazap asks."
+            }), 12.0, MUTED).wrap())
             .child(
                 row()
                     .w_full()
                     .gap(10.0)
                     .center_y()
-                    .child(label(ADDRESS, 11.0, INK).grow(1.0).wrap().padding(12.0).radius(10.0).fill(Color::BLACK.alpha(0.2)))
+                    .child(label(copy.clone(), 11.0, INK).grow(1.0).wrap().padding(12.0).radius(10.0).fill(Color::BLACK.alpha(0.2)))
                     .child(icon_button(&glyphs::COPY, "Copy MCP address", move |_, tx| {
                         tx.copy_rich(ClipboardContent::new(copy.clone()));
                     })),
             )
-            .child(label(super::locale::tr("Add this address to your agent’s MCP settings. Brazap only accepts connections from this computer."), 11.0, MUTED).wrap())));
+            .child(label(super::locale::tr(if public {
+                "Add this address to your agent’s MCP settings."
+            } else if s.config.connect.is_some() {
+                "Use this address on the server or through an SSH tunnel."
+            } else {
+                "Add this address to your agent’s MCP settings. Brazap only accepts connections from this computer."
+            }), 11.0, MUTED).wrap()))));
     }
     // Authorizations remain revocable while the server is off.
-    body = body.child(title(super::locale::tr("Authorized agents"), 17.0));
+    body = body.child(target(
+        s,
+        "Authorized agents",
+        title(super::locale::tr("Authorized agents"), 17.0),
+    ));
     if s.mcp.clients.is_empty() {
         body = body.child(
             label(
@@ -433,42 +470,115 @@ pub(super) fn view(s: &State, mut body: El) -> El {
     if !enabled {
         return body;
     }
-    body = body
-        .child(label(super::locale::tr("Uses a local HTTP connection and the same session and SQLite archive as the app. No separate WhatsApp pairing is needed. Agents with access can send real messages and save attachments. You can revoke access here at any time."), 12.0, MUTED).wrap())
-        .child(title(super::locale::tr("Available tools"), 17.0));
-    if let Some(tools) = crate::mcp::tools().as_array() {
-        for tool in tools {
-            let name = tool["name"].as_str().unwrap_or_default();
-            let description = tool["description"].as_str().unwrap_or_default();
-            let read_only = tool["annotations"]["readOnlyHint"]
-                .as_bool()
-                .unwrap_or(false);
-            body = body.child(
-                col()
-                    .w_full()
-                    .padding(14.0)
-                    .gap(8.0)
-                    .radius(12.0)
-                    .border(1.0, BORDER)
-                    .child(
-                        row()
-                            .w_full()
-                            .center_y()
-                            .gap(12.0)
-                            .child(title(name, 13.0).grow(1.0))
-                            .child(label(
-                                super::locale::tr(
-                                    &(if read_only { "Read only" } else { "Action" }),
-                                ),
-                                10.0,
-                                MINT,
-                            )),
-                    )
-                    .child(label(super::locale::tr(description), 12.0, MUTED).wrap()),
-            );
+    if s.config.connect.is_none() {
+        body = body.child(label(super::locale::tr("Uses a local HTTP connection and the same session and SQLite archive as the app. No separate WhatsApp pairing is needed. Agents with access can send real messages and save attachments. You can revoke access here at any time."), 12.0, MUTED).wrap());
+    }
+    let tools = catalog(s);
+    let open = s.preferences.tools_open;
+    body = body.child(target(
+        s,
+        "Available tools",
+        disclosure("Available tools", tools.len(), open, |s| {
+            s.preferences.tools_open = !s.preferences.tools_open;
+        }),
+    ));
+    if !open {
+        return body;
+    }
+    for (i, label_key) in ["Read only", "Write access"].into_iter().enumerate() {
+        let group = tools.iter().filter(|tool| tool_group(tool) == i);
+        let show = !s.preferences.tool_collapsed[i];
+        let mut list = col().gap(8.0).child(disclosure(
+            label_key,
+            group.clone().count(),
+            show,
+            move |s| s.preferences.tool_collapsed[i] = !s.preferences.tool_collapsed[i],
+        ));
+        if show {
+            for tool in group {
+                let name = tool["name"].as_str().unwrap_or_default();
+                let description = tool_summary(tool);
+                list = list.child(el().w_full().h(1.0).fill(BORDER)).child(target(
+                    s,
+                    name,
+                    col()
+                        .w_full()
+                        .padding(8.0)
+                        .gap(5.0)
+                        .child(title(name, 13.0).wrap_anywhere())
+                        .child(label(description, 12.0, MUTED).wrap()),
+                ));
+            }
         }
+        body = body.child(card(list).key(format!("tool-group-{i}")));
     }
     body
+}
+
+fn disclosure(name: &str, count: usize, open: bool, toggle: impl Fn(&mut State) + 'static) -> El {
+    let name = super::locale::tr(name);
+    row()
+        .w_full()
+        .center_y()
+        .gap(10.0)
+        .padding(11.0)
+        .radius(11.0)
+        .role("button")
+        .label(&name)
+        .expanded(open)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.5, -1.0, MINT)
+        .fill(Color::WHITE.alpha(0.035))
+        .hover(Color::WHITE.alpha(0.075))
+        .press(MINT.alpha(0.13))
+        .on_press(toggle)
+        .child(title(name, 14.0).min_w(0.0).grow(1.0).wrap())
+        .child(
+            label(count.to_string(), 12.0, MINT)
+                .px(8.0)
+                .py(3.0)
+                .radius(8.0)
+                .fill(MINT.alpha(0.09)),
+        )
+        .child(
+            icon(
+                if open {
+                    &glyphs::CHEVRON_UP
+                } else {
+                    &glyphs::CHEVRON_DOWN
+                },
+                16.0,
+            )
+            .color(MUTED),
+        )
+}
+
+/// The full protocol descriptions are aimed at agents. The disclosure uses
+/// localized summaries without changing the descriptions sent over MCP.
+pub(super) fn tool_summary(tool: &Value) -> String {
+    let key = format!("mcp.tool.{}", tool["name"].as_str().unwrap_or_default());
+    if super::locale::has_key(&key) {
+        super::locale::tr(&key)
+    } else {
+        tool["description"].as_str().unwrap_or_default().to_owned()
+    }
+}
+
+pub(super) fn tool_group(tool: &Value) -> usize {
+    usize::from(tool["annotations"]["readOnlyHint"] != true)
+}
+
+pub(super) fn catalog(s: &State) -> &'static [Value] {
+    static LOCAL: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    static REMOTE: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    let remote = s.config.connect.is_some();
+    let cache = if remote { &REMOTE } else { &LOCAL };
+    cache
+        .get_or_init(|| crate::mcp::tools_for_host(remote))
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
 }
 
 fn status_badge(connected: bool) -> El {

@@ -15,7 +15,13 @@ fn display_art() {
         fs::write(out.join(name), data).expect("Write display artwork");
     };
     let display_logo = logo.thumbnail(192, 192);
-    write("tray-logo.rgba", display_logo.thumbnail(64, 64));
+    let tray = if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=assets/macos/TrayTemplate.png");
+        image::open("assets/macos/TrayTemplate.png").expect("Read the menu bar template")
+    } else {
+        display_logo.thumbnail(64, 64)
+    };
+    write("tray-logo.rgba", tray);
     write("logo-192.rgba", display_logo);
     for name in [
         "paper-plane",

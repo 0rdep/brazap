@@ -16,10 +16,6 @@ pub(super) fn style(size: f32, weight: f32) -> TextStyle {
 pub(super) fn scale(points: f32) -> f32 {
     APPEARANCE.with(|settings| points * (settings.borrow().font_size as f32 / 13.0).max(1.0))
 }
-#[cfg(target_os = "windows")]
-pub(crate) fn in_language(value: &str, language: &str) -> String {
-    i18n::tr(language, value)
-}
 
 /// The interface language: "en", "pt-BR" or "es".
 pub(super) fn language() -> String {

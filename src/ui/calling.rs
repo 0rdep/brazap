@@ -61,6 +61,17 @@ pub(super) struct Panel {
 }
 
 impl State {
+    /// The worker also runs this while the main window is asleep in the tray.
+    /// Check the current snapshot again so a timer cannot hide an answered call.
+    pub(super) fn expire_call(&mut self) -> bool {
+        let Some(previous) = self.snapshot.live_call.take_if(|call| call.expired()) else {
+            return false;
+        };
+        self.update_call(Some(&previous), None);
+        self.sync_floating();
+        true
+    }
+
     pub(super) fn start_call(&mut self, video: bool) {
         if self.snapshot.live_call.as_ref().is_some_and(|c| !c.ended()) {
             self.call.minimized = false;
@@ -192,7 +203,6 @@ fn control(
     } else {
         Color::WHITE.alpha(0.07)
     };
-    let text = label_text.to_string();
     col()
         .gap(9.0)
         .items_center()
@@ -203,8 +213,10 @@ fn control(
                 .border(1.0, Color::WHITE.alpha(0.08))
                 .center()
                 .role("button")
-                .label(locale::tr(&text))
-                .help(locale::tr(&text))
+                .label(locale::tr(label_text))
+                .disabled(!enabled)
+                .press_on_return()
+                .press(Color::BLACK.alpha(0.16))
                 .hover(Color::WHITE.alpha(0.08))
                 .on_press_tx(move |s: &mut State, tx| {
                     if enabled && (danger || !s.call.pending) {
@@ -242,6 +254,10 @@ fn small_control(
         .role("button")
         .label(locale::tr(label_text))
         .help(locale::tr(label_text))
+        .help_above()
+        .press_on_return()
+        .disabled(!enabled)
+        .press(Color::BLACK.alpha(0.16))
         .hover(Color::WHITE.alpha(0.08))
         .on_press_tx(move |s: &mut State, tx| {
             if enabled && (danger || !s.call.pending) {
@@ -270,6 +286,8 @@ fn video_button(
         .role("button")
         .label(locale::tr(name))
         .help(locale::tr(name))
+        .press_on_return()
+        .press(Color::BLACK.alpha(0.24))
         .hover(Color::BLACK.alpha(0.6))
         .on_press_tx(action)
         .child(icon(glyph, 16.0).color(Color::WHITE))
@@ -421,6 +439,21 @@ fn picture_in_picture(s: &State, call: &LiveCall, caption: String) -> El {
 
 pub(super) fn overlay(s: &State) -> Option<El> {
     let call = s.snapshot.live_call.as_ref()?;
+    if call.phase == "elsewhere" {
+        return Some(
+            row()
+                .pin(None, Some(84.0), Some(24.0), None)
+                .center_y()
+                .gap(10.0)
+                .padding(14.0)
+                .radius(18.0)
+                .fill(PANEL)
+                .border(1.0, MINT.alpha(0.3))
+                .backdrop_blur(18.0)
+                .child(icon(&PHONE, 18.0).color(MINT))
+                .child(label(locale::tr("Call on another device"), 13.0, MUTED)),
+        );
+    }
     let id = call.id.clone();
     let caption = status(call);
     if s.call.minimized {
@@ -480,8 +513,13 @@ pub(super) fn overlay(s: &State) -> Option<El> {
         .radius(28.0)
         .fill(PANEL)
         .border(1.0, Color::WHITE.alpha(0.10))
-        .backdrop_blur(24.0)
         .on_press(|_: &mut State| {});
+    // As with the media viewer, avoid full-window blur on every camera frame.
+    body = if has_video {
+        body.fill(PANEL.alpha(1.0))
+    } else {
+        body.backdrop_blur(18.0)
+    };
     body = body.child(
         row()
             .w_full()
@@ -654,7 +692,8 @@ pub(super) fn overlay(s: &State) -> Option<El> {
             .fill(Color::BLACK.alpha(0.68))
             .role("dialog")
             .label(locale::tr("Current call"))
+            .modal(false, State::minimize_call)
             .on_press(|s: &mut State| s.minimize_call())
-            .child(body),
+            .child(dialog_entrance(body)),
     )
 }

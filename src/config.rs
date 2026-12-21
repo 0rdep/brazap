@@ -6,6 +6,12 @@ use directories::ProjectDirs;
 #[derive(Clone, Debug)]
 pub struct Config {
     pub data_dir: PathBuf,
+    /// Dedicated service, managed by the host rather than the desktop updater.
+    pub server: bool,
+    /// WSS or SSH destination for a client-only profile. Never open a local archive.
+    pub connect: Option<String>,
+    /// Desktop-only routing preference, outside per-server caches.
+    pub desktop_route: PathBuf,
     pub demo: bool,
     /// `BRAZAP_DEMO_DENSITY=compact` selects the compact layout as the initial
     /// demo default. A density saved in Settings → Appearance overrides it.
@@ -14,6 +20,8 @@ pub struct Config {
     /// process. `None` follows the saved setting (Settings → MCP), which is off
     /// by default.
     pub mcp: Option<bool>,
+    pub mcp_port: u16,
+    pub mcp_origin: Option<String>,
 }
 
 /// Parse `BRAZAP_MCP`. Unset or empty follows the saved setting.
@@ -49,11 +57,77 @@ impl Config {
             .map(|value| value.trim().eq_ignore_ascii_case("compact"))
             .unwrap_or(false);
         Ok(Self {
+            desktop_route: data_dir.join("desktop-mode.json"),
             data_dir,
+            mcp_origin: None,
+            server: false,
+            connect: None,
             demo: false,
             demo_density,
             mcp: parse_mcp_override(std::env::var_os("BRAZAP_MCP").as_deref())?,
+            mcp_port: match std::env::var_os("BRAZAP_MCP_PORT") {
+                None => crate::mcp_http::DEFAULT_PORT,
+                Some(port) => port
+                    .to_string_lossy()
+                    .parse::<std::num::NonZeroU16>()
+                    .context("BRAZAP_MCP_PORT must be between 1 and 65535")?
+                    .get(),
+            },
         })
+    }
+
+    pub fn wss_address(value: &str) -> Result<String> {
+        let address = value.trim().trim_end_matches('/');
+        let authority = address
+            .strip_prefix("wss://")
+            .or_else(|| address.strip_prefix("https://"))
+            .unwrap_or(address);
+        let parsed = authority
+            .parse::<axum::http::uri::Authority>()
+            .context("Invalid server address")?;
+        anyhow::ensure!(
+            !authority.contains('@')
+                && !parsed.host().is_empty()
+                && (parsed.host() == authority || parsed.port_u16().is_some_and(|port| port != 0)),
+            "Use wss://HOST[:PORT]"
+        );
+        Ok(format!("wss://{}", authority.to_ascii_lowercase()))
+    }
+
+    pub fn saved_server(&self) -> Result<Option<String>> {
+        match std::fs::read(&self.desktop_route) {
+            Ok(bytes) => serde_json::from_slice::<Option<String>>(&bytes)?
+                .as_deref()
+                .map(Self::wss_address)
+                .transpose(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub fn switch_desktop(&self, server: Option<&str>) -> Result<bool> {
+        let server = server.map(Self::wss_address).transpose()?;
+        let mut file = tempfile::NamedTempFile::new_in(
+            self.desktop_route.parent().context("Missing profile")?,
+        )?;
+        serde_json::to_writer(&mut file, &server)?;
+        file.as_file().sync_all()?;
+        file.persist(&self.desktop_route)?;
+        if self.connect == server {
+            return Ok(false);
+        }
+        // Do not replay one-shot flags, chat links, or a previous --connect.
+        let mut child = std::process::Command::new(std::env::current_exe()?);
+        if self.demo {
+            child.arg("--demo");
+        }
+        let args: Vec<_> = std::env::args_os().collect();
+        if let Some(pair) = args.windows(2).find(|pair| pair[0] == "--data-dir") {
+            child.args(pair);
+        }
+        child.spawn()?;
+        Ok(true)
     }
 
     /// The density an unsaved profile starts with: a demo can preview compact
@@ -64,6 +138,12 @@ impl Config {
 
     pub fn database(&self) -> PathBuf {
         self.data_dir.join("brazap.db")
+    }
+
+    pub fn mcp_base(&self) -> String {
+        self.mcp_origin
+            .clone()
+            .unwrap_or_else(|| format!("http://127.0.0.1:{}", self.mcp_port))
     }
     pub fn logs_dir(&self) -> PathBuf {
         self.data_dir.join("logs")

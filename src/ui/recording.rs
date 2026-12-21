@@ -9,7 +9,7 @@ use super::{
     view::*,
 };
 use crate::{
-    model::{Message, Phase},
+    model::Message,
     playback,
     recording::{CaptureEvent, Progress, Recorded, Recorder},
 };
@@ -64,14 +64,16 @@ impl State {
             self.pause_resume_recording();
             return;
         }
-        if self.snapshot.live_call.as_ref().is_some_and(|c| !c.ended()) {
+        if self
+            .snapshot
+            .live_call
+            .as_ref()
+            .is_some_and(|c| !c.ended() && c.phase != "elsewhere")
+        {
             self.error = Some("End the call before recording a voice message.".into());
             return;
         }
-        if self.busy
-            || self.attachments.is_some()
-            || self.snapshot.connection.phase != Phase::Connected
-        {
+        if self.busy || self.attachments.is_some() || !self.can_compose() {
             return;
         }
         let Some(chat) = self.selected.clone() else {
@@ -164,10 +166,16 @@ impl State {
             return;
         };
         if self.busy
-            || self.snapshot.connection.phase != Phase::Connected
+            || !self.can_compose()
             || recording.transitioning
             || recording.progress.seconds < 0.5
         {
+            return;
+        }
+        if recording.view_once
+            && (self.offline || self.snapshot.connection.phase != crate::model::Phase::Connected)
+        {
+            self.error = Some("View-once media requires a connection.".into());
             return;
         }
         let recording = self.recording.take().unwrap();
@@ -205,7 +213,7 @@ impl State {
             (None, None) => return,
         };
         let message = Message {
-            id: crate::outbox::new_id(),
+            id: crate::outbox::desktop_id(),
             chat,
             sender: "self".into(),
             from_me: true,
@@ -224,8 +232,7 @@ impl State {
         self.show_pending([(message.clone(), target.clone())], tx);
         let id = message.id.clone();
         if self
-            .tx
-            .send(Command::SendVoice(message, reply, source))
+            .dispatch(Command::SendVoice(message, reply, source))
             .is_err()
         {
             self.fail_local_send(&id, "The local service stopped".into());
@@ -266,7 +273,7 @@ impl State {
                 .snapshot
                 .live_call
                 .as_ref()
-                .is_some_and(|call| !call.ended())
+                .is_some_and(|call| !call.ended() && call.phase != "elsewhere")
         {
             return false;
         }
@@ -394,6 +401,10 @@ fn round_control(
         .border(1.0, INK.alpha(if primary { 0.08 } else { 0.0 }))
         .hover(INK.alpha(0.10))
         .opacity(if enabled { 1.0 } else { 0.3 })
+        .disabled(!enabled)
+        .focusable(true)
+        .press_on_return()
+        .press(INK.alpha(0.14))
         .role("button")
         .label(locale::tr(name))
         .help(locale::tr(name))
@@ -478,8 +489,7 @@ fn panel(s: &State) -> El {
         && !waiting
         && duration >= 0.5
         && (recording.preview.is_some() || recording.player.is_some());
-    let can_send =
-        !waiting && duration >= 0.5 && !s.busy && s.snapshot.connection.phase == Phase::Connected;
+    let can_send = !waiting && duration >= 0.5 && !s.busy && s.can_compose();
     let mut body = col()
         .w(196.0)
         .padding(16.0)
@@ -618,9 +628,7 @@ fn panel(s: &State) -> El {
 pub(super) fn button(s: &State, layer: &mut Vec<El>) -> El {
     let active = s.recording.as_ref();
     let waiting = active.is_some_and(|r| r.transitioning);
-    let enabled = s.snapshot.connection.phase == Phase::Connected
-        && (!s.busy || active.is_some())
-        && !waiting;
+    let enabled = s.can_compose() && (!s.busy || active.is_some()) && !waiting;
     let title = if let Some(recording) = active {
         if recording.note.is_some() {
             "Voice message ready"
@@ -657,6 +665,11 @@ pub(super) fn button(s: &State, layer: &mut Vec<El>) -> El {
         .role("button")
         .label(locale::tr(title))
         .help(locale::tr(title))
+        .help_above()
+        .disabled(!enabled)
+        .focusable(true)
+        .press_on_return()
+        .press(MINT.alpha(0.20))
         .on_press(move |s: &mut State| {
             if enabled {
                 s.toggle_recording();

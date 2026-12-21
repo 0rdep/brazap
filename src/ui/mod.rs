@@ -1,4 +1,5 @@
 mod actions;
+mod alerts;
 mod animation;
 mod attachments;
 mod audio;
@@ -17,6 +18,7 @@ mod locale;
 mod mcp;
 mod media;
 mod mentions;
+mod offline;
 mod phone;
 mod picker;
 mod preferences;
@@ -61,6 +63,7 @@ static VOICE_STATUS: std::sync::Mutex<Option<video::Status>> = std::sync::Mutex:
 
 const SNAPSHOT_LOAD_ERROR: &str =
     "The local service is taking too long to load your conversations. Try again.";
+const SSH_LOAD_ERROR: &str = "Cannot reach the Brazap server. Check the connection and try again.";
 
 pub(crate) fn memory_report() -> Value {
     use std::sync::atomic::Ordering::Relaxed;
@@ -74,6 +77,8 @@ struct UiWake {
 }
 
 enum Command {
+    Durable(String, Box<Command>),
+    Revise(String, Option<String>),
     Deselect,
     ManageChat(u64, String, chat_actions::Change),
     /// A sticker from the picker for a chat: its upload runs beside other work.
@@ -91,6 +96,7 @@ enum Command {
     NextAudio(u64, Message),
     Refresh,
     Update,
+    UpdateServer(String),
     Call(&'static str, Value),
     Search(search::Request),
     Members(String),
@@ -118,16 +124,19 @@ enum Command {
     PrepareAttachment(u64, u64, attachments::Source),
     SendAttachments(String, Option<String>, i64, Vec<attachments::Upload>),
     Preferences(&'static str, Value),
+    LinkDevice(String),
+    CancelLink,
     /// MCP client authorization: `clients`, `decide`, or `revoke` and its arguments.
     Mcp(&'static str, Value),
     Diagnostics,
     Select(String, u64),
     Viewing(Option<String>),
     Focused(bool),
+    NotificationSettings(crate::settings::NotificationSettings, String),
     /// Whether the window is on screen; hidden windows refresh less often.
     Visible(bool),
     Tool(&'static str, Value),
-    Send(Message, Option<MessageCursor>),
+    Send(Message, Option<MessageCursor>, bool),
     /// Edit one of your messages: the message as shown before and its new text.
     Edit(Message, String),
     Forward(String, String, Vec<MessageCursor>),
@@ -142,6 +151,11 @@ enum Command {
     Newer(String, MessageCursor, u64),
 }
 enum Event {
+    Queued(Vec<(offline::Job, bool)>),
+    Cancelled(String),
+    LinkDevice(String, bool),
+    LinkCode(String),
+    LinkFailed,
     /// A reaction's send finished: its message and the outcome.
     Reacted((String, String), Result<(), String>),
     MediaCopied(u64, Result<rune::ClipboardContent, String>),
@@ -163,6 +177,8 @@ enum Event {
     Conversation(String, u64, Result<MessagePage, String>),
     SnapshotFailed(String),
     Update(Result<crate::updates::UpdateState, String>),
+    ServerUpdateRejected(String),
+    DesktopUpdate(crate::updates::UpdateState),
     Search(search::Request, Result<SearchResults, String>),
     Members(String, Result<Vec<crate::model::Member>, String>),
     Stickers(bool, Result<picker::Catalog, String>),
@@ -221,6 +237,8 @@ pub(super) struct State {
     background: background::Background,
     config: Config,
     preferences: preferences::Panel,
+    desktop_update: Option<crate::updates::UpdateState>,
+    updating_server: Option<updates::Pending>,
     mcp: mcp::Panel,
     picker: picker::Panel,
     contact: Option<Message>,
@@ -252,6 +270,7 @@ pub(super) struct State {
     attachment_sequence: u64,
     diagnostics: diagnostics::Panel,
     section: Section,
+    call_filter: sidebar::CallFilter,
     sidebar: rune_kit::shell::PaneState,
     /// The density the sidebar was sized for, so a settings change can resize it.
     compact_layout: bool,
@@ -289,11 +308,18 @@ pub(super) struct State {
     selected: Option<String>,
     draft: TextEdit,
     phone: TextEdit,
+    sync_id: Option<String>,
+    link_code: Option<String>,
+    sync_edit: TextEdit,
+    connection: preferences::ConnectionPanel,
+    linking: bool,
     phone_country: phone::Picker,
     drafts: HashMap<String, String>,
     pending_sends: HashMap<String, (Message, Option<MessageCursor>)>,
     /// Your reactions shown before a snapshot carries them, by chat and message id.
     pending_reactions: HashMap<(String, String), (String, std::time::Instant)>,
+    queued_reactions: HashSet<(String, String)>,
+    queued_edits: HashMap<(String, String), String>,
     /// Each group's members for `@` mentions, asked for once per session.
     members: HashMap<String, Vec<crate::model::Member>>,
     members_pending: HashSet<String>,
@@ -331,7 +357,8 @@ pub(super) struct State {
     /// The last successful-catch-up token the interface has acted on.
     sync_completed: Option<u64>,
     sticker_jobs: usize,
-    visible_media: Vec<(String, String)>,
+    /// The viewport's message slice and the row version it was measured against.
+    visible_timeline: (u64, std::ops::Range<usize>),
     prefetched: HashSet<String>,
     /// Latest known transcripts, by `transcript_key`, overriding loaded messages.
     transcripts: HashMap<String, crate::transcription::Transcript>,
@@ -344,6 +371,8 @@ pub(super) struct State {
     scroll_thumb: rune::Live<[f32; 4]>,
     scroll_metrics: rune::Live<[f32; 2]>,
     busy: bool,
+    queued: HashMap<String, bool>,
+    offline: bool,
     authenticated: bool,
     focused: bool,
     /// The modifiers held down now, refreshed by `App::on_modifiers` wherever focus is and
@@ -361,6 +390,8 @@ pub(super) struct State {
     second: i64,
     next_tick: Option<f64>,
     timeline: Vec<crate::model::Message>,
+    /// Changes when message row identities or their order change, not on receipt edits.
+    timeline_version: u64,
     loading_chat: bool,
     loading_older: bool,
     has_older: bool,
@@ -384,19 +415,34 @@ fn density_sidebar(compact: bool) -> rune_kit::shell::PaneState {
 }
 
 pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
-    let window_title = if config.demo {
+    let mut activate_on_ready = crate::updates::activate_after_install(&config);
+    let window_title = if config
+        .connect
+        .as_deref()
+        .is_some_and(|h| h.starts_with("wss://"))
+    {
+        if config.demo {
+            "Brazap — WSS · Demo"
+        } else {
+            "Brazap — WSS"
+        }
+    } else if config.connect.is_some() {
+        if config.demo {
+            "Brazap — SSH · Demo"
+        } else {
+            "Brazap — SSH"
+        }
+    } else if config.demo {
         "Brazap — Demo"
     } else {
         "Brazap"
     };
-    #[cfg(target_os = "windows")]
-    if !config.demo {
-        crate::windows_integration::initialize(&config);
-    }
+
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
     let (events, incoming) = mpsc::channel();
     let wake = Arc::new(std::sync::Mutex::new(UiWake::default()));
     let thread_wake = wake.clone();
+    let activation_events = events.clone();
     let ready = Arc::new(tokio::sync::Notify::new());
     let worker_ready = ready.clone();
     let ui_config = config.clone();
@@ -438,8 +484,11 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         viewport: [1180.0, 800.0],
         copy_generation: 0,
         background: Default::default(),
+        connection: preferences::ConnectionPanel::new(&ui_config),
         config: ui_config,
         preferences: Default::default(),
+        desktop_update: None,
+        updating_server: None,
         mcp: Default::default(),
         picker: Default::default(),
         contact: None,
@@ -467,6 +516,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         attachment_sequence: 0,
         diagnostics: diagnostics::Panel::default(),
         section: Section::Messages,
+        call_filter: sidebar::CallFilter::All,
         story: None,
         sidebar: density_sidebar(compact_demo),
         compact_layout: compact_demo,
@@ -504,10 +554,16 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         selected: None,
         draft: TextEdit::new(""),
         phone: TextEdit::new(""),
+        sync_id: None,
+        link_code: None,
+        sync_edit: TextEdit::new(""),
+        linking: false,
         phone_country: phone::Picker::default(),
         drafts: HashMap::new(),
         pending_sends: HashMap::new(),
         pending_reactions: HashMap::new(),
+        queued_reactions: HashSet::new(),
+        queued_edits: HashMap::new(),
         members: HashMap::new(),
         members_pending: HashSet::new(),
         mention_index: 0,
@@ -535,7 +591,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         notice: None,
         sync_completed: None,
         sticker_jobs: 0,
-        visible_media: Vec::new(),
+        visible_timeline: (0, 0..0),
         prefetched: HashSet::new(),
         transcripts: HashMap::new(),
         transcripts_open: HashSet::new(),
@@ -545,8 +601,10 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         scroll_thumb: rune::Live::new([0.0; 4]),
         scroll_metrics: rune::Live::new([0.0; 2]),
         busy: false,
+        queued: Default::default(),
+        offline: false,
         authenticated: false,
-        focused: true,
+        focused: false,
         held_mods: rune::Mods::default(),
         messages_hovered: false,
         pointer_since_shift: false,
@@ -555,13 +613,15 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         second: crate::model::now(),
         next_tick: None,
         timeline: Vec::new(),
+        timeline_version: 0,
         loading_chat: false,
         loading_older: false,
         has_older: true,
         has_newer: false,
         loading_newer: false,
         history_generation: 0,
-        error: None,
+        error: (cfg!(windows) && std::env::args_os().any(|a| a == "--update-failed"))
+            .then(|| "Could not install the update. Try again.".into()),
         tx,
         rx: incoming,
         image_cache: None,
@@ -569,6 +629,11 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         qr_payload: None,
         wake,
     };
+    if state.config.connect.is_some()
+        && let Ok(Some(local)) = crate::settings::DesktopSettings::load(&state.config)
+    {
+        local.overlay(&mut state.preferences.value);
+    }
     let spec = AppSpec {
         fonts: fonts::registered(),
         families: (
@@ -590,6 +655,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         .gpu_memory_policy(rune::GpuMemoryPolicy::Manual {
             block_size: 4 * 1024 * 1024..8 * 1024 * 1024,
         })
+        .on_visibility(|s, visible, _| s.set_visibility(visible))
         .on_focus(|s, focused, _| {
             s.focused = focused;
             if !focused {
@@ -626,7 +692,11 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
                 *window = Some(handle.clone());
             }
         })
-        .on_ready(move |_| {
+        .on_ready(move |handle| {
+            // Rune also fires this on tray restores and for the call window.
+            if handle.key() != "floating-call" && std::mem::take(&mut activate_on_ready) {
+                handle.open();
+            }
             ready.notify_one();
         });
     #[cfg(target_os = "windows")]
@@ -640,6 +710,20 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
             false
         });
     }
+    let activation_app = app.handle();
+    let activation_wake = state.wake.clone();
+    crate::desktop_notifications::initialize(&state.config, move |chat, token| {
+        emit(
+            &activation_events,
+            &activation_wake,
+            Event::Activate(Some(chat)),
+        );
+        if let Some(token) = token {
+            activation_app.activate(token);
+        } else {
+            activation_app.open();
+        }
+    });
     state.background.attach(app.handle(), state.config.demo);
     if state.background.tray.is_some() {
         app = app
@@ -726,6 +810,10 @@ fn emit(sender: &mpsc::Sender<Event>, wake: &Arc<std::sync::Mutex<UiWake>>, even
     }
 }
 
+fn retry_delay(failures: u32) -> Duration {
+    Duration::from_secs((1u64 << failures.saturating_sub(1).min(4)).min(15))
+}
+
 async fn worker(
     config: Config,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -734,16 +822,27 @@ async fn worker(
     initial_chat: Option<String>,
     ready: Arc<tokio::sync::Notify>,
 ) {
-    let instance = loop {
-        match ipc::open_or_connect(config.clone(), Some(ready.clone())).await {
-            Ok(instance) => break instance,
+    let wss = config
+        .connect
+        .as_deref()
+        .is_some_and(|host| host.starts_with("wss://"));
+    let mut new_device = wss && !config.data_dir.join("sync.key").exists();
+    let (instance, device_id) = loop {
+        let open = async {
+            let id = wss.then(|| ipc::devices::local_id(&config)).transpose()?;
+            let instance = ipc::open_or_connect(config.clone(), Some(ready.clone())).await?;
+            Ok::<_, anyhow::Error>((instance, id))
+        };
+        match open.await {
+            Ok(pair) => break pair,
             Err(error) => {
-                log::warn!("Could not start the local service: {error:#}");
-                emit(
-                    &events,
-                    &wake,
-                    Event::SnapshotFailed("Could not start the local service. Try again.".into()),
-                );
+                log::warn!("Could not open service: {error:#}");
+                let message = if wss {
+                    "Could not read or save this device’s key. Check folder permissions and try again."
+                } else {
+                    "Could not start the local service. Try again."
+                };
+                emit(&events, &wake, Event::SnapshotFailed(message.into()));
                 loop {
                     match commands.recv().await {
                         Some(Command::Refresh) => break,
@@ -755,9 +854,32 @@ async fn worker(
         }
     };
     let remote = instance.remote.clone();
+    let mut queue = match offline::Queue::open(&config, events.clone(), wake.clone()) {
+        Ok(q) => Some(q),
+        Err(e) => {
+            log::warn!("Offline queue unavailable: {e:#}");
+            None
+        }
+    };
+    let mut deliveries = tokio::task::JoinSet::new();
+    let mut denied = false;
+    let mut enrollment = tokio::task::JoinSet::new();
+    let mut retry_queue = tokio::time::interval(Duration::from_secs(1));
+    retry_queue.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     if let Some(service) = &instance.owned {
         match service.desktop_bootstrap().await {
-            Ok(Some(snapshot)) => emit(&events, &wake, Event::Snapshot(snapshot, Instant::now())),
+            Ok(Some(mut snapshot)) => {
+                if let Some(q) = queue.as_mut() {
+                    if let Err(e) = q.observe(&snapshot) {
+                        log::warn!("Offline storage: {e:#}");
+                        snapshot.delivery_scope = None;
+                    }
+                    q.connected = false;
+                } else {
+                    snapshot.delivery_scope = None;
+                }
+                emit(&events, &wake, Event::Snapshot(snapshot, Instant::now()))
+            }
             Ok(None) => {}
             Err(error) => log::debug!("Could not read the initial chat list: {error:#}"),
         }
@@ -767,30 +889,90 @@ async fn worker(
     }
     let mut selected = None;
     let mut viewing = None;
-    let mut focused = true;
+    let mut focused = false;
     let mut visible = true;
-    let mut hidden_ticks = 0u32;
+    let mut alerts = alerts::Alerts::new(&config);
     let attachment_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let avatar_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let media_slots = Arc::new(tokio::sync::Semaphore::new(4));
     let sticker_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let mut assets = tokio::task::JoinSet::new();
-    let mut interval = tokio::time::interval(Duration::from_millis(700));
+    let network = config.connect.is_some();
+    let (update_target, targets) = tokio::sync::watch::channel(None);
+    let follow_updates =
+        network && (!config.demo || std::env::var("BRAZAP_DEMO_UPDATE").as_deref() == Ok("check"));
+    if follow_updates {
+        let events = events.clone();
+        let wake = wake.clone();
+        assets.spawn(crate::updates::desktop::follow(
+            config.clone(),
+            targets,
+            move |update| {
+                emit(&events, &wake, Event::DesktopUpdate(update));
+            },
+        ));
+    }
+    let desktop_calls = Arc::new(crate::calling::DesktopCalls::default());
+    let mut interval = tokio::time::interval(if network {
+        Duration::from_secs(10)
+    } else {
+        Duration::from_millis(700)
+    });
+    let (dirty, mut changes) = tokio::sync::mpsc::channel(1);
+    if network {
+        let profile = config.clone();
+        let (sender, ui) = (events.clone(), wake.clone());
+        assets.spawn(async move {
+            if let Err(error) =
+                ipc::serve_activation(&profile, |chat| emit(&sender, &ui, Event::Activate(chat)))
+                    .await
+            {
+                log::warn!("Local desktop activation failed: {error:#}");
+            }
+        });
+        let watcher = remote.clone();
+        assets.spawn(async move {
+            let mut cursor = Value::Null;
+            loop {
+                let watch = watcher.request("brazap/watch", cursor.clone());
+                match tokio::time::timeout(Duration::from_secs(40), watch).await {
+                    Ok(Ok(next)) => {
+                        if next != cursor {
+                            cursor = next;
+                            let _ = dirty.try_send(());
+                        }
+                    }
+                    _ => {
+                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        cursor = Value::Null;
+                    }
+                }
+            }
+        });
+    }
+    let mut refresh_again = false;
+    let mut force_refresh = false;
     // Resuming after sleep must not replay every missed polling tick.
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut snapshot_retry_at = None;
     let mut snapshot_failures = 0u32;
     let mut snapshot_loaded = false;
+    // A complete, accepted local snapshot can be reused until the service
+    // changes. Bound the interval for clock-based state such as timed mutes.
+    let mut local_snapshot: Option<(u64, Instant)> = None;
     let (snapshot_done, mut snapshot_results) = tokio::sync::mpsc::unbounded_channel::<(
         u64,
         Option<String>,
         Instant,
-        Result<Snapshot, String>,
+        Result<Option<Snapshot>, anyhow::Error>,
+        Value,
     )>();
     let mut snapshot_generation = 0u64;
     let mut snapshot_pending = false;
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
     let mut preview_call: Option<crate::calling::LiveCall> = None;
+    let mut expiry_tick = tokio::time::interval(Duration::from_secs(1));
+    expiry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut preview_id = String::new();
     let sequences = Arc::new(std::sync::Mutex::new([0u64; 2]));
     // At most one unconsumed preview per direction, including minimized windows.
@@ -801,8 +983,59 @@ async fn worker(
     let frames_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
     loop {
         tokio::select! {
+            _=retry_queue.tick(),if queue.as_ref().is_some_and(|q|q.pending && q.connected && q.online)=>{
+                if let Some(q)=queue.as_mut() && let Err(e)=q.start(&remote,&mut deliveries) {log::warn!("Delivery: {e:#}");}
+            }
+            Some(result)=deliveries.join_next(),if !deliveries.is_empty()=>{
+                if let Ok((scope,job,outcome))=result && let Some(q)=queue.as_mut(){
+                    if let Err(e)=q.finish(scope,job,outcome){log::warn!("Delivery result: {e:#}");}
+                    if let Err(e)=q.start(&remote,&mut deliveries){log::warn!("Delivery: {e:#}");}
+                    force_refresh=true;
+                    interval.reset_immediately();
+                }
+            }
+            Some(result)=enrollment.join_next(),if !enrollment.is_empty()=>{
+                if matches!(result,Ok(Ok(()))){
+                    denied=false;force_refresh=true;snapshot_retry_at=None;interval.reset_immediately();
+                }else if !result.is_err_and(|e|e.is_cancelled()){
+                    emit(&events,&wake,Event::LinkFailed);
+                }
+            }
+            Some(())=changes.recv(),if network && !denied=>{
+                if snapshot_pending { refresh_again=true; } else { interval.reset_immediately(); }
+            }
             command=commands.recv()=>{
+                if matches!(&command,Some(Command::Refresh|Command::Focused(_)|Command::Visible(_)|Command::Viewing(_)|Command::Select(..)|Command::Deselect)) {
+                    refresh_again|=snapshot_pending;
+                    force_refresh|=!network || matches!(&command,Some(Command::Refresh));
+                }
                 match command {
+                    Some(Command::LinkDevice(code))=>{
+                        if !denied || !enrollment.is_empty(){continue;}
+                        let (config,events,wake)=(config.clone(),events.clone(),wake.clone());
+                        enrollment.spawn(async move {
+                            if code.is_empty(){
+                                ipc::devices::ask(&config,move |code|emit(&events,&wake,Event::LinkCode(code))).await
+                            }else{
+                                ipc::devices::pair(&config,&code).await
+                            }
+                        });
+                        continue;
+                    }
+                    Some(Command::CancelLink)=>{enrollment.abort_all();continue;}
+                    Some(Command::Durable(scope,command))=>{
+                        if let Some(q)=queue.as_mut(){
+                            if let Err(e)=q.accept(scope,*command).await { log::warn!("Queue: {e:#}");}
+                            if let Err(e)=q.start(&remote,&mut deliveries){log::warn!("Delivery: {e:#}");}
+                        }
+                        continue;
+                    }
+                    Some(Command::Revise(id,text))=>{
+                        if let Some(q)=queue.as_mut() && q.revise(id,text).is_err(){
+                            emit(&events,&wake,Event::Done(Err("This message is already being sent.".into())));
+                        }
+                        continue;
+                    }
                     Some(Command::Deselect)=>{
                         selected=None;viewing=None;snapshot_generation=snapshot_generation.wrapping_add(1);
                         snapshot_retry_at=None;interval.reset_immediately();continue;
@@ -884,7 +1117,26 @@ async fn worker(
                         interval.reset_immediately();
                         continue;
                     }
+                    Some(Command::UpdateServer(version))=>{
+                        let remote=remote.clone();let events=events.clone();let wake=wake.clone();
+                        assets.spawn(async move {
+                            // The connection may drop before the acknowledgement. Never replay
+                            // the install request. Only a fresh sync can confirm success.
+                            let request=remote.request("brazap/updates/install",json!({"version":version}));
+                            match tokio::time::timeout(Duration::from_secs(60),request).await {
+                                Ok(Ok(value)) if value["restarting"] == true => return,
+                                Ok(Err(error)) if !error.is::<ipc::RemoteRejection>() => {
+                                    log::warn!("Lost server update response: {error:#}");
+                                    return;
+                                }
+                                Err(_) => return,
+                                response => log::warn!("Server refused update: {response:?}"),
+                            }
+                            emit(&events,&wake,Event::ServerUpdateRejected(version));
+                        });continue;
+                    }
                     Some(Command::Update)=>{
+                        if follow_updates { update_target.send_modify(|_|{}); }
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
                             let result=remote.request("brazap/updates",json!({"download":true})).await
@@ -894,6 +1146,23 @@ async fn worker(
                     }
                     Some(Command::Call(name,args))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
+                        if network {
+                            let calls=desktop_calls.clone();
+                            let demo=config.demo;
+                            assets.spawn(async move{
+                                let mut granted=None;
+                                let result=calls.action(&remote,name,args,demo,|id|{
+                                    granted=Some(id);
+                                    emit(&events,&wake,Event::Call(Ok(Value::Null)));
+                                }).await;
+                                if let Some(id)=&granted && result.is_err(){
+                                    emit(&events,&wake,Event::Call(Ok(json!({"disconnected":id}))));
+                                }else if granted.is_none(){
+                                    emit(&events,&wake,Event::Call(result.map(|_|Value::Null).map_err(|e|e.to_string())));
+                                }
+                            });
+                            continue;
+                        }
                         assets.spawn(async move {
                             let result=remote.call(name,args).await.map_err(|e|format!("{e:#}"));
                             emit(&events,&wake,Event::Call(result));
@@ -1098,6 +1367,8 @@ async fn worker(
                     }
                     Some(Command::Preferences(action,args))=>{
                         if action=="logout" {
+                            if let Some(q)=queue.as_mut(){let _=q.clear();}
+                            local_snapshot=None;
                             snapshot_generation=snapshot_generation.wrapping_add(1);
                             selected=None;
                             viewing=None;
@@ -1107,7 +1378,7 @@ async fn worker(
                         }
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let method=match action {"get"=>"brazap/settings","save"=>"brazap/settings/save","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing","speech_model"=>"brazap/call",_=>"brazap/updates"};
+                            let method=match action {"devices"|"device_decide"|"revoke"|"invite"=>"brazap/devices","get"=>"brazap/settings","save"=>"brazap/settings/save","patch"=>"brazap/settings/patch","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing",_=>"brazap/updates"};
                             let mut result=remote.request(method,args).await.map_err(|e|format!("{e:#}"));
                             if action=="privacy_set" && result.is_ok(){result=remote.request("brazap/privacy",json!({})).await.map_err(|e|format!("{e:#}"));}
                             if action!="typing" {emit(&events,&wake,Event::Preferences(action,result));}
@@ -1129,23 +1400,25 @@ async fn worker(
                         });continue;
                     }
                     Some(Command::Viewing(chat))=>{viewing=chat;}
+                    Some(Command::NotificationSettings(options,language))=>{alerts.configure(options,language); continue;}
                     Some(Command::Focused(now))=>{focused=now;interval.reset_immediately();}
-                    Some(Command::Visible(now))=>{visible=now;hidden_ticks=0;if now {interval.reset_immediately();} continue;}
+                    Some(Command::Visible(now))=>{visible=now;}
                     Some(Command::Select(chat,generation))=>{
                         selected=Some(chat.clone());
                         snapshot_retry_at=None;
+                        if network && let Some(q)=queue.as_mut() && !q.online
+                            && let Ok(Some(snapshot))=q.cached(Some(&chat)){
+                            emit(&events,&wake,Event::Snapshot(snapshot,Instant::now()));
+                            interval.reset_immediately();continue;
+                        }
                         let reader=remote.clone();let loaded=events.clone();let ready=wake.clone();let requested=chat.clone();
                         assets.spawn(async move {
                             let result=reader.call("read_messages",json!({"chat":requested,"limit":crate::history::CHAT_PAGE_SIZE})).await
                                 .and_then(|v|Ok(serde_json::from_value(v)?)).map_err(|e|format!("{e:#}"));
                             emit(&loaded,&ready,Event::Conversation(requested,generation,result));
                         });
-                        let remote=remote.clone();let events=events.clone();let wake=wake.clone();
-                        assets.spawn(async move {
-                            if let Err(error)=remote.call("mark_read",json!({"chat":chat})).await {
-                                emit(&events,&wake,Event::Done(Err(format!("Could not mark the chat read: {error}"))));
-                            }
-                        });
+                        // Only the focused, visible conversation advances read state
+                        // via the heartbeat. Selection alone can come from a deep link.
                     }
                     // Nothing here waits on the service: a slow call never holds up the
                     // snapshot, images or other commands behind it.
@@ -1164,7 +1437,7 @@ async fn worker(
                             emit(&events,&wake,Event::Done(result));
                         });continue;
                     }
-                    Some(Command::Send(message,reply))=>{
+                    Some(Command::Send(message,reply,_))=>{
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
                             let result=remote.call("send_message",json!({"chat":message.chat,"text":message.text,"reply_to":reply,"message_id":message.id,"timestamp":message.timestamp,"mentions":message.mentions.iter().map(|m|m.jid.as_str()).collect::<Vec<_>>(),"mention_everyone":message.mentions_everyone})).await
@@ -1226,32 +1499,82 @@ async fn worker(
                 interval.reset_immediately();
             }
             Some(_)=assets.join_next(), if !assets.is_empty()=>{},
-            Some((generation,requested,started,result))=snapshot_results.recv()=>{
+            Some((generation,requested,started,result,activation))=snapshot_results.recv()=>{
+                // A chat switch invalidates the page, not this device's notifications.
+                let active_chat = if alerts::foreground(focused, visible) {viewing.as_deref()} else {None};
+                let settings = result.as_ref().ok().and_then(Option::as_ref).map(|s| &s.settings);
+                alerts.messages(&activation,active_chat,settings);
                 snapshot_pending=false;
-                if generation != snapshot_generation || requested != selected { interval.reset_immediately();continue; }
+                if std::mem::take(&mut refresh_again){interval.reset_immediately();}
+                if generation != snapshot_generation || requested != selected { force_refresh=true;interval.reset_immediately();continue; }
                 match result {
-                    Ok(snapshot)=>{
+                    Ok(None)=>continue,
+                    Ok(Some(mut snapshot))=>{
+                        new_device=false;
+                        if let Some(q)=queue.as_mut() {
+                            if let Err(e)=q.observe(&snapshot){ log::warn!("Offline storage: {e:#}"); q.online=false; snapshot.delivery_scope=None; }
+                        }else{snapshot.delivery_scope=None;}
+                        if follow_updates {
+                            crate::updates::desktop::Target::observe(&update_target,&snapshot,snapshot_failures>0);
+                        }
+                        if network {
+                            desktop_calls.observe(&mut snapshot.live_call);
+                        } else {
+                            // Keep active calls, typing expiry and startup on the
+                            // original cadence, even between revision changes.
+                            local_snapshot = (snapshot.connection.phase == Phase::Connected
+                                && !snapshot.connection.initial_sync
+                                && snapshot.live_call.as_ref().is_none_or(|call| call.ended())
+                                && snapshot.presence.as_ref().is_none_or(|p| p.activity.is_empty()))
+                                .then_some((snapshot.revision, started));
+                        }
                         snapshot_retry_at=None;
                         snapshot_failures=0;
                         snapshot_loaded=true;
+                        alerts.call(snapshot.live_call.as_ref());
                         preview_call=snapshot.live_call.clone();
                         emit(&events,&wake,Event::Snapshot(snapshot,started));
                     },
                     Err(error)=>{
-                        log::warn!("Could not load the local snapshot: {error}");
+                        if let Some(q)=queue.as_mut(){q.online=false;}
+                        if error.is::<ipc::devices::NotLinked>() && let Some(id)=device_id.as_ref(){
+                            if let Some(q)=queue.as_mut(){let _=q.clear();}
+                            alerts.call(None);preview_call=None;
+                            selected=None;viewing=None;denied=true;
+                            emit(&events,&wake,Event::LinkDevice(id.clone(),std::mem::take(&mut new_device)));
+                            continue;
+                        }
+                        if network && !snapshot_loaded && let Some(q)=queue.as_mut()
+                            && let Ok(Some(snapshot))=q.cached(selected.as_deref()){
+                            snapshot_loaded=true;
+                            emit(&events,&wake,Event::Snapshot(snapshot,started));
+                            let _=q.report();
+                        }
+                        log::warn!("Could not load snapshot: {error}");
                         snapshot_failures=snapshot_failures.saturating_add(1);
                         // A request spanning suspend can expire as soon as the
                         // machine wakes. Keep the cached conversation and give
                         // a fresh request a chance before showing an error.
-                        let delay=if snapshot_failures==1 {1} else {10};
-                        snapshot_retry_at=Some(tokio::time::Instant::now()+Duration::from_secs(delay));
+                        let delay=retry_delay(snapshot_failures);
+                        snapshot_retry_at=Some(tokio::time::Instant::now()+delay);
+                        if network {interval.reset_after(delay);}
                         if !snapshot_loaded || snapshot_failures>1 {
-                            emit(&events,&wake,Event::SnapshotFailed(SNAPSHOT_LOAD_ERROR.into()));
+                            let message = if config.connect.is_some() { SSH_LOAD_ERROR } else { SNAPSHOT_LOAD_ERROR };
+                            emit(&events,&wake,Event::SnapshotFailed(message.into()));
                         }
                     },
                 }
             },
-            _=call_tick.tick(), if preview_call.as_ref().is_some_and(|c| !c.ended() && (c.camera || c.peer_camera))=>{
+            _=expiry_tick.tick(), if preview_call.is_some()=>{
+                if preview_call.as_ref().is_some_and(|call| call.expired()) {
+                    preview_call=None;
+                    alerts.call(None);
+                    if let Some(app)=wake.lock().ok().and_then(|w|w.app.clone()){
+                        app.update_if(|state,_|state.expire_call());
+                    }
+                }
+            },
+            _=call_tick.tick(), if preview_call.as_ref().is_some_and(|c| !c.ended() && (c.camera || (c.phase=="active" && c.peer_camera)))=>{
                 use std::sync::atomic::Ordering;
                 let Some(call)=preview_call.clone() else { continue };
                 if preview_id != call.id {
@@ -1260,12 +1583,18 @@ async fn worker(
                 }
                 if frames_in_flight.swap(true,Ordering::AcqRel) { continue; }
                 let (remote,events,wake,sequences,frame_pending,in_flight)=(remote.clone(),events.clone(),wake.clone(),sequences.clone(),frame_pending.clone(),frames_in_flight.clone());
+                let calls=desktop_calls.clone();
                 assets.spawn(async move {
                     for (index,local) in [false,true].into_iter().enumerate() {
                         if frame_pending[index].load(Ordering::Acquire) { continue; }
                         let after=sequences.lock().unwrap_or_else(|e|e.into_inner())[index];
-                        let Ok(value)=remote.request("brazap/call/frame",json!({"id":call.id,"local":local,"after":after})).await else { continue };
-                        let Ok(Some(frame))=serde_json::from_value::<Option<crate::calling::PreviewFrame>>(value["frame"].clone()) else { continue };
+                        let frame=if network{
+                            calls.preview(&call.id,local,after)
+                        }else{
+                            let Ok(value)=remote.request("brazap/call/frame",json!({"id":call.id,"local":local,"after":after})).await else { continue };
+                            serde_json::from_value(value["frame"].clone()).ok().flatten()
+                        };
+                        let Some(frame)=frame else{continue};
                         // Sequences are process-wide, so a reply that outlives its call is harmless.
                         sequences.lock().unwrap_or_else(|e|e.into_inner())[index]=frame.sequence;
                         use base64::Engine;
@@ -1286,40 +1615,66 @@ async fn worker(
                     in_flight.store(false,Ordering::Release);
                 });
             },
-            _=interval.tick()=>{
-                // Hidden in the tray or minimized: the heartbeat keeps its 700 ms
-                // pace (the service's activation lease is five seconds), while
-                // the full snapshot refreshes about every 3.5 seconds.
-                if !visible {
-                    hidden_ticks=hidden_ticks.wrapping_add(1);
-                    if hidden_ticks%5!=0 {
-                        let remote=remote.clone();let viewing=viewing.clone();let events=events.clone();let wake=wake.clone();
-                        assets.spawn(async move {
-                            if let Ok(Ok(activation)) = tokio::time::timeout(Duration::from_secs(3), remote.request("brazap/desktop",json!({"pid":std::process::id(),"chat":viewing,"focused":focused}))).await
-                                && activation["activate"].as_bool() == Some(true) {
-                                emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
-                            }
-                        });
-                        continue;
-                    }
-                }
+            _=interval.tick(),if !denied=>{
+                // Keep a single cursor in flight, even in the tray. Unchanged
+                // revisions below need only a heartbeat, not a full snapshot.
                 if snapshot_pending || snapshot_retry_at.is_some_and(|at| tokio::time::Instant::now() < at) { continue; }
                 snapshot_pending=true;
+                let notices=alerts.request();
+                let focused=alerts::foreground(focused,visible);
+                let force=std::mem::take(&mut force_refresh)||snapshot_failures>0;
                 let generation=snapshot_generation;
+                let owned=instance.owned.clone();
+                let previous=local_snapshot.filter(|(_,at)| !force && at.elapsed()<Duration::from_secs(15));
                 let remote=remote.clone();let done=snapshot_done.clone();let requested=selected.clone();let viewing=viewing.clone();let events=events.clone();let wake=wake.clone();
                 // Keep the worker available for chat selection and page loads
                 // while the complete sidebar snapshot is being assembled.
                 assets.spawn(async move {
-                    if let Ok(Ok(activation)) = tokio::time::timeout(Duration::from_secs(3), remote.request("brazap/desktop",json!({"pid":std::process::id(),"chat":viewing,"focused":focused}))).await
-                        && activation["activate"].as_bool() == Some(true) {
-                        emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
+                    let mut activation = Value::Null;
+                    if network {
+                        let started=Instant::now();
+                        let fetch=async {
+                            let mut value=remote.request("brazap/sync",json!({"pid":std::process::id(),"viewing":viewing,"chat":requested,"focused":focused,"force":force,"notices":notices})).await?;
+                            activation=value["activation"].take();
+                            if activation["activate"]==true{
+                                emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
+                            }
+                            if activation["pending"]==true {
+                                let clients=remote.request("brazap/mcp_clients",json!({})).await.map_err(|e|format!("{e:#}"));
+                                emit(&events,&wake,Event::Mcp("clients",clients));
+                            }
+                            Ok::<Option<Snapshot>,anyhow::Error>(serde_json::from_value(value["snapshot"].take())?)
+                        };
+                        let result=match tokio::time::timeout(Duration::from_secs(18),fetch).await{
+                            Ok(result)=>result,
+                            Err(error)=>Err(error.into()),
+                        };
+                        let _=done.send((generation,requested,started,result,activation));
+                        return;
+                    }
+                    if let Ok(Ok(heartbeat)) = tokio::time::timeout(Duration::from_secs(3), remote.request("brazap/desktop",json!({"pid":std::process::id(),"chat":viewing,"focused":focused,"notices":notices}))).await {
+                        activation=heartbeat;
+                        if activation["activate"]==true {
+                            emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
+                        }
+                        // Older services omit the revision and keep the full poll.
+                        if previous.is_some_and(|(revision,_)| activation["revision"].as_u64()==Some(revision)) {
+                            let _=done.send((generation,requested,Instant::now(),Ok(None),activation));
+                            return;
+                        }
                     }
                     let started=Instant::now();
-                    let result=match tokio::time::timeout(Duration::from_secs(15),remote.snapshot(requested.as_deref())).await {
-                        Ok(result)=>result.map_err(|error|format!("{error:#}")),
-                        Err(error)=>Err(error.to_string()),
+                    let fetch=async {
+                        match owned {
+                            Some(service) => service.snapshot(requested.clone()).await,
+                            None => remote.snapshot(requested.as_deref()).await,
+                        }
                     };
-                    let _=done.send((generation,requested,started,result));
+                    let result=match tokio::time::timeout(Duration::from_secs(15),fetch).await {
+                        Ok(result)=>result.map(Some),
+                        Err(error)=>Err(error.into()),
+                    };
+                    let _=done.send((generation,requested,started,result,activation));
                 });
             }
         }
@@ -1387,7 +1742,8 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     );
     MESSAGE_COUNT.store(state.timeline.len(), Relaxed);
     crate::diagnostics::IMAGE_TEXTURES.set(IMAGE_BYTES.load(Relaxed) as usize);
-    let mut changed = false;
+    let mut changed = updates::poll_server(state, tx);
+    changed |= preferences::search::poll(state);
     while let Ok(event) = state.rx.try_recv() {
         match event {
             Event::MediaCopied(generation, result) => {
@@ -1514,13 +1870,92 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                     changed = true;
                 }
             }
+            Event::Queued(jobs) => {
+                state.queued(jobs);
+                changed = true;
+            }
+            Event::Cancelled(id) => {
+                state.drop_local_send(&id);
+                changed = true;
+            }
+            Event::LinkCode(code) => {
+                if state.linking {
+                    state.link_code = Some(code);
+                }
+                changed = true;
+            }
+            Event::LinkFailed => {
+                state.link_code = None;
+                state.linking = false;
+                state.startup_error =
+                    Some("Access was not granted. Try again or use an invitation.".into());
+                changed = true;
+            }
+            Event::LinkDevice(id, request) => {
+                state.authenticated = false;
+                state.offline = false;
+                state.snapshot = Snapshot::default();
+                state.selected = None;
+                state.clear_delivery_state();
+                state.sync_id = Some(id);
+                state.link_code = None;
+                state.linking = request;
+                state.startup_error = None;
+                if request {
+                    let _ = state.tx.send(Command::LinkDevice(String::new()));
+                }
+                changed = true;
+            }
             Event::SnapshotFailed(error) => {
+                state.linking = false;
+                if state.authenticated
+                    && error == SSH_LOAD_ERROR
+                    && state.snapshot.delivery_scope.is_some()
+                {
+                    state.offline = true;
+                    changed = true;
+                    continue;
+                }
+                if state.updating_server.is_some() && error == SSH_LOAD_ERROR {
+                    continue;
+                }
                 if state.authenticated || state.qr.is_some() {
                     state.error = Some(error);
                 } else {
                     state.startup_error = Some(error);
                 }
                 changed = true;
+            }
+            Event::ServerUpdateRejected(version) => {
+                if state
+                    .updating_server
+                    .as_ref()
+                    .is_some_and(|p| p.version == version)
+                {
+                    state.updating_server = None;
+                    state.error = Some("Could not update the server. Try again.".into());
+                    let _ = state.tx.send(Command::Refresh);
+                    changed = true;
+                }
+            }
+            Event::DesktopUpdate(update) => {
+                if update.channel == state.snapshot.settings.update_channel {
+                    let server = &mut state.snapshot.updates;
+                    // A desktop can discover a release just after the server's
+                    // periodic check. Request the matching server download now.
+                    if update.downloaded
+                        && update.newer_than(&server.current)
+                        && server.channel == update.channel
+                        && server.server_ready == Some(false)
+                        && !server.newer_than(&server.current)
+                        && !matches!(server.status.as_str(), "checking" | "downloading")
+                    {
+                        server.status = "checking".into();
+                        let _ = state.tx.send(Command::Update);
+                    }
+                    state.desktop_update = Some(update);
+                    changed = true;
+                }
             }
             Event::Update(result) => {
                 match result {
@@ -1590,20 +2025,11 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             }
             Event::Search(request, result) => {
                 let result = result.map(|mut results| {
-                    results.chats.retain(|hit| {
-                        chat_actions::keep_search_chat(
-                            &state.chat_actions,
-                            &state.snapshot.chats,
-                            &hit.jid,
-                        )
-                    });
-                    results.messages.retain(|hit| {
-                        chat_actions::keep_search_chat(
-                            &state.chat_actions,
-                            &state.snapshot.chats,
-                            &hit.chat.jid,
-                        )
-                    });
+                    chat_actions::retain_search_results(
+                        &state.chat_actions,
+                        &state.snapshot.chats,
+                        [&mut results],
+                    );
                     results
                 });
                 if request.global {
@@ -1626,7 +2052,7 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                             state.has_older = page.has_older;
                             state.has_newer = page.has_newer;
                             state.history_focus = page.has_newer;
-                            state.timeline = page.messages;
+                            state.replace_timeline(page.messages);
                             state.request_chat_media();
                             let sender = state
                                 .timeline
@@ -1779,6 +2205,9 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                 changed = true;
             }
             Event::Edited(original, result) => {
+                state
+                    .queued_edits
+                    .remove(&(original.chat.clone(), original.id.clone()));
                 let message = match result {
                     Ok(message) => message,
                     Err(error) => {
@@ -1969,28 +2398,21 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             }
         }
     }
-    if state
-        .snapshot
-        .live_call
-        .as_ref()
-        .is_some_and(|c| !c.ended())
+    if let Some(call) = state.snapshot.live_call.as_ref()
+        && call.phase != "elsewhere"
         && elapsed >= state.call.next_tick
     {
-        state.call.next_tick = elapsed + 1.0;
-        tx.wake_after(Duration::from_secs(1));
+        if !state.expire_call() {
+            state.call.next_tick = elapsed + 1.0;
+            tx.wake_after(Duration::from_secs(1));
+        }
         changed = true;
     }
     changed |= startup::sync_art(state);
     state.update_viewing();
     changed |= state.update_picker_query(tx);
     let visible = tx.window_visible();
-    if visible != state.window_visible {
-        state.window_visible = visible;
-        if visible {
-            state.mcp.force = true;
-        }
-        let _ = state.tx.send(Command::Visible(visible));
-    }
+    state.set_visibility(visible);
     state.poll_mcp(elapsed, tx);
     if visible {
         state.update_animations();
@@ -2079,6 +2501,7 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= media::poll_picture(state);
+    changed |= stories::expire(state, tx);
     changed |= stories::poll(state, elapsed, tx);
     changed |= search::poll(state, elapsed, tx);
     if let Some(at) = state.composer_focus_at {
@@ -2199,10 +2622,46 @@ fn receive_snapshot(
         return false;
     }
     let mut recovered = state.startup_error.take().is_some();
+    recovered |= state.offline != snapshot.offline;
+    state.offline = snapshot.offline;
+    if !snapshot.offline {
+        recovered |= updates::confirm_server(state, &snapshot, tx);
+    }
+    if state.snapshot.delivery_scope.is_some()
+        && state.snapshot.delivery_scope != snapshot.delivery_scope
+    {
+        state.clear_delivery_state();
+    }
+    if state.snapshot.device_requests != snapshot.device_requests {
+        state.preferences.decision_error = false;
+        if state.preferences.open && state.preferences.page == preferences::Page::Devices {
+            let _ = state
+                .tx
+                .send(Command::Preferences("devices", json!({"action":"devices"})));
+        }
+    }
+    if state.sync_id.take().is_some() {
+        state.link_code = None;
+        state.sync_edit = TextEdit::new("");
+        state.linking = false;
+        recovered = true;
+    }
+    if state.config.connect.is_some()
+        && state.snapshot.server_instance.is_some()
+        && state.snapshot.server_instance != snapshot.server_instance
+    {
+        state.preferences.settings_revision = 0;
+        state.preferences.mcp_override = None;
+        state.mcp = Default::default();
+        state.sync_completed = None;
+    }
     // Clear only the refresh error: a successful poll must not dismiss an
     // unrelated send, attachment, or update failure. Do this even when the
     // snapshot itself is unchanged so the recovery schedules a redraw.
-    if state.error.as_deref() == Some(SNAPSHOT_LOAD_ERROR) {
+    if matches!(
+        state.error.as_deref(),
+        Some(SNAPSHOT_LOAD_ERROR | SSH_LOAD_ERROR)
+    ) {
         state.error = None;
         recovered = true;
     }
@@ -2218,6 +2677,8 @@ fn receive_snapshot(
             chat.unread = 0;
         }
     }
+    // Older servers retain the ended call until manually dismissed.
+    snapshot.live_call = snapshot.live_call.filter(|call| !call.expired());
     let previous = state.snapshot.live_call.clone();
     let call_changed = previous != snapshot.live_call;
     state.update_call(previous.as_ref(), snapshot.live_call.as_ref());
@@ -2237,7 +2698,7 @@ fn receive_snapshot(
                     .is_some_and(|jid| !snapshot.chats.iter().any(|chat| chat.matches_jid(jid)))
             {
                 state.selected = None;
-                state.timeline.clear();
+                state.clear_timeline();
                 if state
                     .forwarding
                     .as_ref()
@@ -2276,6 +2737,10 @@ fn receive_snapshot(
     {
         state.chat_actions.clear();
     }
+    // A delayed snapshot or an older server may include expired statuses.
+    let now = crate::model::now();
+    snapshot.statuses.retain(|u| u.expires_at() > now);
+    state.merge_device_settings(&mut snapshot);
     let reconciled = state.project_chat_actions(&mut snapshot, started);
     // Every handled WhatsApp event (presence, receipts, typing) bumps the
     // revision. When that is all that changed, skip the merge and the rebuild.
@@ -2362,17 +2827,15 @@ fn receive_snapshot(
             state.preferences.value = snapshot.settings.clone();
         }
         state.sync_density_layout();
-        let chat_actions = &state.chat_actions;
-        let visible =
-            |jid: &str| chat_actions::keep_search_chat(chat_actions, &snapshot.chats, jid);
-        for panel in [
-            &mut state.search,
-            &mut state.chat_search,
-            &mut state.global_search,
-        ] {
-            panel.results.chats.retain(|hit| visible(&hit.jid));
-            panel.results.messages.retain(|hit| visible(&hit.chat.jid));
-        }
+        chat_actions::retain_search_results(
+            &state.chat_actions,
+            &snapshot.chats,
+            [
+                &mut state.search.results,
+                &mut state.chat_search.results,
+                &mut state.global_search.results,
+            ],
+        );
         if !state.authenticated {
             state.close_search();
             if state.global_search.open {
@@ -2380,7 +2843,16 @@ fn receive_snapshot(
             }
         }
         let refreshed = state.snapshot.revision != snapshot.revision;
+        let statuses_changed = state.snapshot.statuses != snapshot.statuses;
+        let transcription_changed = state.snapshot.settings.transcription.enabled
+            != snapshot.settings.transcription.enabled;
         state.snapshot = snapshot;
+        if transcription_changed {
+            state.refresh_transcription();
+        }
+        if statuses_changed {
+            stories::sync_statuses(state, tx);
+        }
         state.update_badge();
         state.open_pending_link();
         if state.section == Section::Status {
@@ -2428,6 +2900,19 @@ impl State {
 
     fn receive_call_result(&mut self, result: Result<Value, String>) {
         self.call.pending = false;
+        if let Ok(data) = &result
+            && let Some(id) = data["disconnected"].as_str()
+            && self
+                .snapshot
+                .live_call
+                .as_ref()
+                .is_some_and(|c| c.id == id && !c.ended())
+        {
+            // A revoked desktop may never receive the terminal snapshot.
+            let previous = self.snapshot.live_call.take();
+            self.update_call(previous.as_ref(), None);
+            self.error = Some("Could not connect the call. Please try again.".into());
+        }
         if let Err(error) = result {
             log::warn!("Call action failed: {error}");
             let message = if locale::has_key(&error) {
@@ -2477,7 +2962,7 @@ impl State {
                 .iter()
                 .any(|cursor| cursor.id == message.id && cursor.sender == message.sender)
         };
-        self.timeline.retain(|message| !gone(message));
+        self.retain_timeline(|message| !gone(message));
         self.snapshot.messages.retain(|message| !gone(message));
         self.gallery.retain(|message| !gone(message));
         self.pending_sends.retain(|_, (message, _)| !gone(message));
@@ -2494,11 +2979,45 @@ impl State {
         {
             self.cancel_edit();
         }
-        self.visible_media.retain(|(sender, id)| {
-            !deleted
+    }
+
+    fn clear_timeline(&mut self) {
+        if !self.timeline.is_empty() {
+            self.timeline.clear();
+            self.timeline_version = self.timeline_version.wrapping_add(1);
+        }
+    }
+
+    fn replace_timeline(&mut self, messages: Vec<crate::model::Message>) {
+        if self.timeline.len() != messages.len()
+            || self
+                .timeline
                 .iter()
-                .any(|cursor| cursor.sender == *sender && cursor.id == *id)
-        });
+                .zip(&messages)
+                .any(|(old, new)| old.id != new.id || old.sender != new.sender)
+        {
+            self.timeline_version = self.timeline_version.wrapping_add(1);
+        }
+        self.timeline = messages;
+    }
+
+    fn retain_timeline(&mut self, keep: impl FnMut(&crate::model::Message) -> bool) {
+        let previous_len = self.timeline.len();
+        self.timeline.retain(keep);
+        if self.timeline.len() != previous_len {
+            self.timeline_version = self.timeline_version.wrapping_add(1);
+        }
+    }
+
+    fn visible_messages(&self) -> &[crate::model::Message] {
+        let (version, range) = &self.visible_timeline;
+        if *version != self.timeline_version
+            || self.section != Section::Messages
+            || self.preferences.open
+        {
+            return &[];
+        }
+        self.timeline.get(range.clone()).unwrap_or_default()
     }
     fn merge_messages(&mut self, incoming: Vec<crate::model::Message>) {
         let mut incoming = incoming;
@@ -2542,20 +3061,33 @@ impl State {
                 .filter(|(m, _)| self.selected.as_deref() == Some(&m.chat))
                 .map(|(m, _)| m.clone()),
         );
-        // Your reaction stays as you set it until a snapshot carries it (or 20 s pass).
-        self.pending_reactions
-            .retain(|_, (_, at)| at.elapsed() < Duration::from_secs(20));
+        // Keep pending changes visible through older cached snapshots.
+        self.pending_reactions.retain(|key, (_, at)| {
+            self.queued_reactions.contains(key) || at.elapsed() < Duration::from_secs(20)
+        });
         for message in &mut incoming {
             let key = (message.chat.clone(), message.id.clone());
+            if message.from_me
+                && message.deleted_at.is_none()
+                && let Some(text) = self.queued_edits.get(&key)
+            {
+                message.text.clone_from(text);
+                message.mentions.clear();
+                message.link_preview = None;
+                message.edited = true;
+            }
             if let Some((emoji, _)) = self.pending_reactions.get(&key) {
                 let mine = message.reactions.iter().find(|r| r.sender == "self");
-                if mine.map(|r| r.emoji.as_str()).unwrap_or("") == emoji {
+                if !self.queued_reactions.contains(&key)
+                    && mine.map(|r| r.emoji.as_str()).unwrap_or("") == emoji
+                {
                     self.pending_reactions.remove(&key);
                 } else {
                     react_locally(message, emoji);
                 }
             }
         }
+        let mut keys_changed = false;
         for mut message in incoming {
             if let Some(existing) = self.timeline.iter_mut().find(|m| {
                 m.chat == message.chat
@@ -2589,13 +3121,23 @@ impl State {
                     }
                     message.status = existing.status.clone();
                 }
+                keys_changed |= existing.sender != message.sender;
                 *existing = message;
             } else {
                 self.timeline.push(message);
+                keys_changed = true;
             }
         }
-        self.timeline
-            .sort_by(|a, b| (a.timestamp, &a.id, &a.sender).cmp(&(b.timestamp, &b.id, &b.sender)));
+        let order = |a: &crate::model::Message, b: &crate::model::Message| {
+            (a.timestamp, &a.id, &a.sender).cmp(&(b.timestamp, &b.id, &b.sender))
+        };
+        if !self.timeline.is_sorted_by(|a, b| order(a, b).is_le()) {
+            self.timeline.sort_by(order);
+            keys_changed = true;
+        }
+        if keys_changed {
+            self.timeline_version = self.timeline_version.wrapping_add(1);
+        }
     }
 
     /// Chats with unread messages, leaving out muted and archived ones.
@@ -2676,12 +3218,23 @@ impl State {
         }
     }
 
+    fn set_visibility(&mut self, visible: bool) {
+        if self.window_visible != visible {
+            self.window_visible = visible;
+            self.mcp.force |= visible;
+            let _ = self.tx.send(Command::Visible(visible));
+            self.update_viewing();
+        }
+    }
+
     fn update_viewing(&mut self) {
         let chat = if self.focused
+            && self.window_visible
             && self.authenticated
             && self.section == Section::Messages
             && !self.preferences.open
             && !self.mcp.awaiting()
+            && self.device_prompt().is_none()
             && !self.details
             && self.contact.is_none()
             && self.viewer.is_none()
@@ -2692,13 +3245,20 @@ impl State {
                 .snapshot
                 .live_call
                 .as_ref()
-                .is_none_or(|_| self.call.minimized)
+                .is_none_or(|c| c.phase == "elsewhere" || self.call.minimized)
         {
             self.selected.clone()
         } else {
             None
         };
         if chat != self.viewing_sent {
+            if let Some(chat) = chat.as_deref() {
+                for row in &mut self.snapshot.chats {
+                    if row.matches_jid(chat) {
+                        row.unread = 0;
+                    }
+                }
+            }
             self.viewing_sent = chat.clone();
             let _ = self.tx.send(Command::Viewing(chat));
         }
@@ -2780,14 +3340,9 @@ impl State {
         self.typing_text = self.draft.text.clone();
         self.typing_sent_at = 0;
         self.selected = Some(chat.clone());
-        for row in &mut self.snapshot.chats {
-            if row.matches_jid(&chat) {
-                row.unread = 0;
-            }
-        }
         self.snapshot.current_chat = self.snapshot.chats.iter().find(|c| c.jid == chat).cloned();
         self.snapshot.messages.clear();
-        self.timeline.clear();
+        self.clear_timeline();
         self.loading_chat = true;
         self.merge_messages(Vec::new());
         self.has_older = true;
@@ -2800,7 +3355,6 @@ impl State {
         self.gallery_next = None;
         self.gallery_loading = false;
         self.media_menu = None;
-        self.visible_media.clear();
         self.prefetched.clear();
         self.transcript_request.clear();
         self.transcript_generation
@@ -2853,13 +3407,13 @@ impl State {
     /// Sends a sticker without holding up anything else, so several can go out in a row.
     /// It shows in the chat at once, drawn from the picker's copy, while it uploads.
     fn send_sticker(&mut self, chat: String, hash: String, tx: &mut Tx) {
-        if self.snapshot.connection.phase != Phase::Connected {
+        if !self.can_compose() {
             return;
         }
         self.error = None;
         let reply = self.reply.take().filter(|r| r.chat == chat);
         let message = Message {
-            id: crate::outbox::new_id(),
+            id: crate::outbox::desktop_id(),
             chat: chat.clone(),
             sender: "self".into(),
             from_me: true,
@@ -2874,8 +3428,7 @@ impl State {
         let id = message.id.clone();
         self.show_pending([(message, target.clone())], tx);
         if self
-            .tx
-            .send(Command::SendSticker(chat, hash, id.clone(), target))
+            .dispatch(Command::SendSticker(chat, hash, id.clone(), target))
             .is_err()
         {
             self.fail_local_send(&id, "The local service stopped".into());
@@ -2920,8 +3473,9 @@ impl State {
     /// Removes a local copy the service never staged, before its draft returns.
     fn drop_local_send(&mut self, id: &str) {
         self.pending_sends.remove(id);
-        self.timeline
-            .retain(|m| !(m.id == id && m.from_me && !crate::outbox::confirmed(&m.status)));
+        self.retain_timeline(|m| {
+            !(m.id == id && m.from_me && !crate::outbox::confirmed(&m.status))
+        });
     }
 
     fn media_send_pending(&self, message: &Message) -> bool {
@@ -2974,6 +3528,10 @@ impl State {
         if text == original.text {
             return;
         }
+        if original.status == "sending" {
+            let _ = self.tx.send(Command::Revise(original.id, Some(text)));
+            return;
+        }
         if let Some(reason) = original.edit_blocker(crate::model::now()) {
             self.error = Some(reason.into());
             return;
@@ -2987,7 +3545,10 @@ impl State {
         edited.edited_at = Some(crate::model::now());
         self.merge_messages(vec![edited]);
         self.error = None;
-        if self.tx.send(Command::Edit(original.clone(), text)).is_err() {
+        if self
+            .dispatch(Command::Edit(original.clone(), text))
+            .is_err()
+        {
             self.merge_messages(vec![original]);
             self.error = Some("The local service stopped".into());
         }
@@ -2998,7 +3559,7 @@ impl State {
             return;
         }
         if self.busy
-            || self.snapshot.connection.phase != Phase::Connected
+            || !self.can_compose()
             || self.recording.is_some()
             || self.attachments.is_some()
             || self.draft.text.trim().is_empty()
@@ -3010,7 +3571,7 @@ impl State {
             let draft = self.draft.text.clone();
             let (text, mentions, mentions_everyone) = self.outgoing_text(&chat, &draft);
             let message = Message {
-                id: crate::outbox::new_id(),
+                id: crate::outbox::desktop_id(),
                 chat: chat.clone(),
                 sender: "self".into(),
                 from_me: true,
@@ -3029,11 +3590,14 @@ impl State {
             self.drafts.remove(&chat);
             self.error = None;
             self.show_pending([(message.clone(), target.clone())], tx);
-            self.queue_text(message, target);
+            self.queue_text(message, target, false);
         }
     }
-    fn queue_text(&mut self, message: Message, reply: Option<MessageCursor>) {
-        if self.tx.send(Command::Send(message.clone(), reply)).is_err() {
+    fn queue_text(&mut self, message: Message, reply: Option<MessageCursor>, retry: bool) {
+        if self
+            .dispatch(Command::Send(message.clone(), reply, retry))
+            .is_err()
+        {
             self.fail_local_send(&message.id, "The local service stopped".into());
         }
     }
@@ -3050,7 +3614,7 @@ impl State {
             .insert(message.id.clone(), (message.clone(), reply.clone()));
         self.merge_messages(vec![message.clone()]);
         self.error = None;
-        self.queue_text(message, reply);
+        self.queue_text(message, reply, true);
     }
 }
 
@@ -3103,7 +3667,7 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
     // An MCP authorization request needs an explicit answer. Let focus traversal
     // and the focused control handle Tab, Return and Space; block other shortcuts
     // so they cannot act on the conversation behind the modal.
-    if s.mcp.awaiting() {
+    if s.mcp.awaiting() || s.device_prompt().is_some() {
         let navigation = matches!(&event.key, rune::Key::Tab | rune::Key::Enter)
             || matches!(&event.key, rune::Key::Text(text) if text == " ");
         return !navigation;
@@ -3195,12 +3759,18 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
         if s.contact.take().is_some() {
             return true;
         }
-        if s.preferences.open {
-            s.preferences.open = false;
-            return true;
-        }
         if s.diagnostics.open {
             s.diagnostics.open = false;
+            return true;
+        }
+        if s.preferences.open {
+            if s.reset_settings_search() {
+                tx.focus(s.preferences.page.tab_key(), true);
+                return true;
+            }
+            s.preferences.open = false;
+            tx.focus("settings", true);
+            tx.instant();
             return true;
         }
         if s.viewer.is_some() {
@@ -3244,6 +3814,9 @@ fn on_key(s: &mut State, event: &rune::KeyEvent, tx: &mut Tx) -> bool {
             return true;
         }
         if s.details {
+            if s.preferences.select_menu.take().is_some() {
+                return true;
+            }
             s.details = false;
             s.gallery.clear();
             s.trim_images();
@@ -3431,25 +4004,22 @@ impl State {
         let Some(chat) = self.selected.clone() else {
             return;
         };
-        if !self.snapshot.settings.transcription.enabled
+        let automatic = self.snapshot.settings.transcription.enabled;
+        if (!automatic && (!redo || retry.is_empty()))
             || self.snapshot.transcription.status == "unsupported"
         {
             return;
         }
         let items: Vec<(String, String)> = self
-            .timeline
+            .visible_messages()
             .iter()
             .rev()
             .filter(|m| {
                 m.kind == "audio"
-                    && self
-                        .visible_media
-                        .iter()
-                        .any(|(sender, id)| *sender == m.sender && *id == m.id)
                     && (retry
                         .iter()
                         .any(|(sender, id)| *sender == m.sender && *id == m.id)
-                        || !self.transcript(m).is_some_and(|t| t.finished()))
+                        || (automatic && !self.transcript(m).is_some_and(|t| t.finished())))
             })
             .map(|m| (m.sender.clone(), m.id.clone()))
             .collect();
@@ -3479,6 +4049,14 @@ impl State {
             retry,
             redo,
         ));
+    }
+
+    fn refresh_transcription(&mut self) {
+        self.transcript_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.transcript_request.clear();
+        self.transcripts.retain(|_, t| t.finished());
+        self.request_transcripts(Vec::new(), false);
     }
 
     /// The newest transcript of a voice message: polled results first, then
@@ -3518,16 +4096,11 @@ impl State {
                     .send(Command::Prefetch(chat.clone(), items.to_vec()));
             }
         }
-        let visible: Vec<_> = self
-            .timeline
-            .iter()
-            .filter(|m| {
-                self.visible_media
-                    .iter()
-                    .any(|(sender, id)| *sender == m.sender && *id == m.id)
-            })
-            .cloned()
-            .collect();
+        self.request_visible_chat_media();
+    }
+
+    fn request_visible_chat_media(&mut self) {
+        let visible = self.visible_messages().to_vec();
         for m in visible {
             if m.link_preview.is_some() {
                 let request = AssetRequest::LinkPreview {
@@ -3599,6 +4172,8 @@ impl State {
     }
 
     fn open_details(&mut self) {
+        self.preferences.select_menu = None;
+        self.preferences.error = None;
         self.details = true;
         self.error = None;
         self.gallery.clear();
@@ -3749,12 +4324,11 @@ impl State {
 }
 
 fn state_call_open(s: &State) -> bool {
-    s.snapshot.live_call.is_some() && !s.call.minimized
-}
-
-#[cfg(target_os = "windows")]
-pub(crate) fn call_notification_text(value: &str, language: &str) -> String {
-    locale::in_language(value, language)
+    s.snapshot
+        .live_call
+        .as_ref()
+        .is_some_and(|c| c.phase != "elsewhere")
+        && !s.call.minimized
 }
 
 /// Shows your reaction on a message: `emoji` replaces yours, or an empty one removes it.

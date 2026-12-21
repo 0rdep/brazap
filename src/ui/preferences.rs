@@ -1,11 +1,21 @@
-use super::{Command, State, view::*};
-use crate::settings::Settings;
-use rune::{Color, El, Icon, ScrollSpec, col, el, icon, row};
-use rune_kit::{Switch, glyphs};
+use super::{Command, State, locale, view::*};
+use crate::settings::{DesktopSettings, Settings};
+use rune::{Color, El, Icon, ScrollSpec, Transition, Tx, col, el, icon, row, tok::motion};
+use rune_kit::{
+    Switch, glyphs,
+    headless::{RadioGroup, RadioItem},
+};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 mod about;
+mod devices;
+pub(super) use devices::{device_modal, link_device};
+mod appearance;
+mod navigation;
+pub(super) mod notifications;
+pub(super) mod search;
+use search::target;
 mod shortcuts;
 
 const MINUS: Icon = Icon {
@@ -35,11 +45,13 @@ pub(super) enum Page {
     Storage,
     Shortcuts,
     Mcp,
+    Connection,
+    Devices,
     Debug,
     About,
 }
 impl Page {
-    pub(super) const ALL: [Self; 9] = [
+    pub(super) const ALL: [Self; 11] = [
         Self::Appearance,
         Self::Notifications,
         Self::Privacy,
@@ -47,6 +59,8 @@ impl Page {
         Self::Storage,
         Self::Shortcuts,
         Self::Mcp,
+        Self::Connection,
+        Self::Devices,
         Self::Debug,
         Self::About,
     ];
@@ -60,6 +74,8 @@ impl Page {
             Self::Storage => "Storage",
             Self::Shortcuts => "Shortcuts",
             Self::Mcp => "MCP",
+            Self::Connection => "Connection mode",
+            Self::Devices => "Sync devices",
             Self::Debug => "Debug",
             Self::About => "About",
         }
@@ -68,11 +84,14 @@ impl Page {
 #[derive(Default)]
 pub(super) struct Panel {
     pub open: bool,
+    search: search::Search,
     pub page: Page,
     pub value: Settings,
     pub loading: bool,
     pub saving: bool,
     save_value: Option<Settings>,
+    device: Option<DesktopSettings>,
+    legacy_defaults: Option<DesktopSettings>,
     pub settings_revision: u64,
     pub report: Value,
     pub privacy: BTreeMap<String, String>,
@@ -81,18 +100,32 @@ pub(super) struct Panel {
     pub logout: bool,
     pub logging_out: bool,
     pub confirm_cache: bool,
-    /// The speech model whose Delete was pressed once and awaits confirmation.
-    pub speech_delete: Option<&'static str>,
+    pub(super) select_menu: Option<&'static str>,
     /// `BRAZAP_MCP` override reported by the running service.
     pub mcp_override: Option<bool>,
-    about_width: f32,
+    devices: Vec<String>,
+    names: BTreeMap<String, String>,
+    invitation_open: bool,
+    show_id: bool,
+    pub decision_error: bool,
+    deciding: bool,
+    pub tools_open: bool,
+    pub tool_collapsed: [bool; 2],
+    current_device: Option<String>,
+    invitation: Option<(String, std::time::Instant)>,
+    device_pending: bool,
 }
 impl State {
-    pub(super) fn open_preferences(&mut self) {
+    pub(super) fn open_preferences(&mut self, tx: &mut Tx) {
+        if !self.preferences.open {
+            tx.instant();
+        }
         self.close_search();
+        self.preferences.search = Default::default();
         self.preferences.open = true;
+        self.preferences.select_menu = None;
+        tx.focus(self.preferences.page.tab_key(), tx.focus_visible());
         self.chat_filter_open = false;
-        self.preferences.speech_delete = None;
         if !self.preferences.saving {
             self.preferences.value = self.snapshot.settings.clone();
         }
@@ -104,6 +137,12 @@ impl State {
         self.contact = None;
         self.stop_voice();
         self.request_preference("get", json!({}));
+        if self.preferences.page == Page::Connection {
+            self.connection = ConnectionPanel::new(&self.config);
+        }
+        if self.preferences.page == Page::Devices {
+            self.preferences_page(Page::Devices);
+        }
     }
     fn request_preference(&self, action: &'static str, args: Value) {
         let _ = self.tx.send(Command::Preferences(action, args));
@@ -113,8 +152,7 @@ impl State {
         if self.preferences.logging_out {
             return;
         }
-        self.cancel_recording();
-        self.cancel_attachments();
+        self.clear_delivery_state();
         self.stop_voice();
         self.close_viewer();
         self.preferences.logging_out = true;
@@ -125,7 +163,7 @@ impl State {
         self.authenticated = false;
         self.selected = None;
         self.forwarding = None;
-        self.timeline.clear();
+        self.clear_timeline();
         self.loading_chat = false;
         self.history_generation = self.history_generation.wrapping_add(1);
         self.history_focus = false;
@@ -159,6 +197,41 @@ impl State {
         self.update_viewing();
         self.request_preference("logout", json!({}));
     }
+    pub(super) fn merge_device_settings(&mut self, snapshot: &mut crate::model::Snapshot) {
+        if self.config.connect.is_none() {
+            return;
+        }
+        let settings = &mut snapshot.settings;
+        if snapshot.revision < self.preferences.settings_revision {
+            *settings = self.snapshot.settings.clone();
+            return;
+        }
+        // Keep the server's values only for legacy whole-object saves. New
+        // desktops use the same per-device defaults as the alert worker.
+        self.preferences.legacy_defaults = Some(DesktopSettings::from_settings(settings));
+        if self.preferences.device.is_none() {
+            match DesktopSettings::load(&self.config) {
+                Ok(local) => self.preferences.device = local,
+                Err(error) => {
+                    log::warn!("Read desktop preferences: {error:#}");
+                    DesktopSettings::default().overlay(settings);
+                    settings.notifications.preview = false;
+                    return;
+                }
+            }
+        }
+        let mut local = self.preferences.device.clone().unwrap_or_default();
+        local.channel = settings.update_channel;
+        if self.preferences.device.as_ref() != Some(&local) {
+            if let Err(error) = local.save(&self.config) {
+                log::warn!("Save desktop preferences: {error:#}");
+                self.preferences.error = Some("Could not save settings.".into());
+            }
+            self.preferences.device = Some(local.clone());
+        }
+        local.overlay(settings);
+    }
+
     pub(super) fn edit_preferences(&mut self, change: impl FnOnce(&mut Settings)) {
         let previous = self.preferences.value.clone();
         change(&mut self.preferences.value);
@@ -166,6 +239,29 @@ impl State {
             return;
         }
         self.preferences.error = None;
+        if self.config.connect.is_some() {
+            let mut local = DesktopSettings::from_settings(&self.preferences.value);
+            local.channel = self.snapshot.settings.update_channel;
+            if self.preferences.device.as_ref() != Some(&local) {
+                if let Err(error) = local.save(&self.config) {
+                    log::warn!("Save desktop preferences: {error:#}");
+                    self.preferences.error = Some("Could not save settings.".into());
+                    self.preferences.value = previous;
+                    return;
+                }
+                local.overlay(&mut self.snapshot.settings);
+                self.preferences.device = Some(local);
+            }
+        }
+        let value = &self.preferences.value;
+        if value.notifications != previous.notifications
+            || value.appearance.language != previous.appearance.language
+        {
+            let _ = self.tx.send(Command::NotificationSettings(
+                value.notifications.clone(),
+                value.appearance.language.clone(),
+            ));
+        }
         self.sync_density_layout();
         self.sync_floating();
         if !self.preferences.saving {
@@ -173,27 +269,94 @@ impl State {
         }
     }
     fn save_preferences(&mut self) {
+        let mut value = self.preferences.value.clone();
+        let (action, args) = if self.config.connect.is_some() {
+            let patch = self.snapshot.settings.changes(&value);
+            if patch == json!({}) {
+                self.notice = Some(("Settings saved".into(), None));
+                return;
+            }
+            if self.snapshot.updates.server_ready.is_some() {
+                ("patch", patch)
+            } else {
+                if let Some(defaults) = &self.preferences.legacy_defaults {
+                    defaults.overlay(&mut value);
+                }
+                ("save", json!(value))
+            }
+        } else {
+            ("save", json!(value))
+        };
         self.preferences.saving = true;
         self.preferences.save_value = Some(self.preferences.value.clone());
-        self.request_preference("save", json!(self.preferences.value));
+        self.request_preference(action, args);
+    }
+    pub(super) fn reset_settings_search(&mut self) -> bool {
+        if self.preferences.search.edit.text.is_empty() {
+            return false;
+        }
+        self.preferences.search = Default::default();
+        true
     }
     pub(super) fn preferences_page(&mut self, page: Page) {
+        if page == Page::Connection {
+            self.connection = ConnectionPanel::new(&self.config);
+        }
+        self.preferences.search = Default::default();
         self.preferences.page = page;
-        self.preferences.speech_delete = None;
+        self.preferences.select_menu = None;
+        self.preferences.invitation = None;
+        self.sync_edit = rune::TextEdit::new("");
+        if page == Page::Devices {
+            self.request_preference("devices", json!({"action":"devices"}));
+        }
         self.preferences.error = None;
         if page == Page::Privacy {
             self.preferences.privacy_pending = true;
             self.request_preference("privacy", json!({}));
         }
         if page == Page::Mcp {
-            // Show pending and authorized clients as soon as the page opens.
-            self.mcp.force = true;
+            // The server may have restarted with a different OAuth origin.
+            self.mcp.refresh_status();
         }
         if matches!(page, Page::Debug | Page::Storage) {
             self.request_preference("get", json!({}));
         }
     }
     pub(super) fn receive_preferences(&mut self, action: &str, result: Result<Value, String>) {
+        if action == "device_decide" {
+            self.preferences.deciding = false;
+            self.preferences.decision_error = result.is_err();
+            if self.preferences.open && self.preferences.page == Page::Devices {
+                self.request_preference("devices", json!({"action":"devices"}));
+            }
+            let _ = self.tx.send(Command::Refresh);
+            return;
+        }
+        if matches!(action, "devices" | "invite" | "revoke") {
+            self.preferences.device_pending = false;
+            if !self.preferences.open || self.preferences.page != Page::Devices {
+                return;
+            }
+            self.preferences.error = None;
+            match result {
+                Err(error) => self.preferences.error = Some(error),
+                Ok(data) if action == "devices" => {
+                    self.preferences.current_device = data["current"].as_str().map(str::to_owned);
+                    self.preferences.names =
+                        serde_json::from_value(data["names"].clone()).unwrap_or_default();
+                    self.preferences.devices =
+                        serde_json::from_value(data["devices"].clone()).unwrap_or_default()
+                }
+                Ok(data) if action == "invite" => {
+                    self.preferences.invitation = data["code"]
+                        .as_str()
+                        .map(|v| (v.into(), std::time::Instant::now()))
+                }
+                Ok(_) => self.preferences_page(Page::Devices),
+            }
+            return;
+        }
         if action == "logout" {
             self.preferences.logging_out = false;
             if let Err(error) = result {
@@ -204,7 +367,7 @@ impl State {
             let _ = self.tx.send(Command::Refresh);
             return;
         }
-        if action == "save" {
+        if matches!(action, "save" | "patch") {
             self.preferences.saving = false;
             let Some(saved) = self.preferences.save_value.take() else {
                 return;
@@ -216,7 +379,24 @@ impl State {
                         .preferences
                         .settings_revision
                         .max(value["revision"].as_u64().unwrap_or(0));
-                    self.snapshot.settings = saved;
+                    let mut accepted = serde_json::from_value(value["settings"].clone())
+                        .unwrap_or_else(|_| saved.clone());
+                    if let Some(local) = &self.preferences.device {
+                        if self.snapshot.revision > self.preferences.settings_revision {
+                            accepted = self.snapshot.settings.clone();
+                        }
+                        local.overlay(&mut accepted);
+                        let pending = saved.changes(&self.preferences.value);
+                        self.preferences.value = accepted
+                            .patched(&pending)
+                            .unwrap_or_else(|_| accepted.clone());
+                    }
+                    let transcription_changed = self.snapshot.settings.transcription.enabled
+                        != accepted.transcription.enabled;
+                    self.snapshot.settings = accepted;
+                    if transcription_changed {
+                        self.refresh_transcription();
+                    }
                     if !newer {
                         self.notice = Some(("Settings saved".into(), None));
                     }
@@ -235,16 +415,6 @@ impl State {
             self.sync_floating();
             return;
         }
-        if action == "speech_model" {
-            match result {
-                // The next snapshot shows the download or the new selection.
-                Ok(_) => {
-                    let _ = self.tx.send(Command::Refresh);
-                }
-                Err(error) => self.preferences.error = Some(error),
-            }
-            return;
-        }
         match action {
             "get" => self.preferences.loading = false,
             "privacy" | "privacy_set" => self.preferences.privacy_pending = false,
@@ -258,7 +428,9 @@ impl State {
                 "get" => {
                     self.preferences.report = value["storage"].clone();
                     self.preferences.mcp_override = value["mcp"]["override"].as_bool();
-                    if !self.preferences.saving
+                    // Remote preferences arrive on the revisioned snapshot stream.
+                    if self.config.connect.is_none()
+                        && !self.preferences.saving
                         && value["revision"].as_u64().unwrap_or(0)
                             >= self.preferences.settings_revision
                     {
@@ -296,7 +468,7 @@ impl State {
     }
 }
 
-/// The selected model's loading state or error, under the model picker.
+/// Show progress and failures without a separate model manager.
 fn transcription_status(s: &State) -> Option<String> {
     if !s.preferences.value.transcription.enabled {
         return None;
@@ -310,6 +482,10 @@ fn transcription_status(s: &State) -> Option<String> {
     }
     let model = || ("model", selected.title.to_owned());
     Some(match engine.status.as_str() {
+        "downloading" => locale::format(
+            "Downloading speech model… {percent}%",
+            &[("percent", engine.progress.unwrap_or(0).to_string())],
+        ),
         "loading" => super::locale::format("Loading {model}…", &[model()]),
         "error" | "unsupported" => super::locale::tr(
             engine
@@ -317,87 +493,298 @@ fn transcription_status(s: &State) -> Option<String> {
                 .as_deref()
                 .unwrap_or("Voice transcription is unavailable."),
         ),
-        "idle" if !engine.downloaded && engine.progress.is_none() => super::locale::format(
-            "{model} downloads the first time a voice message is transcribed.",
-            &[model()],
-        ),
         _ => return None,
     })
 }
 
-fn section(name: &str, description: &str) -> El {
+pub(super) struct ConnectionPanel {
+    pub open: bool,
+    remote: bool,
+    address: rune::TextEdit,
+    error: Option<&'static str>,
+}
+
+impl ConnectionPanel {
+    pub(super) fn new(config: &crate::config::Config) -> Self {
+        let server = config
+            .connect
+            .as_deref()
+            .filter(|host| host.starts_with("wss://"));
+        Self {
+            remote: config.connect.is_some(),
+            address: rune::TextEdit::new(server.unwrap_or_default()),
+            open: false,
+            error: None,
+        }
+    }
+}
+
+pub(super) fn edit_connection(s: &mut State) {
+    s.connection = ConnectionPanel::new(&s.config);
+    s.connection.open = true;
+    s.connection.remote = true;
+}
+
+pub(super) fn connection_button(s: &State) -> El {
+    let name = if s.config.connect.is_some() {
+        "Connection mode"
+    } else {
+        "Connect to server"
+    };
+    choice(name, edit_connection).pin(None, Some(18.0), Some(20.0), None)
+}
+
+pub(super) fn connection_view(s: &State) -> El {
+    let p = &s.connection;
+    let options = RadioGroup::new("settings-connection-mode")
+        .label(locale::tr("Connection mode"))
+        .container(col().w_full().gap(8.0))
+        .selected(usize::from(p.remote))
+        .items(
+            [
+                (
+                    "Local",
+                    Page::Appearance.icon(),
+                    "Run WhatsApp and store your history on this computer.",
+                ),
+                (
+                    "Remote server",
+                    Page::Connection.icon(),
+                    "Use the WhatsApp session and history on your server.",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, (name, glyph, description))| {
+                let selected = p.remote == (index == 1);
+                let mut line = row()
+                    .w_full()
+                    .center_y()
+                    .gap(12.0)
+                    .child(icon(glyph, 19.0).color(if selected { MINT } else { MUTED }))
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(4.0)
+                            .child(title(locale::tr(name), 14.0).wrap())
+                            .child(label(locale::tr(description), 12.0, MUTED).wrap()),
+                    );
+                if selected {
+                    line = line.child(icon(&glyphs::CHECK, 16.0).color(MINT));
+                }
+                RadioItem::new(name, locale::tr(name))
+                    .description(locale::tr(description))
+                    .visual(target(s, name, option_surface(line, selected)))
+            }),
+        )
+        .on_select(|s: &mut State, index, _| {
+            s.connection.remote = index == 1;
+            s.connection.error = None;
+        })
+        .build();
+    let mut body = col()
+        .w_full()
+        .gap(16.0)
+        .child(section(
+            "Connection mode",
+            "Local is the default. Switching restarts Brazap and keeps each profile separate.",
+        ))
+        .child(options);
+    if p.remote {
+        let field = col()
+            .gap(9.0)
+            .child(title(locale::tr("Server address"), 13.0))
+            .child(
+                rune_kit::TextInput::new(&p.address)
+                    .width(None)
+                    .height(38.0)
+                    .placeholder("wss://brazap.example.org")
+                    .on_edit(|s: &mut State| &mut s.connection.address)
+                    .on_change(|s: &mut State, _| s.connection.error = None)
+                    .build(kit()),
+            )
+            .child(
+                label(
+                    locale::tr(
+                        "Check the code on a linked device when connecting for the first time.",
+                    ),
+                    12.0,
+                    MUTED,
+                )
+                .wrap(),
+            );
+        body = body.child(card(field));
+    }
+    if let Some(error) = p.error {
+        body = body.child(label(super::locale::tr(error), 12.0, DANGER).wrap());
+    }
+    let mut controls = row()
+        .gap(12.0)
+        .center_y()
+        .child(button("Apply and restart", |s, tx| {
+            let p = &mut s.connection;
+            let host = if p.remote {
+                let text = &p.address.text;
+                let Ok(host) = crate::config::Config::wss_address(text) else {
+                    p.error = Some("Enter a valid server address.");
+                    return;
+                };
+                Some(host)
+            } else {
+                None
+            };
+            match s.config.switch_desktop(host.as_deref()) {
+                Ok(true) => tx.quit(),
+                Ok(false) => {
+                    p.open = false;
+                    s.notice = Some(("Settings saved".into(), None));
+                }
+                Err(e) => {
+                    log::warn!("Could not switch desktop profile: {e}");
+                    p.error = Some("Could not switch connection mode.");
+                }
+            }
+        }));
+    if p.open {
+        controls = controls.child(choice("Cancel", |s| s.connection.open = false));
+    }
+    let panel = body.child(controls.flex_wrap());
+    if p.open {
+        col()
+            .w_full()
+            .h_full()
+            .center()
+            .padding(18.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(glass(panel.max_w(490.0).padding(22.0)).radius(20.0))
+    } else {
+        panel
+    }
+}
+
+fn code_input(s: &State, placeholder: &str) -> El {
+    rune_kit::TextInput::new(&s.sync_edit)
+        .width(None)
+        .placeholder(super::locale::tr(placeholder))
+        .on_edit(|s: &mut State| &mut s.sync_edit)
+        .build(kit())
+}
+
+fn copy_code(code: &str) -> El {
+    let copy = code.to_owned();
+    row()
+        .w_full()
+        .center_y()
+        .gap(12.0)
+        .child(label(code, 13.0, MINT).grow(1.0).min_w(0.0).wrap_anywhere())
+        .child(icon_button(&glyphs::COPY, "Copy", move |_, tx| {
+            tx.copy_rich(rune::ClipboardContent::new(copy.clone()))
+        }))
+}
+
+pub(super) fn section(name: &str, description: &str) -> El {
     col()
         .w_full()
         .gap(8.0)
         .child(title(super::locale::tr(name), 22.0).wrap_anywhere())
         .child(label(super::locale::tr(description), 12.0, MUTED).wrap())
 }
-fn card(body: El) -> El {
+pub(super) fn card(body: El) -> El {
     body.w_full()
-        .padding(18.0)
+        .padding(16.0)
         .radius(14.0)
         .fill(Color::WHITE.alpha(0.025))
         .border(1.0, BORDER)
 }
 pub(super) fn toggle(
-    _s: &State,
+    s: &State,
     name: &str,
     description: &str,
     on: bool,
     change: impl Fn(&mut Settings) + 'static,
 ) -> El {
-    card(
-        row()
-            .gap(18.0)
-            .center_y()
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(5.0)
-                    .child(title(super::locale::tr(name), 13.0))
-                    .child(label(super::locale::tr(description), 11.0, MUTED).wrap()),
-            )
-            .child(
-                Switch::new(on)
-                    .label(super::locale::tr(name))
-                    .hide_label()
-                    .on_toggle(move |s: &mut State| s.edit_preferences(&change))
-                    .build(kit()),
-            ),
+    target(
+        s,
+        name,
+        card(toggle_contents(name, description, on, change)),
     )
-}
-fn choice(name: &str, selected: bool, action: impl Fn(&mut State) + 'static) -> El {
-    label(
-        super::locale::tr(name),
-        12.0,
-        if selected { MINT } else { INK },
-    )
-    .px(12.0)
-    .py(9.0)
-    .radius(9.0)
-    .fill(if selected {
-        MINT.alpha(0.12)
-    } else {
-        Color::WHITE.alpha(0.03)
-    })
-    .border(1.0, if selected { MINT.alpha(0.3) } else { BORDER })
-    .role("button")
-    .label(super::locale::tr(name))
-    .hover(Color::WHITE.alpha(0.06))
-    .on_press(action)
 }
 
-const TRASH: Icon = Icon {
-    name: "speech-model-delete",
-    view: 24.0,
-    body: r#"<path d="M4 7h16M10 11v6m4-6v6M6 7l1 13h10l1-13M9 7V4h6v3" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
-const DOWNLOAD: Icon = Icon {
-    name: "speech-model-download",
-    view: 24.0,
-    body: r#"<path d="M12 4v11m-5-5 5 5 5-5M5 20h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
-};
+fn group(rows: impl IntoIterator<Item = El>) -> El {
+    let mut list = col().gap(16.0);
+    for (index, row) in rows.into_iter().enumerate() {
+        if index != 0 {
+            list = list.child(el().w_full().h(1.0).fill(BORDER));
+        }
+        list = list.child(row);
+    }
+    card(list)
+}
+
+fn toggle_row(
+    s: &State,
+    name: &str,
+    description: &str,
+    on: bool,
+    change: impl Fn(&mut Settings) + 'static,
+) -> El {
+    target(s, name, toggle_contents(name, description, on, change))
+}
+
+fn toggle_contents(
+    name: &str,
+    description: &str,
+    on: bool,
+    change: impl Fn(&mut Settings) + 'static,
+) -> El {
+    row()
+        .w_full()
+        .gap(18.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .child(title(locale::tr(name), 13.0).wrap_anywhere())
+                .child(label(locale::tr(description), 12.0, MUTED).wrap()),
+        )
+        .child(
+            Switch::new(on)
+                .label(super::locale::tr(name))
+                .hide_label()
+                .on_toggle(move |s: &mut State| s.edit_preferences(&change))
+                .build(kit())
+                .description(locale::tr(description))
+                .min_h(32.0)
+                .px(4.0),
+        )
+}
+fn choices(name: &str) -> RadioGroup {
+    RadioGroup::new(format!("settings-options-{name}"))
+        .label(locale::tr(name))
+        .container(row().w_full().gap(8.0).flex_wrap())
+}
+
+fn option(name: &str, selected: bool) -> El {
+    option_surface(
+        label(locale::tr(name), 12.0, if selected { MINT } else { INK }),
+        selected,
+    )
+}
+
+fn choice(name: &str, action: impl Fn(&mut State) + 'static) -> El {
+    option(name, false)
+        .role("button")
+        .label(locale::tr(name))
+        .focusable(true)
+        .press_on_return()
+        .on_press(action)
+}
+
 const DANGER: Color = Color {
     r: 0.95,
     g: 0.33,
@@ -405,201 +792,25 @@ const DANGER: Color = Color {
     a: 1.0,
 };
 
-/// A download size the way people read it: `85 MB`.
-fn model_size(bytes: u64) -> String {
-    format!("{} MB", (bytes as f64 / 1_000_000.0).round())
-}
-
-fn speech_action(s: &mut State, id: &'static str, action: &'static str) {
-    s.preferences.speech_delete = None;
-    s.preferences.error = None;
-    s.request_preference(
-        "speech_model",
-        json!({"name": "speech_model", "arguments": {"id": id, "action": action}}),
-    );
-}
-
-/// A small text button in a model row.
-fn model_button(name: String, color: Color, action: impl Fn(&mut State) + 'static) -> El {
-    row()
-        .h(28.0)
-        .px(11.0)
-        .gap(5.0)
-        .center()
-        .radius(8.0)
-        .fill(Color::WHITE.alpha(0.04))
-        .border(1.0, CONTROL_BORDER)
-        .role("button")
-        .label(name.clone())
-        .hover(Color::WHITE.alpha(0.08))
-        .press(Color::WHITE.alpha(0.12))
-        .motion(rune::tok::motion::SNAPPY)
-        .on_press(action)
-        .child(label(name, 11.0, color).font(super::locale::style(11.0, 600.0)))
-}
-
-/// One catalog model: its name and role, size and languages, what it is
-/// good at, and its state on the right: download, progress with cancel,
-/// use and delete, or in use. Mirrors Hex's model picker list
-/// (`rune_ui/picker/list.rs`), compacted for a settings card.
-fn model_row(s: &State, model: &'static crate::transcription::SpeechModel) -> El {
-    let engine = &s.snapshot.transcription;
-    let state = engine.models.iter().find(|m| m.id == model.id);
-    let downloaded = state.is_some_and(|m| m.downloaded);
-    let progress = state.and_then(|m| m.progress);
-    let selected = s.preferences.value.transcription.model == model.id;
-    let size = model_size(model.bytes);
-    let languages = if model.id == "parakeet-v3" {
-        super::locale::format(
-            "{count} European languages",
-            &[("count", model.languages.to_string())],
-        )
-    } else {
-        super::locale::format(
-            "{count} languages",
-            &[("count", model.languages.to_string())],
-        )
-    };
-    let mut copy = col()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(3.0)
-        .child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(title(model.title, 13.0))
-                .child(label(
-                    super::locale::tr(model.role),
-                    11.0,
-                    if selected { MINT } else { MUTED },
-                )),
-        )
-        .child(label(format!("{size} · {languages}"), 11.0, MUTED))
-        .child(label(super::locale::tr(model.detail), 11.0, INK.alpha(0.7)).wrap());
-    if let Some(credit) = model.attribution {
-        copy = copy.child(label(super::locale::tr(credit), 10.0, MUTED).wrap());
-    }
-    if let Some(error) = state.and_then(|m| m.error.as_deref()) {
-        copy = copy.child(label(super::locale::tr(error), 11.0, DANGER).wrap());
-    }
-    let id = model.id;
-    let mut actions = row().gap(8.0).center_y();
-    if let Some(percent) = progress {
-        let fraction = percent.min(100) as f32 / 100.0;
-        actions = actions
-            .child(
-                col()
-                    .w(120.0)
-                    .gap(5.0)
-                    .child(
-                        row()
-                            .gap(4.0)
-                            .child(label(format!("{percent}%"), 11.0, INK))
-                            .child(label(
-                                super::locale::format("of {size}", &[("size", size.clone())]),
-                                11.0,
-                                MUTED,
-                            )),
-                    )
-                    .child(
-                        el().w_full()
-                            .h(5.0)
-                            .radius(999.0)
-                            .fill(Color::WHITE.alpha(0.08))
-                            .child(
-                                el().w_frac(fraction)
-                                    .h_full()
-                                    .radius(999.0)
-                                    .fill(MINT)
-                                    .motion(rune::tok::motion::SNAPPY),
-                            ),
-                    ),
-            )
-            .child(
-                el().size(26.0, 26.0)
-                    .center()
-                    .radius(8.0)
-                    .role("button")
-                    .label(super::locale::tr("Cancel download"))
-                    .help(super::locale::tr("Cancel download"))
-                    .hover(Color::WHITE.alpha(0.08))
-                    .on_press(move |s: &mut State| speech_action(s, id, "cancel"))
-                    .child(icon(&glyphs::CLOSE, 14.0).color(MUTED)),
-            );
-    } else if selected {
-        // The selected model downloads with the first voice message, so it never
-        // needs a download button of its own.
-        let mut status = row()
-            .gap(7.0)
-            .center_y()
-            .child(
-                el().size(7.0, 7.0)
-                    .radius(4.0)
-                    .fill(if downloaded { MINT } else { MUTED }),
-            )
-            .child(label(super::locale::tr("In use"), 12.0, INK));
-        if !downloaded {
-            status = status.help(super::locale::tr(
-                "Downloads with the first voice message to transcribe",
-            ));
-        }
-        actions = actions.child(status);
-    } else if downloaded {
-        if s.preferences.speech_delete == Some(id) {
-            actions = actions.child(model_button(
-                super::locale::format("Delete {size}?", &[("size", size.clone())]),
-                DANGER,
-                move |s: &mut State| speech_action(s, id, "delete"),
-            ));
-        } else {
-            actions = actions.child(
-                el().size(28.0, 28.0)
-                    .center()
-                    .radius(8.0)
-                    .role("button")
-                    .label(super::locale::tr("Delete"))
-                    .help(super::locale::tr("Delete this model from this computer"))
-                    .hover(Color::WHITE.alpha(0.08))
-                    .on_press(move |s: &mut State| s.preferences.speech_delete = Some(id))
-                    .child(icon(&TRASH, 15.0).color(MUTED)),
-            );
-        }
-        actions = actions.child(model_button(
-            super::locale::tr("Use"),
-            MINT,
-            move |s: &mut State| speech_action(s, id, "choose"),
-        ));
-    } else {
-        let name = super::locale::format("Download {size}", &[("size", size.clone())]);
-        actions = actions.child(
-            row()
-                .h(28.0)
-                .px(11.0)
-                .gap(5.0)
-                .center()
-                .radius(8.0)
-                .fill(Color::WHITE.alpha(0.04))
-                .border(1.0, CONTROL_BORDER)
-                .role("button")
-                .label(name.clone())
-                .hover(Color::WHITE.alpha(0.08))
-                .press(Color::WHITE.alpha(0.12))
-                .motion(rune::tok::motion::SNAPPY)
-                .on_press(move |s: &mut State| speech_action(s, id, "choose"))
-                .child(icon(&DOWNLOAD, 13.0).color(MINT))
-                .child(label(name, 11.0, MINT).font(super::locale::style(11.0, 600.0))),
-        );
-    }
-    row()
-        .key(format!("speech-model-{id}"))
-        .w_full()
-        .py(10.0)
-        .gap(14.0)
-        .center_y()
-        .child(copy)
-        .child(actions)
+fn setting_select(
+    s: &State,
+    name: &'static str,
+    options: impl IntoIterator<Item = rune_kit::SelectOption>,
+    change: impl Fn(&mut Settings, &str) + Clone + 'static,
+) -> rune_kit::Select {
+    rune_kit::Select::options(format!("settings-select-{name}"), options)
+        .label(locale::tr(name))
+        .appearance(rune_kit::SelectAppearance::Field)
+        .control_size(rune_kit::ControlSize::ExtraLarge)
+        .open(s.preferences.select_menu == Some(name))
+        .on_toggle(move |s: &mut State| {
+            s.preferences.select_menu = (s.preferences.select_menu != Some(name)).then_some(name);
+        })
+        .on_close(|s: &mut State| s.preferences.select_menu = None)
+        .on_choose(move |s: &mut State, id, _| {
+            s.preferences.select_menu = None;
+            s.edit_preferences(|p| change(p, id));
+        })
 }
 
 fn retention_label(days: u32) -> &'static str {
@@ -625,232 +836,65 @@ fn set_retention(settings: &mut Settings, kind: &str, days: u32) {
     }
 }
 
-pub(super) fn view(s: &State) -> El {
-    // The pages scroll on a short window; Log out stays pinned under them.
-    let mut pages = col().w_full().gap(8.0);
-    for page in Page::ALL {
-        pages = pages.child(
-            label(
-                super::locale::tr(page.name()),
-                12.0,
-                if page == s.preferences.page {
-                    MINT
-                } else {
-                    MUTED
-                },
-            )
-            .px(12.0)
-            .py(12.0)
-            .radius(10.0)
-            .fill(if page == s.preferences.page {
-                MINT.alpha(0.09)
-            } else {
-                Color::TRANSPARENT
-            })
-            .role("tab")
-            .label(page.name())
-            .hover(Color::WHITE.alpha(0.04))
-            .on_press(move |s: &mut State| s.preferences_page(page)),
-        );
-    }
-    let navigation = col()
-        .w(super::locale::scale(154.0))
-        .h_full()
-        .padding(16.0)
-        .gap(8.0)
-        .child(
-            col()
-                .key("settings-pages")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_edge_fade(10.0)
-                .child(pages),
-        )
-        .child(el().w_full().h(1.0).my(4.0).fill(BORDER))
-        .child(
-            row()
-                .key("settings-logout")
-                .px(12.0)
-                .py(12.0)
-                .gap(8.0)
-                .center_y()
-                .radius(10.0)
-                .role("button")
-                .label(super::locale::tr("Log out"))
-                .help(super::locale::tr("Unlink this device from WhatsApp"))
-                .hover(DANGER.alpha(0.08))
-                .on_press(|s: &mut State| {
-                    s.preferences.logout = true;
-                    s.preferences.error = None;
-                })
-                .child(icon(&LOGOUT, 15.0).color(DANGER))
-                .child(
-                    label(super::locale::tr("Log out"), 12.0, DANGER)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                ),
-        );
+fn page_body(s: &State, mut body: El, content_width: f32, layer: &mut Vec<El>) -> El {
     let p = &s.preferences.value;
-    let mut body = col().w_full().max_w(700.0).padding(24.0).gap(14.0);
     match s.preferences.page {
-        Page::Appearance => {
-            body = body.child(section("Appearance", "Make Brazap feel like home."));
-            let mut fonts = col().gap(8.0).child(title(super::locale::tr("Font"), 13.0));
-            for (id, name) in [
-                ("system", "System"),
-                ("Inter", "Inter"),
-                ("Segoe UI", "Segoe UI"),
-                ("Arial", "Arial"),
-                ("monospace", "Monospace"),
-            ] {
-                if !super::fonts::available(id) {
-                    continue;
-                }
-                fonts = fonts.child(choice(name, p.appearance.font == id, move |s| {
-                    s.edit_preferences(|p| p.appearance.font = id.into())
-                }));
-            }
-            body = body.child(card(fonts));
-            let size = p.appearance.font_size;
-            body = body.child(card(
-                row()
-                    .center_y()
-                    .gap(12.0)
-                    .child(title(super::locale::tr("Font size"), 13.0).grow(1.0))
-                    .child(icon_button(&MINUS, "Decrease font size", |s, _| {
-                        s.edit_preferences(|p| {
-                            p.appearance.font_size =
-                                p.appearance.font_size.saturating_sub(1).max(11)
-                        })
-                    }))
-                    .child(label(format!("{size} px"), 14.0, INK))
-                    .child(icon_button(&PLUS, "Increase font size", |s, _| {
-                        s.edit_preferences(|p| {
-                            p.appearance.font_size = (p.appearance.font_size + 1).min(19)
-                        })
-                    })),
-            ));
-            let compact = super::view::compact(s);
-            body = body.child(card(
-                col()
-                    .gap(10.0)
-                    .child(title(super::locale::tr("Chat density"), 13.0))
-                    .child(
-                        label(
-                            super::locale::tr(
-                                "Choose how much space conversations and message lists use.",
-                            ),
-                            11.0,
-                            MUTED,
-                        )
-                        .wrap(),
-                    )
-                    .child(
-                        row()
-                            .gap(8.0)
-                            .flex_wrap()
-                            .child(choice("Normal", !compact, |s| {
-                                s.edit_preferences(|p| p.appearance.compact = Some(false))
-                            }))
-                            .child(choice("Compact", compact, |s| {
-                                s.edit_preferences(|p| p.appearance.compact = Some(true))
-                            })),
-                    ),
-            ));
-            let mut langs = col()
-                .gap(8.0)
-                .child(title(super::locale::tr("Language"), 13.0));
-            for (id, name) in [
-                ("en", "English"),
-                ("pt-BR", "Português (Brasil)"),
-                ("es", "Español"),
-            ] {
-                langs = langs.child(choice(name, p.appearance.language == id, move |s| {
-                    s.edit_preferences(|p| p.appearance.language = id.into())
-                }));
-            }
-            body = body.child(card(langs));
-        }
-        Page::Notifications => {
-            body = body
-                .child(section(
-                    "Notifications",
-                    "Choose what appears on your desktop.",
-                ))
-                .child(toggle(
-                    s,
-                    "Desktop notifications",
-                    "Show new message notifications.",
-                    p.notifications.enabled,
-                    |p| p.notifications.enabled = !p.notifications.enabled,
-                ))
-                .child(toggle(
-                    s,
-                    "Notification sound",
-                    "Play a sound when a notification arrives.",
-                    p.notifications.sound,
-                    |p| p.notifications.sound = !p.notifications.sound,
-                ))
-                .child(toggle(
-                    s,
-                    "Message previews",
-                    "Include the sender and message content in notifications.",
-                    p.notifications.preview,
-                    |p| p.notifications.preview = !p.notifications.preview,
-                ));
-            body = body.child(
-                label(
-                    super::locale::tr(
-                        "Windows Focus Assist and system notification settings also apply.",
-                    ),
-                    11.0,
-                    MUTED,
-                )
-                .wrap(),
-            );
-        }
+        Page::Appearance => body = appearance::view(s, body),
+        Page::Notifications => body = notifications::view(s, body, layer),
         Page::Privacy => {
             body = body
                 .child(section(
                     "Privacy",
-                    "Local controls apply to this device. WhatsApp settings apply to your account.",
+                    if s.config.connect.is_some() {
+                        "These controls are shared by devices on this server. WhatsApp settings apply to your account."
+                    } else {
+                        "Local controls apply to this device. WhatsApp settings apply to your account."
+                    },
                 ))
-                .child(toggle(
-                    s,
-                    "Keep deleted messages visible",
-                    "Retain the content and mark messages deleted on WhatsApp.",
-                    p.privacy.retain_deleted,
-                    |p| p.privacy.retain_deleted = !p.privacy.retain_deleted,
-                ))
-                .child(toggle(
-                    s,
-                    "Send read receipts",
-                    "Mark messages read on WhatsApp when opening a chat.",
-                    p.privacy.send_read_receipts,
-                    |p| p.privacy.send_read_receipts = !p.privacy.send_read_receipts,
-                ))
-                .child(toggle(
-                    s,
-                    "Send typing indicator",
-                    "Let others know when you are writing.",
-                    p.privacy.send_typing,
-                    |p| p.privacy.send_typing = !p.privacy.send_typing,
-                ))
-                .child(toggle(
-                    s,
-                    "Announce online presence",
-                    "Report this device as online while the app window is in use. WhatsApp only tells a device that is online when contacts are online or were last seen.",
-                    p.privacy.show_online,
-                    |p| p.privacy.show_online = !p.privacy.show_online,
-                ));
-            body = body.child(title(super::locale::tr("WhatsApp account"), 17.0));
+                .child(group([
+                    toggle_row(s,
+                        "Keep deleted messages visible",
+                        "Retain the content and mark messages deleted on WhatsApp.",
+                        p.privacy.retain_deleted,
+                        |p| p.privacy.retain_deleted = !p.privacy.retain_deleted,
+                    ),
+                    toggle_row(s,
+                        "Send read receipts",
+                        "Mark messages read on WhatsApp when opening a chat.",
+                        p.privacy.send_read_receipts,
+                        |p| p.privacy.send_read_receipts = !p.privacy.send_read_receipts,
+                    ),
+                    toggle_row(s,
+                        "Send typing indicator",
+                        "Let others know when you are writing.",
+                        p.privacy.send_typing,
+                        |p| p.privacy.send_typing = !p.privacy.send_typing,
+                    ),
+                    toggle_row(s,
+                        "Announce online presence",
+                        "Report this device as online while the app window is in use. WhatsApp only tells a device that is online when contacts are online or were last seen.",
+                        p.privacy.show_online,
+                        |p| p.privacy.show_online = !p.privacy.show_online,
+                    ),
+                ]));
+            body = body.child(target(
+                s,
+                "WhatsApp account",
+                title(locale::tr("WhatsApp account"), 17.0).wrap(),
+            ));
+            if !s.preferences.privacy_pending
+                && s.preferences.privacy.is_empty()
+                && s.preferences.error.is_none()
+            {
+                body = body.child(label(locale::tr("Account privacy settings are unavailable. You can manage them in WhatsApp on your phone."), 12.0, MUTED).wrap());
+            }
             if s.preferences.privacy_pending {
-                body = body.child(label(super::locale::tr("Loading…"), 12.0, MUTED));
+                body = body.child(
+                    label(locale::tr("Loading…"), 12.0, MUTED)
+                        .key("privacy-loading")
+                        .role("status")
+                        .live_region(rune::LiveRegion::Polite),
+                );
             }
             for (category, current) in &s.preferences.privacy {
                 let (name, options): (&str, &[&str]) = match category.as_str() {
@@ -865,7 +909,10 @@ pub(super) fn view(s: &State) -> El {
                     "defense" => ("Strict account protection", &["off", "on_standard"]),
                     _ => continue,
                 };
-                let mut line = col().gap(10.0).child(title(super::locale::tr(name), 13.0));
+                let mut line = col()
+                    .key(format!("privacy-{category}"))
+                    .gap(10.0)
+                    .child(title(locale::tr(name), 13.0).wrap());
                 if current == "contact_blacklist" {
                     line = line.child(
                         label(
@@ -878,9 +925,9 @@ pub(super) fn view(s: &State) -> El {
                         .wrap(),
                     );
                 }
-                for option in options {
-                    let (cat, val) = (category.clone(), option.to_string());
-                    let display = match *option {
+                let mut group = choices(name).selected_id(Some(current));
+                for &value in options {
+                    let display = match value {
                         "all" => "Everyone",
                         "contacts" => "My contacts",
                         "none" => "Nobody",
@@ -888,89 +935,107 @@ pub(super) fn view(s: &State) -> El {
                         "known" => "Known contacts",
                         "off" => "Off",
                         "on_standard" => "On",
-                        _ => option,
+                        _ => value,
                     };
-                    line = line.child(choice(display, current == option, move |s| {
-                        if s.preferences.privacy_pending {
-                            return;
-                        }
-                        s.preferences.privacy_pending = true;
-                        s.preferences.error = None;
-                        s.request_preference("privacy_set", json!({"category":cat,"value":val}));
-                    }));
+                    group = group.item(
+                        RadioItem::new(value, locale::tr(display))
+                            .visual(option(display, current == value)),
+                    );
                 }
-                body = body.child(card(line));
+                let category = category.clone();
+                line = line.child(
+                    group
+                        .disabled(s.preferences.privacy_pending)
+                        .on_select(move |s: &mut State, _, value| {
+                            if s.preferences.privacy_pending {
+                                return;
+                            }
+                            s.preferences.privacy_pending = true;
+                            s.preferences.error = None;
+                            s.request_preference(
+                                "privacy_set",
+                                json!({"category":category,"value":value}),
+                            );
+                        })
+                        .build(),
+                );
+                body = body.child(target(s, name, card(line)));
             }
         }
         Page::Transcription => {
             body = body
                 .child(section(
                     "Transcription",
-                    "Voice messages are converted to text on this computer. Audio never leaves your device.",
+                    if s.config.connect.is_some() {
+                        "Your Brazap server transcribes voice messages and stores the transcripts."
+                    } else {
+                        "Voice messages are converted to text on this computer. Audio never leaves your device."
+                    },
                 ))
-                .child(toggle(
-                    s,
+                .child(toggle(s,
                     "Transcribe voice messages",
-                    "Convert voice messages on screen and new ones you receive to text. The speech model downloads the first time.",
+                    "Parakeet v3 transcribes visible and new voice messages in 25 languages. The first transcription downloads 740 MB.",
                     p.transcription.enabled,
                     |p| p.transcription.enabled = !p.transcription.enabled,
                 ));
-            if p.transcription.enabled {
-                let mut models = col()
-                    .gap(4.0)
-                    .child(title(super::locale::tr("Speech model"), 13.0))
-                    .child(
-                        label(
-                            super::locale::tr("Larger models understand more but transcribe more slowly. A model you choose downloads first; the current one keeps working until it is ready. Only the model in use is kept on this computer."),
-                            11.0,
-                            MUTED,
-                        )
-                        .wrap(),
-                    );
-                for (index, model) in crate::transcription::MODELS.iter().enumerate() {
-                    if index > 0 {
-                        models = models.child(el().w_full().h(1.0).fill(BORDER));
-                    }
-                    models = models.child(model_row(s, model));
-                }
-                if let Some(status) = transcription_status(s) {
-                    models = models.child(label(status, 11.0, MUTED).wrap());
-                }
-                body = body.child(card(models)).child(toggle(
-                    s,
-                    "Show re-transcribe button",
-                    "Add a button to transcribed voice messages to transcribe them again with the selected model.",
-                    p.transcription.retranscribe,
-                    |p| p.transcription.retranscribe = !p.transcription.retranscribe,
-                ));
+            if let Some(status) = transcription_status(s) {
+                body = body.child(label(status, 12.0, MUTED).wrap());
+            }
+            if let Some(credit) = crate::transcription::MODELS[0].attribution {
+                body = body.child(label(locale::tr(credit), 11.0, MUTED).wrap());
             }
         }
         Page::Storage => {
             body = body.child(section(
                 "Storage",
-                "Choose how long downloaded media stays on this device after you last opened it.",
+                if s.config.connect.is_some() {
+                    "Choose how long downloaded media stays on the server after you last opened it."
+                } else {
+                    "Choose how long downloaded media stays on this device after you last opened it."
+                },
             ));
             let retention = &p.storage.retention;
-            for (name, days) in [
-                ("Photos", retention.photos),
-                ("Videos", retention.videos),
-                ("Stickers", retention.stickers),
-                ("Audio", retention.audio),
-            ] {
-                let mut options = row().gap(8.0).flex_wrap();
-                for option in crate::settings::RETENTION_CHOICES {
-                    options =
-                        options.child(choice(retention_label(option), days == option, move |s| {
-                            s.edit_preferences(move |p| set_retention(p, name, option))
-                        }));
-                }
-                body = body.child(card(
-                    col()
-                        .gap(10.0)
-                        .child(title(super::locale::tr(name), 13.0))
-                        .child(options),
-                ));
-            }
+            let rows = [
+                ("Photos", retention.photos, &MEDIA),
+                ("Videos", retention.videos, &super::calling::VIDEO),
+                ("Stickers", retention.stickers, &STICKER),
+                ("Audio", retention.audio, &glyphs::MIC),
+            ]
+            .map(|(name, days, glyph)| {
+                let options = crate::settings::RETENTION_CHOICES.map(|value| {
+                    rune_kit::SelectOption::new(
+                        value.to_string(),
+                        locale::tr(retention_label(value)),
+                    )
+                });
+                let select = setting_select(s, name, options, move |p, id| {
+                    if let Ok(days) = id.parse() {
+                        set_retention(p, name, days);
+                    }
+                })
+                .current(Some(&days.to_string()))
+                .current_label(Some(locale::tr(retention_label(days))))
+                .width(locale::scale(144.0))
+                .build(kit(), layer);
+                target(
+                    s,
+                    name,
+                    row()
+                        .center_y()
+                        .flex_wrap()
+                        .gap(12.0)
+                        .child(
+                            row()
+                                .grow(1.0)
+                                .gap(10.0)
+                                .center_y()
+                                .child(icon(glyph, 18.0).color(MUTED).a11y_hidden())
+                                .child(title(locale::tr(name), 13.0)),
+                        )
+                        .child(select),
+                )
+            });
+            body = body.child(group(rows));
             body = body.child(
                 label(
                     super::locale::tr("Messages, chat history and their original data are always kept. Removed media is downloaded again when you open it, as long as WhatsApp or your phone still has it. Files are not kept on this device: you choose where to save each one when you download it."),
@@ -1002,33 +1067,37 @@ pub(super) fn view(s: &State) -> El {
             );
         }
         Page::Shortcuts => {
-            body = shortcuts::view(body);
+            body = shortcuts::view(s, body);
         }
         Page::Mcp => {
             body = super::mcp::view(s, body);
         }
+        Page::Devices => body = devices::view(s, body),
+        Page::Connection => body = body.child(connection_view(s)),
         Page::Debug => {
             body = body
                 .child(section(
                     "Debug",
                     "Storage, local files, and live memory diagnostics.",
                 ))
-                .child(button(
-                    &super::locale::tr("Open memory diagnostics"),
-                    |s, _| {
+                .child(target(
+                    s,
+                    "Open memory diagnostics",
+                    button("Open memory diagnostics", |s, _| {
                         s.diagnostics.open = true;
                         s.diagnostics.next_sample = 0.0;
-                    },
+                    }),
                 ));
             let report = &s.preferences.report;
-            if let Some(items) = report["items"].as_array() {
-                for item in items {
-                    let kind = item["kind"].as_str().unwrap_or("Other");
-                    body = body.child(card(
+            if let Some(items) = report["items"].as_array().filter(|items| !items.is_empty()) {
+                body = body.child(
+                    group(items.iter().map(|item| {
+                        let kind = item["kind"].as_str().unwrap_or("Other");
                         row()
                             .center_y()
-                            .gap(12.0)
-                            .child(title(super::locale::tr(kind), 13.0).grow(1.0))
+                            .flex_wrap()
+                            .gap(8.0)
+                            .child(title(locale::tr(kind), 13.0).grow(1.0).wrap())
                             .child(label(
                                 match item["count"].as_u64().unwrap_or(0) {
                                     0 => bytes(item["bytes"].as_u64().unwrap_or(0)),
@@ -1039,9 +1108,10 @@ pub(super) fn view(s: &State) -> El {
                                 },
                                 12.0,
                                 MUTED,
-                            )),
-                    ));
-                }
+                            ))
+                    }))
+                    .key("diagnostics-storage"),
+                );
             }
             body = body.child(label(
                 format!(
@@ -1052,66 +1122,180 @@ pub(super) fn view(s: &State) -> El {
                 12.0,
                 MUTED,
             ));
+            let mut folders = row().flex_wrap().gap(8.0);
             for (key, name) in [
                 ("data_dir", "Open data folder"),
                 ("logs_dir", "Open logs folder"),
                 ("cache_dir", "Open cache folder"),
             ] {
                 let path = report[key].as_str().unwrap_or("").to_owned();
-                body = body.child(button(&super::locale::tr(name), move |s, _| {
-                    if let Err(e) = open_folder(&path) {
-                        s.preferences.error = Some(e.to_string());
-                    }
-                }));
+                let missing = path.is_empty();
+                folders = folders.child(target(
+                    s,
+                    name,
+                    secondary(name, move |s| {
+                        if let Err(e) = open_folder(&path) {
+                            s.preferences.error = Some(e.to_string());
+                        }
+                    })
+                    .disabled(missing)
+                    .opacity(if missing { 0.5 } else { 1.0 }),
+                ));
             }
-            body=body.child(button(&super::locale::tr("Clear cache"),|s,_|s.preferences.confirm_cache=true))
-                .child(label(super::locale::tr("Clears thumbnails and avatars. Saved messages and original media stay in SQLite."),11.0,MUTED).wrap())
-                .child(button(&super::locale::tr("Refresh storage"),|s,_|s.request_preference("get",json!({}))));
+            body = body.child(folders)
+                .child(target(s,"Refresh storage",secondary("Refresh storage", |s| s.request_preference("get", json!({})))))
+                .child(el().w_full().h(1.0).fill(BORDER))
+                .child(label(locale::tr("Clears thumbnails and avatars. Saved messages and original media stay in SQLite."), 12.0, MUTED).wrap())
+                .child(target(s,"Clear cache",secondary("Clear cache", |s| s.preferences.confirm_cache = true).color(DANGER)));
         }
-        Page::About => body = body.child(about::view(s)),
+        Page::About => body = body.child(about::view(s, content_width)),
     }
-    if let Some(error) = &s.preferences.error {
-        body = body.child(
-            label(
-                error,
-                12.0,
-                Color {
-                    r: 0.9,
-                    g: 0.3,
-                    b: 0.3,
-                    a: 1.0,
-                },
-            )
-            .wrap(),
-        );
-    }
-    col()
-        .w_full()
+    body
+}
+
+pub(super) fn view(s: &State, width: f32, reduced_motion: bool, layer: &mut Vec<El>) -> El {
+    let slim = width < locale::scale(610.0);
+    let inset = if slim { 16.0 } else { 24.0 };
+    let content_width = (width - navigation::width(slim)).min(740.0) - inset * 2.0;
+    let filtering = !s.preferences.search.edit.text.trim().is_empty();
+    let panel = col().w_full().max_w(740.0).padding(inset).gap(16.0);
+    let body = if filtering {
+        search::results(s, panel)
+    } else {
+        page_body(s, panel, content_width, layer)
+    };
+    let page = s.preferences.page;
+    let transition = if reduced_motion {
+        Transition::identity()
+    } else {
+        Transition::offset(0.0, 6.0).combined(Transition::opacity())
+    };
+    // Swap one scroll viewport. Retiring the previous page immediately keeps
+    // its text and controls from showing through the new page during a switch.
+    let content = col()
+        .key("settings-content")
+        .role("tabpanel")
+        .labelled_by(page.tab_key())
+        .grow(1.0)
+        .min_w(0.0)
         .h_full()
         .child(
+            col()
+                .key(if filtering {
+                    "settings-results".to_owned()
+                } else {
+                    format!("settings-{}", page.name())
+                })
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_center()
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .transition(transition)
+                .transition_motion(motion::SNAP, rune::Anim::INSTANT)
+                .enter_in_instant()
+                .child(body),
+        );
+    let mut header = row()
+        .key("settings-header")
+        .min_h(64.0)
+        .px(inset)
+        .gap(12.0)
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], BORDER);
+    header = if slim {
+        header.child(search::input(s).grow(1.0))
+    } else {
+        header
+            .child(
+                title(locale::tr("Settings"), 19.0)
+                    .key("settings-heading")
+                    .truncate(),
+            )
+            .child(el().key("settings-spacer").grow(1.0))
+    };
+    let saved = s
+        .notice
+        .as_ref()
+        .is_some_and(|(notice, _)| notice == "Settings saved");
+    if width >= locale::scale(720.0)
+        && s.preferences.error.is_none()
+        && (s.preferences.saving || saved || s.preferences.loading)
+    {
+        let status = if s.preferences.saving {
+            "Saving…"
+        } else if saved {
+            "Settings saved"
+        } else {
+            "Loading…"
+        };
+        let mut feedback = row()
+            .key("settings-progress")
+            .center_y()
+            .gap(6.0)
+            .role("status")
+            .live_region(rune::LiveRegion::Polite)
+            .label(locale::tr(status));
+        if status == "Settings saved" {
+            feedback = feedback.child(icon(&glyphs::CHECK, 16.0).color(MINT));
+        }
+        feedback = feedback.child(label(locale::tr(status), 12.0, MUTED));
+        header = header.child(feedback);
+    }
+    let mut root = col().w_full().h_full().child(
+        header.child(
+            icon_button(&glyphs::CLOSE, "Close settings", |s, tx| {
+                s.preferences.open = false;
+                tx.focus("settings", false);
+                tx.instant();
+            })
+            .key("settings-close")
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.5, -1.0, MINT),
+        ),
+    );
+    if let Some(error) = &s.preferences.error {
+        root = root.child(
             row()
-                .h(64.0)
-                .px(24.0)
+                .key("settings-error")
+                .w_full()
+                .px(inset)
+                .py(8.0)
                 .center_y()
-                .child(title(super::locale::tr("Settings"), 19.0))
-                .child(el().grow(1.0))
-                .child(icon_button(&glyphs::CLOSE, "Close settings", |s, _| {
-                    s.preferences.open = false
+                .gap(12.0)
+                .fill(DANGER.alpha(0.08))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .max_h(96.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            label(locale::tr(error), 13.0, DANGER)
+                                .wrap_anywhere()
+                                .role("alert")
+                                .live_region(rune::LiveRegion::Assertive),
+                        ),
+                )
+                .child(icon_button(&glyphs::CLOSE, "Dismiss error", |s, _| {
+                    s.preferences.error = None
                 })),
-        )
-        .child(
-            row().grow(1.0).min_h(0.0).w_full().child(navigation).child(
-                col()
-                    .key(format!("settings-{}", s.preferences.page.name()))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h_full()
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(body),
-            ),
-        )
+        );
+    }
+    root.child(
+        row()
+            .grow(1.0)
+            .min_h(0.0)
+            .w_full()
+            .key("settings-workspace")
+            .child(navigation::view(s, slim))
+            .child(content),
+    )
 }
 fn bytes(n: u64) -> String {
     format!("{:.1} MiB", n as f64 / 1048576.0)
@@ -1128,6 +1312,13 @@ fn open_folder(path: &str) -> anyhow::Result<()> {
     std::process::Command::new(program).arg(path).spawn()?;
     Ok(())
 }
+fn dismiss_confirmation(s: &mut State) {
+    if !s.preferences.logging_out {
+        s.preferences.logout = false;
+        s.preferences.confirm_cache = false;
+    }
+}
+
 pub(super) fn confirmation(s: &State) -> Option<El> {
     let logout = s.preferences.logout;
     if !logout && !s.preferences.confirm_cache {
@@ -1144,7 +1335,9 @@ pub(super) fn confirmation(s: &State) -> Option<El> {
         ))
         .child(
             label(
-                super::locale::tr(if logout {
+                super::locale::tr(if logout && s.config.connect.is_some() {
+                    "Unlink the server from WhatsApp. Your saved history stays on the server."
+                } else if logout {
                     "Unlink this device from WhatsApp. Your saved history stays on this computer."
                 } else {
                     "Remove cached avatars and previews? They will download again when needed."
@@ -1154,15 +1347,17 @@ pub(super) fn confirmation(s: &State) -> Option<El> {
             )
             .wrap(),
         )
-        .child(button(
-            &super::locale::tr(if busy {
+        .child(confirmation_actions(
+            if busy {
                 "Logging out…"
             } else if logout {
                 "Log out"
             } else {
                 "Clear cache"
-            }),
-            move |s, _| {
+            },
+            busy,
+            dismiss_confirmation,
+            move |s| {
                 if s.preferences.logging_out {
                     return;
                 }
@@ -1174,13 +1369,12 @@ pub(super) fn confirmation(s: &State) -> Option<El> {
                 }
             },
         ))
-        .child(button(&super::locale::tr("Cancel"), |s, _| {
-            if !s.preferences.logging_out {
-                s.preferences.logout = false;
-                s.preferences.confirm_cache = false;
-            }
-        }))
-        .child(label(s.preferences.error.as_deref().unwrap_or(""), 12.0, MUTED).wrap())
+        .children(
+            s.preferences
+                .error
+                .as_ref()
+                .map(|e| label(locale::tr(e), 12.0, DANGER).wrap_anywhere()),
+        )
         .on_press(|_: &mut State| {});
     Some(
         el().key("settings-confirmation")
@@ -1193,12 +1387,8 @@ pub(super) fn confirmation(s: &State) -> Option<El> {
             .label(super::locale::tr(
                 &(if logout { "Log out" } else { "Clear cache" }),
             ))
-            .on_press(|s: &mut State| {
-                if !s.preferences.logging_out {
-                    s.preferences.logout = false;
-                    s.preferences.confirm_cache = false;
-                }
-            })
-            .child(glass(content)),
+            .modal(false, dismiss_confirmation)
+            .on_press(dismiss_confirmation)
+            .child(dialog_card(content)),
     )
 }

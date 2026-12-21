@@ -5,6 +5,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -88,11 +89,13 @@ fn fail_history_sync(state: &mut Connection) {
 }
 
 pub struct Service {
+    pub(crate) devices: crate::ipc::devices::Devices,
     pub(crate) live_calls: crate::calling::Calls,
     pub(crate) read_slots: Semaphore,
     pub(crate) read_jobs: std::sync::Mutex<std::collections::HashSet<(String, i64)>>,
     pub(crate) outbox_locks:
         Mutex<std::collections::HashMap<(String, String), std::sync::Weak<Mutex<()>>>>,
+    pub(crate) message_delete_lock: Mutex<()>,
     pub(crate) send_order: crate::outbox::SendOrder,
     pub archive: Archive,
     pub(crate) config: Config,
@@ -101,6 +104,7 @@ pub struct Service {
     pub(crate) updates: RwLock<crate::updates::UpdateState>,
     pub(crate) update_lock: Mutex<()>,
     pub(crate) sticker_sync_lock: Mutex<()>,
+    pub(crate) update_restart: Arc<Notify>,
     pub(crate) update_channel_changed: Arc<Notify>,
     pub(crate) avatar_warming: AtomicBool,
     pub(crate) notifications_ready: AtomicBool,
@@ -109,13 +113,16 @@ pub struct Service {
     /// App-side fence for per-connection work. Incremented on every Connected
     /// and Disconnected, because the SDK may auto-reconnect the same Client Arc.
     connection_epoch: AtomicU64,
-    pub(crate) notification_bursts: Mutex<std::collections::HashMap<String, std::time::Instant>>,
     pub(crate) logout_in_progress: AtomicBool,
     reset_session: AtomicBool,
     pub(crate) logout_request: Mutex<Option<tokio::sync::oneshot::Sender<Result<(), String>>>>,
     pub(crate) connection: RwLock<Connection>,
     pub(crate) client: RwLock<Option<Arc<Client>>>,
-    revision: Arc<AtomicU64>,
+    revision: tokio::sync::watch::Sender<u64>,
+    status_timer: std::sync::Mutex<Option<(i64, tokio::task::JoinHandle<()>)>>,
+    pub(crate) delivery_session: RwLock<String>,
+    pub(crate) delivery_wake: Arc<Notify>,
+    server_instance: Option<String>,
     pub(crate) restart: Notify,
     phone: Mutex<Option<String>>,
     media_slots: Arc<Semaphore>,
@@ -134,6 +141,10 @@ pub struct Service {
 
 impl Service {
     pub async fn open(config: &Config) -> Result<Arc<Self>> {
+        ensure!(
+            config.connect.is_none(),
+            "An SSH client cannot own a WhatsApp profile"
+        );
         if config.demo {
             crate::demo::prepare(config)?;
         }
@@ -185,10 +196,14 @@ impl Service {
             tokio::task::spawn_blocking(move || crate::updates::restored(&config, channel)).await?
         };
         Ok(Arc::new(Self {
+            delivery_session: RwLock::new(crate::delivery::session(&archive, has_session).await?),
+            delivery_wake: Default::default(),
+            devices: crate::ipc::devices::Devices::load(&archive, config.server).await?,
             live_calls: Default::default(),
             read_slots: Semaphore::new(2),
             read_jobs: Default::default(),
             outbox_locks: Mutex::new(Default::default()),
+            message_delete_lock: Mutex::new(()),
             send_order: Default::default(),
             config: config.clone(),
             settings: RwLock::new(settings),
@@ -196,13 +211,13 @@ impl Service {
             updates: RwLock::new(updates),
             update_lock: Mutex::new(()),
             sticker_sync_lock: Mutex::new(()),
+            update_restart: Default::default(),
             update_channel_changed: Default::default(),
             avatar_warming: AtomicBool::new(false),
             notifications_ready: AtomicBool::new(false),
             chat_locks_ready: AtomicBool::new(false),
             connected_at: AtomicU64::new(0),
             connection_epoch: AtomicU64::new(0),
-            notification_bursts: Mutex::new(Default::default()),
             logout_in_progress: AtomicBool::new(false),
             reset_session: AtomicBool::new(false),
             logout_request: Mutex::new(None),
@@ -216,7 +231,9 @@ impl Service {
                 }
             }),
             client: RwLock::new(None),
-            revision: Arc::new(AtomicU64::new(0)),
+            revision: tokio::sync::watch::channel(0).0,
+            status_timer: Default::default(),
+            server_instance: config.server.then(|| uuid::Uuid::new_v4().to_string()),
             restart: Notify::new(),
             phone: Mutex::new(None),
             media_slots: Arc::new(Semaphore::new(2)),
@@ -233,16 +250,65 @@ impl Service {
     }
 
     pub(crate) fn changed(&self) {
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        self.revision.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    // Wake remote clients at the first expiry even when WhatsApp is idle.
+    // The next snapshot will arm the following deadline.
+    fn schedule_status_expiry(&self, first: Option<&crate::model::StatusUpdate>) {
+        let mut timer = self.status_timer.lock().unwrap();
+        if timer.as_ref().map(|(at, _)| *at) == first.map(|s| s.expires_at()) {
+            return;
+        }
+        if let Some((_, task)) = timer.take() {
+            task.abort();
+        }
+        if let Some(status) = first {
+            let revision = self.revision_handle();
+            let remaining = status.remaining();
+            let task = tokio::spawn(async move {
+                tokio::time::sleep(remaining).await;
+                revision.send_modify(|v| *v = v.wrapping_add(1));
+            });
+            *timer = Some((status.expires_at(), task));
+        }
     }
 
     pub(crate) fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Relaxed)
+        *self.revision.borrow()
     }
 
     /// For progress reported from blocking work that cannot hold the service.
-    pub(crate) fn revision_handle(&self) -> Arc<AtomicU64> {
+    pub(crate) fn revision_handle(&self) -> tokio::sync::watch::Sender<u64> {
         self.revision.clone()
+    }
+
+    /// Subscribe before comparing so a commit during a snapshot or reconnect
+    /// cannot be lost. Coalesce bursts of history/receipt events into one read.
+    pub(crate) async fn watch_revision(&self, cursor: &serde_json::Value) -> serde_json::Value {
+        let mut rx = self.revision.subscribe();
+        if cursor["instance"].as_str() == self.server_instance.as_deref()
+            && cursor["revision"].as_u64() == Some(*rx.borrow_and_update())
+        {
+            let timeout = self
+                .presence
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .activity_timeout();
+            if tokio::time::timeout(timeout, rx.changed()).await.is_err()
+                && self
+                    .presence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .expire_activity()
+            {
+                self.changed();
+            }
+        }
+        if cursor["revision"].as_u64() != Some(self.revision()) {
+            tokio::time::sleep(Duration::from_millis(65)).await;
+        }
+        serde_json::json!({"instance":self.server_instance,"revision":self.revision()})
     }
 
     /// A background history chunk failed before it could be archived. Clear
@@ -265,6 +331,7 @@ impl Service {
         if !self.config.demo || std::env::var("BRAZAP_DEMO_UPDATE").as_deref() == Ok("check") {
             self.spawn_update_checker();
         }
+        self.resume_delivery();
         self.spawn_transcriber();
         if self.config.demo {
             while !self.stopping.load(Ordering::Relaxed) {
@@ -278,8 +345,10 @@ impl Service {
         if let Err(error) = self.archive.backfill_calls().await {
             log::warn!("Could not restore cached call history: {error}");
         }
-        if let Err(error) = self.archive.recover_archived_history().await {
-            log::warn!("History recovery failed: {error}");
+        match self.archive.recover_archived_history().await {
+            Ok(true) => self.changed(),
+            Ok(false) => {}
+            Err(error) => log::warn!("History recovery failed: {error}"),
         }
         match self.archive.rebuild_projections().await {
             // The open conversation may have been read while the upgrade was
@@ -334,7 +403,13 @@ impl Service {
             cache.original_message_resolver = Some(Arc::new(crate::edits::SecretResolver {
                 archive: self.archive.clone(),
             }));
-            let built = Bot::builder()
+            let builder = Bot::builder();
+            let builder = if self.config.server {
+                builder.with_voip_media_backend_arc(self.live_calls.backend.clone())
+            } else {
+                builder
+            };
+            let built = builder
                 .with_device_props(props)
                 .with_cache_config(cache)
                 // Presence follows the window's focus (see `sync_presence`), not the connection.
@@ -370,6 +445,7 @@ impl Service {
                     let logout = self.logout_request.lock().await.take();
                     let mut logout_result = Ok(());
                     if logout.is_some() {
+                        self.clear_notices().await;
                         let report = client.logout().await;
                         if let Err(error) = report.shutdown.device {
                             log::error!("Could not flush the session during logout: {error}");
@@ -639,6 +715,7 @@ impl Service {
 
     async fn reset_unlinked_session(&self) -> Result<()> {
         self.connection.write().await.has_session = false;
+        self.rotate_delivery_session().await?;
         self.archive.clear_read_sync().await?;
         self.chat_locks_ready.store(false, Ordering::Release);
         let _sticker_sync = self.sticker_sync_lock.lock().await;
@@ -666,7 +743,9 @@ impl Service {
         // Presence and typing arrive constantly in busy groups. Only the private chat on
         // screen is followed; the desktop's next poll shows it without a reload.
         if matches!(&*event, Event::Presence(_) | Event::ChatPresence(_)) {
-            self.note_presence(&event);
+            if self.note_presence(&event) {
+                self.changed();
+            }
             return Ok(());
         }
         // Thousands of these replay from app state on each start, each resolving the chat's
@@ -833,6 +912,7 @@ impl Service {
                                 result => log::debug!("Phone contact snapshot not ready: {result:?}"),
                             }
                         }
+                        service.delivery_wake.notify_one();
                         service.flush_read_sync().await;
                         let stickers = service.clone();
                         tokio::spawn(async move { stickers.flush_sticker_sync().await });
@@ -945,6 +1025,7 @@ impl Service {
                 refresh_syncing(&mut state);
             }
             Event::LoggedOut(event) => {
+                self.clear_notices().await;
                 // Client::logout emits this event even when the unlink IQ failed.
                 // The explicit logout path must decide from its typed report.
                 if self.logout_in_progress.load(Ordering::Acquire) {
@@ -1049,20 +1130,14 @@ impl Service {
                 for inbound in batch.messages.iter() {
                     let chat = conversation(&inbound.info.source).0;
                     self.name_group(&chat);
-                    if !inbound.info.source.is_from_me
-                        && viewed.insert(chat.clone())
-                        && self.desktop_viewing(&chat).await
-                    {
-                        if let Err(error) = self.mark_chat_read(chat).await {
-                            log::warn!("Could not mark the visible conversation read: {error}");
-                        }
+                    if !inbound.info.source.is_from_me {
+                        viewed.insert(chat);
                     }
                     let row = project_inbound(std::slice::from_ref(inbound)).remove(0);
-                    #[cfg(all(target_os = "windows", feature = "desktop"))]
-                    if !inbound.info.is_offline && inbound.info.unavailable_request_id.is_none() {
-                        if let Err(error) = self.notify_incoming(&row.view).await {
-                            log::warn!("Could not prepare an incoming notification: {error:#}");
-                        }
+                    if self.is_fresh_incoming(&inbound.info)
+                        && let Err(error) = self.notify_incoming(&row.view).await
+                    {
+                        log::warn!("Could not prepare an incoming notification: {error:#}");
                     }
                     let fresh =
                         !inbound.info.is_offline && inbound.info.unavailable_request_id.is_none();
@@ -1072,6 +1147,15 @@ impl Service {
                     }
                     if fresh {
                         self.queue_fresh_voice(&row.view);
+                    }
+                }
+                // Give every desktop the same live batch before the foreground
+                // client's automatic read advances the shared watermark.
+                for chat in viewed {
+                    if self.desktop_viewing(&chat).await
+                        && let Err(error) = self.mark_chat_read(chat).await
+                    {
+                        log::warn!("Could not mark the visible conversation read: {error}");
                     }
                 }
             }
@@ -1100,15 +1184,14 @@ impl Service {
                 if self.archive.store_message_batch(vec![row], true).await? {
                     self.mcp_events_changed.notify_waiters();
                 }
+                if self.is_fresh_incoming(info)
+                    && let Err(error) = self.notify_incoming(&view).await
+                {
+                    log::warn!("Could not prepare an incoming notification: {error:#}");
+                }
                 if !info.source.is_from_me && self.desktop_viewing(&view.chat).await {
                     if let Err(error) = self.mark_chat_read(view.chat.clone()).await {
                         log::warn!("Could not mark the visible conversation read: {error}");
-                    }
-                }
-                #[cfg(all(target_os = "windows", feature = "desktop"))]
-                if !info.is_offline && !info.source.is_from_me {
-                    if let Err(error) = self.notify_incoming(&view).await {
-                        log::warn!("Could not prepare an incoming notification: {error:#}");
                     }
                 }
             }
@@ -1398,13 +1481,37 @@ impl Service {
                 self.incoming_call(call).await?;
             }
             Event::CallEndedElsewhere(call) => {
-                if let Some(current) = self.live_call().await.filter(|c| {
-                    c.call_id.as_deref().unwrap_or(&c.id) == call.call_id.as_str() && !c.ended()
-                }) {
-                    self.finish_call(&current.id, None).await;
-                }
+                use whatsapp_rust::wacore::types::call::ElsewhereOutcome;
+                let outcome = match call.outcome {
+                    ElsewhereOutcome::Accepted => Some("accepted_elsewhere"),
+                    ElsewhereOutcome::Rejected => Some("declined"),
+                    _ => None,
+                };
+                self.resolve_incoming(&call.call_id, outcome).await;
+            }
+            Event::MissedCall(call) => {
+                self.resolve_ringing(&call.call_id, "missed").await;
             }
             Event::CallLogSync(call) => {
+                // A phone can sync a result even if we missed the termination
+                // stanza. Never let a replay or an ongoing entry end a call.
+                use wa::call_log_record::CallResult;
+                if !call.from_full_sync && !call.from_me {
+                    let outcome = match call.record.call_result {
+                        Some(CallResult::ACCEPTEDELSEWHERE | CallResult::CONNECTED) => {
+                            Some("accepted_elsewhere")
+                        }
+                        Some(CallResult::REJECTED) => Some("declined"),
+                        Some(
+                            CallResult::MISSED | CallResult::ABANDONED | CallResult::CANCELLED,
+                        ) => Some("missed"),
+                        Some(CallResult::FAILED | CallResult::UNAVAILABLE) => Some("failed"),
+                        _ => None,
+                    };
+                    if let Some(outcome) = outcome {
+                        self.resolve_ringing(&call.call_id, outcome).await;
+                    }
+                }
                 let device = client.persistence_manager().get_device_snapshot();
                 let own: Vec<_> = [device.pn.as_ref(), device.lid.as_ref()]
                     .into_iter()
@@ -1544,6 +1651,7 @@ impl Service {
             return Ok(None);
         }
         Ok(Some(Snapshot {
+            delivery_scope: self.delivery_scope().await,
             chats,
             connection,
             settings: self.settings.read().await.clone(),
@@ -1554,14 +1662,19 @@ impl Service {
     }
 
     pub async fn snapshot(&self, selected_chat: Option<String>) -> Result<Snapshot> {
-        // Polled every 700 ms: the chat list, the page, statuses and calls share
-        // one identity view loaded for this snapshot instead of one each.
+        // Capture this before even the identity lookup. A change during any
+        // of the reads must invalidate the snapshot on the next heartbeat.
+        let revision = self.revision();
         self.archive
-            .with_identities(self.build_snapshot(selected_chat))
+            .with_identities(self.build_snapshot(selected_chat, revision))
             .await?
     }
 
-    async fn build_snapshot(&self, selected_chat: Option<String>) -> Result<Snapshot> {
+    async fn build_snapshot(
+        &self,
+        selected_chat: Option<String>,
+        revision: u64,
+    ) -> Result<Snapshot> {
         let identities = self.archive.identities().await?;
         let selected_chat = selected_chat
             .map(|chat| identities.canonical(&chat))
@@ -1591,19 +1704,30 @@ impl Service {
             .and_then(|chat| self.chat_presence(&chat.jid));
         let (settings, updates) = {
             let settings = self.settings.read().await;
-            let updates = self.updates.read().await.clone();
+            let updates = self
+                .updates
+                .read()
+                .await
+                .clone()
+                .for_desktop(self.config.server);
             (settings.clone(), updates)
         };
+        let statuses = self.archive.statuses().await?;
+        self.schedule_status_expiry(statuses.first());
         Ok(Snapshot {
-            statuses: self.archive.statuses().await?,
+            offline: false,
+            device_requests: self.devices.requests().await,
+            statuses,
             updates,
             connection: self.connection.read().await.clone(),
             chats,
             messages,
             selected_chat,
-            revision: self.revision.load(Ordering::Relaxed),
+            delivery_scope: self.delivery_scope().await,
+            server_instance: self.server_instance.clone(),
+            revision,
             calls: self.archive.calls().await?,
-            live_call: self.live_call().await,
+            live_call: self.live_call().await.filter(|call| !call.expired()),
             current_chat,
             settings,
             region: self.account_region().await,
@@ -2556,6 +2680,14 @@ impl Service {
         if self.archive.store_message_batch(rows, true).await? {
             self.mcp_events_changed.notify_waiters();
         }
+        for inbound in batch {
+            if !inbound.info.source.is_group && self.is_fresh_incoming(&inbound.info) {
+                self.presence
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .received(&inbound.info.source.sender);
+            }
+        }
         Ok(())
     }
 }
@@ -2563,7 +2695,7 @@ impl Service {
 #[derive(Clone)]
 struct Persistence {
     archive: Archive,
-    revision: Arc<AtomicU64>,
+    revision: tokio::sync::watch::Sender<u64>,
     service: Weak<Service>,
 }
 
@@ -2577,7 +2709,7 @@ impl InboundDurabilityHook for Persistence {
                 .store_messages(project_inbound(batch), true)
                 .await?;
         }
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        self.revision.send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
 
@@ -2687,7 +2819,7 @@ impl HistorySyncDurabilityHook for Persistence {
                 history.progress.or(metadata.progress),
             )
             .await?;
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        self.revision.send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
 }
@@ -2761,6 +2893,9 @@ pub(crate) async fn ingest_history(archive: &Archive, history: &wa::HistorySync)
         }
         archive.store_messages(rows, false).await?;
     }
+    archive
+        .ingest_status_history(&history.status_v3_messages)
+        .await?;
     for contact in &history.pushnames {
         if let Some(jid) = &contact.id {
             archive

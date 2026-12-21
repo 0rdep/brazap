@@ -2,15 +2,32 @@
 use crate::{
     model::{Message, StatusUpdate, now},
     service::Service,
-    storage::{Archive, db_error},
+    storage::{Archive, db_error, project_message},
 };
 use anyhow::{Context, Result};
 use diesel::{
     prelude::*,
     sql_types::{BigInt, Text},
 };
+use whatsapp_rust::prelude::wa;
 
 pub(crate) const CHAT: &str = "status@broadcast";
+
+const STATUS_LIFETIME: i64 = 24 * 60 * 60;
+
+impl StatusUpdate {
+    pub(crate) fn expires_at(&self) -> i64 {
+        self.message.timestamp.saturating_add(STATUS_LIFETIME)
+    }
+
+    pub(crate) fn remaining(&self) -> std::time::Duration {
+        let millis = self
+            .expires_at()
+            .saturating_mul(1000)
+            .saturating_sub(chrono::Utc::now().timestamp_millis());
+        std::time::Duration::from_millis(millis.max(0) as u64)
+    }
+}
 
 /// Status updates kept in every snapshot (the status pane and its viewer).
 const STATUS_LIMIT: usize = 500;
@@ -48,10 +65,8 @@ impl Archive {
         chat: String,
         cursor: crate::model::MessageCursor,
     ) -> Result<Option<Message>> {
-        self.allow_chat(&chat).await?;
-        anyhow::ensure!(chat != CHAT, "Use the status viewer for status updates");
+        let identities = self.chat_history_identities(&chat).await?;
         let account = self.account as i64;
-        let identities = self.identities().await?;
         let aliases = identities.aliases_json(&chat);
         let row: Option<crate::storage::MessageRow> = self.sql().read(move |conn| {
             diesel::sql_query(format!("{} WHERE m.account=? AND m.chat IN (SELECT value FROM json_each(?)) AND json_extract(m.payload,'$.kind')='audio' AND (m.timestamp,m.id,m.sender)>(?,?,?) AND NOT EXISTS(SELECT 1 FROM brazap_deletions d WHERE d.account=m.account AND d.chat=m.chat AND d.id=m.id) ORDER BY m.timestamp,m.id,m.sender LIMIT 1",crate::storage::MESSAGE_SELECT))
@@ -63,14 +78,75 @@ impl Archive {
             .map(|m| m.map(|m| identities.message(m)))
     }
 
-    /// The newest status updates, oldest first. Statuses stay past WhatsApp's
-    /// 24-hour expiry (and after the sender deletes them, when deleted messages are
-    /// kept); only their media follows the Storage retention settings.
+    /// Initial status sync arrives outside the regular conversations. Import
+    /// it without generating notifications or sending read receipts.
+    pub(crate) async fn ingest_status_history(
+        &self,
+        statuses: &[wa::WebMessageInfo],
+    ) -> Result<()> {
+        if statuses.is_empty() {
+            return Ok(());
+        }
+        let identities = self.identities().await?;
+        let mut rows = Vec::new();
+        let mut viewed = std::collections::HashMap::<&str, Vec<String>>::new();
+        for info in statuses {
+            let (Some(key), Some(message)) = (info.key.as_option(), info.message.as_option())
+            else {
+                continue;
+            };
+            let Some(id) = key.id.as_deref().filter(|id| !id.is_empty()) else {
+                continue;
+            };
+            if key.remote_jid.as_deref().is_some_and(|jid| jid != CHAT) {
+                continue;
+            }
+            let from_me = key.from_me.unwrap_or_default();
+            let sender = key
+                .participant
+                .as_deref()
+                .filter(|jid| !jid.is_empty())
+                .or(info.participant.as_deref())
+                .unwrap_or_default();
+            if !from_me && (sender.is_empty() || identities.is_locked(sender)) {
+                continue;
+            }
+            let mut row = project_message(
+                CHAT.into(),
+                sender.into(),
+                id.into(),
+                from_me,
+                info.message_timestamp.unwrap_or_default() as i64,
+                message,
+                String::new(),
+                serde_json::to_string(info)?,
+            );
+            if from_me {
+                row.view.status = crate::storage::history_status(info, CHAT).into();
+            } else {
+                row.view.sender_name = info.push_name.clone().unwrap_or_default();
+                if matches!(
+                    info.status,
+                    Some(wa::web_message_info::Status::READ | wa::web_message_info::Status::PLAYED)
+                ) {
+                    viewed.entry(sender).or_default().push(id.to_owned());
+                }
+            }
+            rows.push(row);
+        }
+        self.store_messages(rows, false).await?;
+        for (sender, ids) in viewed {
+            self.mark_status_views(Some(sender), &ids).await?;
+        }
+        Ok(())
+    }
+
+    /// Only active statuses, oldest first. Expiry never deletes archived data.
     pub async fn statuses(&self) -> Result<Vec<StatusUpdate>> {
         let account = self.account as i64;
         let rows: Vec<crate::storage::MessageRow> = self.sql().read(move |conn| {
-            diesel::sql_query(format!("{} WHERE m.account=? AND m.chat='status@broadcast' AND json_extract(m.payload,'$.kind') IN ('text','image','video','audio') ORDER BY m.timestamp DESC,m.id DESC LIMIT {STATUS_LIMIT}", crate::storage::MESSAGE_SELECT))
-                .bind::<BigInt,_>(account).load(conn).map_err(db_error)
+            diesel::sql_query(format!("{} WHERE m.account=? AND m.chat='status@broadcast' AND m.timestamp>? AND json_extract(m.payload,'$.kind') IN ('text','image','video','audio') ORDER BY m.timestamp DESC,m.id DESC LIMIT {STATUS_LIMIT}", crate::storage::MESSAGE_SELECT))
+                .bind::<BigInt,_>(account).bind::<BigInt,_>(now()-STATUS_LIFETIME).load(conn).map_err(db_error)
         }).await?;
         let identities = self.identities().await?;
         let mut updates = Vec::new();
@@ -91,21 +167,45 @@ impl Archive {
                 viewed: false,
             });
         }
-        let ids = serde_json::to_string(
+        if updates.is_empty() {
+            return Ok(updates);
+        }
+        // The primary key includes the sender. Looking up just IDs scans
+        // every status ever viewed by this account, even beyond STATUS_LIMIT.
+        let keys = serde_json::to_string(
             &updates
                 .iter()
-                .map(|u| u.message.id.as_str())
+                .map(|u| (&u.message.sender, &u.message.id))
                 .collect::<Vec<_>>(),
         )?;
-        let viewed: Vec<Viewed> = self.sql().read(move |conn| {
-            diesel::sql_query("SELECT sender,id FROM brazap_status_views WHERE account=? AND id IN (SELECT value FROM json_each(?))")
-                .bind::<BigInt,_>(account).bind::<Text,_>(ids).load(conn).map_err(db_error)
-        }).await?;
-        for update in &mut updates {
-            update.viewed = viewed
-                .iter()
-                .any(|v| v.id == update.message.id && v.sender == update.message.sender);
-        }
+        let viewed: Vec<Viewed> = self
+            .sql()
+            .read(move |conn| {
+                diesel::sql_query(
+                    "SELECT v.sender,v.id FROM json_each(?) k CROSS JOIN brazap_status_views v
+                 WHERE v.account=? AND v.sender=json_extract(k.value,'$[0]')
+                   AND v.id=json_extract(k.value,'$[1]')",
+                )
+                .bind::<Text, _>(keys)
+                .bind::<BigInt, _>(account)
+                .load(conn)
+                .map_err(db_error)
+            })
+            .await?;
+        // History and live delivery can use different aliases for one sender.
+        let viewed: std::collections::HashSet<_> = viewed
+            .into_iter()
+            .map(|v| (identities.canonical(&v.sender), v.id))
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        updates.retain_mut(|u| {
+            let key = (
+                identities.canonical(&u.message.sender),
+                u.message.id.clone(),
+            );
+            u.viewed = viewed.contains(&key);
+            seen.insert(key)
+        });
         Ok(updates)
     }
 }

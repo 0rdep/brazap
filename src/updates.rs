@@ -1,3 +1,6 @@
+#[cfg(feature = "desktop")]
+pub(crate) mod desktop;
+mod server;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,13 +13,22 @@ use std::{
 use crate::{config::Config, service::Service};
 const REPO: &str = "0rdep/brazap";
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum UpdateChannel {
-    #[default]
     Main,
     Dev,
 }
+impl Default for UpdateChannel {
+    fn default() -> Self {
+        if env!("CARGO_PKG_VERSION_PRE").starts_with("dev.") {
+            Self::Dev
+        } else {
+            Self::Main
+        }
+    }
+}
+
 impl UpdateChannel {
     fn accepts(self, version: &semver::Version) -> bool {
         match self {
@@ -47,6 +59,11 @@ pub struct UpdateState {
     /// cannot write), so a newer release is offered from its release page instead.
     #[serde(default)]
     pub manual: bool,
+    /// Present only on server snapshots that support independent desktop updates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_ready: Option<bool>,
+    #[serde(default)]
+    pub server_manual: bool,
 }
 impl UpdateState {
     fn idle(channel: UpdateChannel) -> Self {
@@ -71,7 +88,7 @@ impl UpdateState {
 impl Default for UpdateState {
     fn default() -> Self {
         Self {
-            channel: UpdateChannel::Main,
+            channel: UpdateChannel::default(),
             status: "idle".into(),
             current: env!("CARGO_PKG_VERSION").into(),
             latest: None,
@@ -80,6 +97,8 @@ impl Default for UpdateState {
             error: None,
             downloaded: false,
             manual: false,
+            server_ready: None,
+            server_manual: false,
         }
     }
 }
@@ -94,6 +113,7 @@ struct Release {
 }
 #[derive(Deserialize)]
 struct Asset {
+    state: String,
     name: String,
     browser_download_url: String,
 }
@@ -102,6 +122,9 @@ struct Staged {
     version: String,
     path: PathBuf,
     sha256: String,
+    // The per-user setup and the executable it installs are separate assets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    installed_sha256: Option<String>,
 }
 
 /// How this copy of Brazap was installed. It decides which release asset updates it
@@ -184,16 +207,17 @@ fn writable(dir: Option<&Path>) -> bool {
     let Some(dir) = dir else {
         return false;
     };
-    let probe = dir.join(format!(".brazap-update-check-{}", std::process::id()));
-    let created = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&probe)
-        .is_ok();
-    if created {
-        let _ = std::fs::remove_file(&probe);
+    // A per-process name could collide with another check or a stale probe.
+    match tempfile::Builder::new()
+        .prefix(".brazap-update-")
+        .tempfile_in(dir)
+    {
+        Ok(_) => true,
+        Err(error) => {
+            log::warn!("Cannot stage an update in {}: {error}", dir.display());
+            false
+        }
     }
-    created
 }
 
 /// The path that starts this copy of Brazap again, such as for an agent's MCP
@@ -206,21 +230,42 @@ pub fn launcher() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| "brazap".into())
 }
 
-/// The release asset that updates this installation. Keep in sync with the release
-/// workflow and docs/RELEASING.md. Older releases look for the bare executables, so
-/// those names must stay published.
-fn asset_name(install: &Install) -> Option<String> {
+fn release_platform() -> Option<&'static str> {
     let platform = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
         "windows-x86_64"
     } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
         "macos-aarch64"
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        "macos-x86_64"
     } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         "linux-x86_64"
     } else {
         return None;
     };
+    Some(platform)
+}
+
+impl Release {
+    fn uploaded(&self, name: &str) -> Option<&Asset> {
+        self.assets
+            .iter()
+            .find(|asset| asset.name == name && asset.state == "uploaded")
+    }
+
+    fn manifest(&self, platform: &str) -> Option<&Asset> {
+        // A platform manifest is published last, after all its packages. Older
+        // releases only have the combined checksum file.
+        if self.assets.iter().any(|a| a.name.starts_with("checksums-")) {
+            self.uploaded(&format!("checksums-{platform}.sha256"))
+        } else {
+            self.uploaded("checksums.sha256")
+        }
+    }
+}
+
+/// The release asset that updates this installation. Keep in sync with the release
+/// workflow and docs/RELEASING.md. Older releases look for the bare executables, so
+/// those names must stay published.
+fn asset_name(install: &Install) -> Option<String> {
+    let platform = release_platform()?;
     Some(match install {
         Install::Executable(_) if cfg!(target_os = "windows") => format!("brazap-{platform}.exe"),
         Install::Executable(_) => format!("brazap-{platform}"),
@@ -229,6 +274,24 @@ fn asset_name(install: &Install) -> Option<String> {
         Install::External => return None,
     })
 }
+// A Windows desktop can repair an unwritable installation using the release's
+// per-user Inno installer. Demo profiles must never install a real application.
+const WINDOWS_SETUP: &str = "brazap-windows-x86_64-setup.exe";
+
+fn windows_repair(config: &Config) -> bool {
+    cfg!(all(target_os = "windows", target_arch = "x86_64")) && !config.demo && !config.server
+}
+
+fn update_asset(config: &Config, install: &Install) -> Option<String> {
+    if windows_repair(config)
+        && (matches!(install, Install::External)
+            || config.cache_dir().join("updates/repair").is_file())
+    {
+        return Some(WINDOWS_SETUP.into());
+    }
+    asset_name(install)
+}
+
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(90)))
@@ -272,14 +335,18 @@ fn staged(config: &Config, install: &Install, channel: UpdateChannel) -> Result<
     );
     // A download for another kind of installation (say, a bare executable staged before
     // Brazap moved into an app bundle) cannot update this one.
-    let asset = asset_name(install).context("This installation is updated outside Brazap")?;
-    ensure!(
-        staged
-            .path
-            .file_name()
-            .is_some_and(|name| name.to_string_lossy().ends_with(&format!("-{asset}"))),
-        "Staged update is for another kind of installation"
-    );
+    let name = staged.path.file_name().context("Missing update filename")?;
+    let matches =
+        |asset: &str| name == std::ffi::OsStr::new(&format!("{}-{asset}", staged.version));
+    // A write probe may change between staging and restart. Keep using a
+    // verified Windows package offline unless replacement already failed.
+    let valid = if windows_repair(config) {
+        matches(WINDOWS_SETUP)
+            || (!dir.join("repair").is_file() && matches("brazap-windows-x86_64.exe"))
+    } else {
+        asset_name(install).as_deref().is_some_and(matches)
+    };
+    ensure!(valid, "Staged update is for another kind of installation");
     ensure!(
         hash_file(&staged.path)? == staged.sha256,
         "Staged update failed its SHA-256 check"
@@ -305,7 +372,11 @@ fn prune_downloads(folder: &Path, keep: Option<&std::ffi::OsStr>) {
 
 pub(crate) fn restored(config: &Config, channel: UpdateChannel) -> UpdateState {
     let folder = config.cache_dir().join("updates");
-    let current = staged(config, &Install::detect(), channel);
+    let current = if config.server && !server::managed() {
+        return UpdateState::idle(channel);
+    } else {
+        staged(config, &Install::detect(), channel)
+    };
     prune_downloads(
         &folder,
         current
@@ -331,13 +402,17 @@ pub(crate) fn restored(config: &Config, channel: UpdateChannel) -> UpdateState {
 fn latest_release(
     a: &ureq::Agent,
     channel: UpdateChannel,
+    platform: &str,
+    asset: &str,
 ) -> Result<Option<(semver::Version, Release)>> {
     let url = format!("https://api.github.com/repos/{REPO}/releases");
     let eligible = |release: Release| {
         let version = semver::Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
         (!release.draft
             && release.prerelease == (channel == UpdateChannel::Dev)
-            && channel.accepts(&version))
+            && channel.accepts(&version)
+            && release.uploaded(asset).is_some()
+            && release.manifest(platform).is_some())
         .then_some((version, release))
     };
     if channel == UpdateChannel::Main {
@@ -345,13 +420,16 @@ fn latest_release(
             .get(&format!("{url}/latest"))
             .header("User-Agent", "Brazap-updater")
             .call();
-        return match response {
-            Err(ureq::Error::StatusCode(404)) => Ok(None),
-            response => {
-                let release = serde_json::from_str(&response?.body_mut().read_to_string()?)?;
-                Ok(eligible(release))
-            }
+        let mut response = match response {
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
+            response => response?,
         };
+        let release = serde_json::from_str(&response.body_mut().read_to_string()?)?;
+        if let Some(ready) = eligible(release) {
+            return Ok(Some(ready));
+        }
+        // Another platform may have shipped first. Look for the previous
+        // complete release for this installation, just like the dev channel.
     }
     // GitHub sorts the list by creation date, which can differ from SemVer order.
     let mut latest = None;
@@ -387,7 +465,7 @@ fn check(
     config: &Config,
     channel: UpdateChannel,
     download: bool,
-    progress: impl Fn(UpdateState),
+    mut progress: impl FnMut(UpdateState),
 ) -> Result<UpdateState> {
     // Once an update is ready, keep it available offline while on its channel.
     let cached = restored(config, channel);
@@ -395,7 +473,19 @@ fn check(
         return Ok(cached);
     }
     let a = agent();
-    let Some((version, release)) = latest_release(&a, channel)? else {
+    let Some(platform) = release_platform() else {
+        return Ok(UpdateState::idle(channel));
+    };
+    let automatic = update_asset(config, &Install::detect());
+    let asset = automatic.clone().unwrap_or_else(|| {
+        let suffix = match platform {
+            "windows-x86_64" => "-setup.exe",
+            "macos-aarch64" => ".dmg",
+            _ => ".deb",
+        };
+        format!("brazap-{platform}{suffix}")
+    });
+    let Some((version, release)) = latest_release(&a, channel, platform, &asset)? else {
         return Ok(UpdateState {
             status: "unpublished".into(),
             ..UpdateState::idle(channel)
@@ -405,33 +495,19 @@ fn check(
     let mut state = UpdateState {
         status: "up_to_date".into(),
         latest: Some(version.to_string()),
-        release_url: Some(release.html_url),
-        notes: release.body,
+        release_url: Some(release.html_url.clone()),
+        notes: release.body.clone(),
         ..UpdateState::idle(channel)
     };
     if version <= current {
         return Ok(state);
     }
-    state.status = "available".into();
-    let Some(asset) = asset_name(&Install::detect()) else {
-        state.manual = true;
-        return Ok(state);
-    };
-    if !download {
-        return Ok(state);
-    }
-    state.status = "downloading".into();
-    progress(state.clone());
     let binary = release
-        .assets
-        .iter()
-        .find(|a| a.name == asset)
-        .context("This release has no download for your platform")?;
+        .uploaded(&asset)
+        .context("Missing release download")?;
     let sums = release
-        .assets
-        .iter()
-        .find(|a| a.name == "checksums.sha256")
-        .context("Release checksums are missing")?;
+        .manifest(platform)
+        .context("Missing release checksums")?;
     checked_url(&binary.browser_download_url)?;
     checked_url(&sums.browser_download_url)?;
     let sums = a
@@ -440,19 +516,36 @@ fn check(
         .call()?
         .body_mut()
         .read_to_string()?;
-    let expected = sums
-        .lines()
-        .find_map(|line| {
-            let mut p = line.split_whitespace();
-            let digest = p.next()?;
-            let name = p.next()?.trim_start_matches('*');
-            (name == asset).then(|| digest.to_lowercase())
-        })
-        .context("No checksum for this download")?;
-    ensure!(
-        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
-        "Invalid release checksum"
-    );
+    let checksum = |file: &str| -> Result<String> {
+        let hash = sums
+            .lines()
+            .find_map(|line| {
+                let mut p = line.split_whitespace();
+                let digest = p.next()?;
+                let name = p.next()?.trim_start_matches('*');
+                (name == file).then(|| digest.to_lowercase())
+            })
+            .with_context(|| format!("No checksum for {file}"))?;
+        ensure!(
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid release checksum"
+        );
+        Ok(hash)
+    };
+    let expected = checksum(&asset)?;
+    let installed_sha256 = (asset == WINDOWS_SETUP)
+        .then(|| checksum("brazap-windows-x86_64.exe"))
+        .transpose()?;
+    state.status = "available".into();
+    if automatic.is_none() || (config.server && !server::managed()) {
+        state.manual = true;
+        return Ok(state);
+    }
+    if !download {
+        return Ok(state);
+    }
+    state.status = "downloading".into();
+    progress(state.clone());
     let folder = config.cache_dir().join("updates");
     std::fs::create_dir_all(&folder)?;
     let target = folder.join(format!("{version}-{asset}"));
@@ -501,6 +594,7 @@ fn check(
             version: version.to_string(),
             path: target,
             sha256: expected,
+            installed_sha256,
         })?,
     )?;
     prune_downloads(&folder, target_name.as_deref());
@@ -612,24 +706,87 @@ impl Service {
 }
 
 /// Stage a separate process to replace the installation only after this UI exits.
-pub fn install(config: &Config, channel: UpdateChannel) -> Result<()> {
+pub fn install(config: &Config, channel: UpdateChannel, expected: Option<&str>) -> Result<()> {
     let install = Install::detect();
-    install_staged(config, staged(config, &install, channel)?, install)
+    let staged = staged(config, &install, channel)?;
+    ensure!(
+        expected.is_none_or(|version| version == staged.version),
+        "Desktop update changed"
+    );
+    install_staged(config, staged, install)
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn activate_after_install(config: &Config) -> bool {
+    if std::env::args_os()
+        .any(|arg| arg == "--after-update" || arg.to_string_lossy().starts_with("--after-install="))
+    {
+        return true;
+    }
+    // Older updaters pass the data directory but no restart flag. The first
+    // launch still has the matching download, pruned by restored() at startup.
+    if !std::env::args_os().any(|arg| arg == "--data-dir") {
+        return false;
+    }
+    let folder = config.cache_dir().join("updates");
+    std::fs::read(folder.join("staged.json"))
+        .ok()
+        .and_then(|data| serde_json::from_slice::<Staged>(&data).ok())
+        .is_some_and(|staged| {
+            staged.version == env!("CARGO_PKG_VERSION")
+                && staged
+                    .path
+                    .file_name()
+                    .is_some_and(|name| folder.join(name).is_file())
+        })
 }
 
 /// A fresh desktop launch applies an already verified update before mounting UI.
 /// CLI/MCP invocations and launches attached to a running service do not apply it.
 pub fn install_pending(config: &Config) -> Result<bool> {
-    if !config.cache_dir().join("updates/staged.json").is_file() || !config.database().is_file() {
+    if cfg!(windows) && std::env::args_os().any(|a| a == "--update-failed") {
+        // The helper restored the previous desktop. Allow a normal startup
+        // before offering another attempt, even when the installer is cached.
         return Ok(false);
     }
-    let channel = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            let archive = crate::storage::Archive::open(&config.database()).await?;
-            Ok::<_, anyhow::Error>(archive.app_settings().await?.update_channel)
-        })?;
+    if !config.cache_dir().join("updates/staged.json").is_file() {
+        return Ok(false);
+    }
+    let channel = if config.connect.is_some() {
+        let cached = crate::settings::DesktopSettings::load(config)?
+            .context("Missing last server channel")?
+            .channel;
+        // Check for a channel switch during our absence, but leave the
+        // verified installation usable on a genuinely offline launch.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                let remote = crate::ipc::Remote::load(config)?;
+                let info = remote
+                    .request("brazap/server", serde_json::json!({}))
+                    .await?;
+                Ok::<_, anyhow::Error>(serde_json::from_value::<UpdateChannel>(
+                    info["channel"].clone(),
+                )?)
+            })
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(cached)
+        })
+    } else if !config.database().is_file() {
+        return Ok(false);
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let archive = crate::storage::Archive::open(&config.database()).await?;
+                Ok::<_, anyhow::Error>(archive.app_settings().await?.update_channel)
+            })?
+    };
     let install = Install::detect();
     let Ok(staged) = staged(config, &install, channel) else {
         return Ok(false);
@@ -640,50 +797,68 @@ pub fn install_pending(config: &Config) -> Result<bool> {
 
 fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<()> {
     let source = staged.path;
+    // A remote data_dir already includes clients/<hash>. Rebuild the
+    // original route once, preserving explicit --connect and --local modes.
+    let root = if config.connect.is_some() {
+        config
+            .desktop_route
+            .parent()
+            .context("Missing profile root")?
+    } else {
+        &config.data_dir
+    };
+    let mut args = vec![Path::new("--data-dir"), root, Path::new("--after-update")];
+    if config.demo {
+        args.push(Path::new("--demo"));
+    }
+    if let Some(host) = &config.connect {
+        args.extend([Path::new("--connect"), Path::new(host)]);
+    } else {
+        args.push(Path::new("--local"));
+    }
     let pid = std::process::id();
     let mut command;
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        let Install::Executable(target) = install else {
-            anyhow::bail!("This installation is updated outside Brazap");
-        };
-        let q = |p: &Path| {
-            let path = p.to_string_lossy();
-            format!("'{}'", path.trim_start_matches(r"\\?\").replace('\'', "''"))
-        };
-        let backup = target.with_extension("exe.previous");
-        let folder = target
-            .parent()
-            .context("Executable has no parent directory")?;
-        let data_arg = format!("\"{}\"", config.data_dir.display());
-        let data_arg = data_arg.replace('\'', "''");
-        // Keep the version in Installed apps current when this is the installer's copy.
-        // The key name comes from AppId in packaging/windows/brazap.iss.
-        let installed = format!(
-            r"try {{ $k='HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\{{85DF23AD-C3D8-448E-B9A6-D3F30AAF4D43}}_is1'; if ((Get-ItemPropertyValue -LiteralPath $k -Name InstallLocation).TrimEnd('\') -eq {}) {{ Set-ItemProperty -LiteralPath $k -Name DisplayVersion -Value '{}' }} }} catch {{ }}",
-            q(folder),
-            staged.version.replace('\'', "''")
+        let target = std::env::current_exe()?;
+        let setup = source.file_name().is_some_and(|name| {
+            name == std::ffi::OsStr::new(&format!("{}-{WINDOWS_SETUP}", staged.version))
+        });
+        ensure!(
+            windows_repair(config) || matches!(install, Install::Executable(_)),
+            "Unexpected installation"
         );
-        let script = format!(
-            "$ErrorActionPreference='Stop'; Wait-Process -Id {pid} -Timeout 120 -ErrorAction SilentlyContinue; if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 1 }}; Copy-Item -LiteralPath {} -Destination {} -Force; try {{ Copy-Item -LiteralPath {} -Destination {} -Force; {installed}; Start-Process -FilePath {} -WorkingDirectory {} -ArgumentList @('--data-dir', '{data_arg}') }} catch {{ Copy-Item -LiteralPath {} -Destination {} -Force; throw }}",
-            q(&target),
-            q(&backup),
-            q(&source),
-            q(&target),
-            q(&target),
-            q(folder),
-            q(&backup),
-            q(&target)
+        let system = std::env::var_os("SystemRoot").context("Missing Windows directory")?;
+        command = std::process::Command::new(
+            PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
         );
-        command = std::process::Command::new("powershell.exe");
+        // Keep all paths and the server address out of the script source.
         command
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                include_str!("updates/install.ps1"),
+            ])
+            .env("BRAZAP_UPDATE_PARENT", pid.to_string())
+            .env("BRAZAP_UPDATE_SOURCE", &source)
+            .env("BRAZAP_UPDATE_TARGET", target)
+            .env("BRAZAP_UPDATE_VERSION", &staged.version)
+            .env("BRAZAP_UPDATE_HASH", &staged.sha256)
+            .env(
+                "BRAZAP_UPDATE_INSTALLED_HASH",
+                staged.installed_sha256.as_deref().unwrap_or_default(),
+            )
+            .env("BRAZAP_UPDATE_SETUP", if setup { "1" } else { "0" })
+            .env("BRAZAP_UPDATE_ARGS", serde_json::to_string(&args)?)
+            .env("BRAZAP_UPDATE_LOG", config.logs_dir().join("update.log"))
             .creation_flags(0x08000000);
     }
     #[cfg(not(target_os = "windows"))]
     {
         let q = |p: &Path| format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"));
+        let data_arg = args.iter().map(|arg| q(arg)).collect::<Vec<_>>().join(" ");
         let wait = format!("while kill -0 {pid} 2>/dev/null; do sleep 1; done");
         let script = match install {
             // An AppImage is a single executable file, replaced like a bare binary.
@@ -692,14 +867,14 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
                 next.push(".update");
                 let next = PathBuf::from(next);
                 format!(
-                    "{wait}; cp {} {} && chmod 755 {} && mv {} {} && exec {} --data-dir {}",
+                    "{wait}; cp {} {} && chmod 755 {} && mv {} {} && exec {} {}",
                     q(&source),
                     q(&next),
                     q(&next),
                     q(&next),
                     q(&target),
                     q(&target),
-                    q(&config.data_dir)
+                    data_arg
                 )
             }
             // Swap the whole bundle: extract beside it (same volume, so moves are atomic
@@ -714,11 +889,11 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
                        if mv \"$work/Brazap.app\" {bundle}; then ok=1; rm -rf \"$work\"; else mv \"$work/previous.app\" {bundle} && rm -rf \"$work\"; fi; \
                      elif [ -n \"$work\" ] && [ -e {bundle} ]; then rm -rf \"$work\"; fi; \
                      [ -n \"$ok\" ] || rm -f {source}; \
-                     exec open -n {bundle} --args --data-dir {data}",
+                     exec open -n {bundle} --args {data}",
                     parent = q(parent),
                     source = q(&source),
                     bundle = q(&bundle),
-                    data = q(&config.data_dir)
+                    data = data_arg
                 )
             }
             Install::External => anyhow::bail!("This installation is updated outside Brazap"),
@@ -726,11 +901,13 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
         command = std::process::Command::new("sh");
         command.args(["-c", &script]);
     }
-    command
+    let _installer = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .context("Start update installer")?;
+    #[cfg(all(windows, feature = "desktop"))]
+    crate::windows_integration::allow_activation(_installer.id());
     Ok(())
 }

@@ -373,9 +373,19 @@ impl Service {
         scope: DeleteScope,
     ) -> Result<DeleteResult> {
         ensure!(!targets.is_empty(), "Select at least one message");
+        ensure!(
+            targets.len() <= 50,
+            "You can delete up to 50 messages at once."
+        );
+        // Another desktop or MCP request may have deleted the same targets.
+        let _guard = self.message_delete_lock.lock().await;
         self.archive.allow_chat(&chat).await?;
         let chat = self.archive.canonical_chat(&chat).await?;
         let jid: whatsapp_rust::Jid = chat.parse()?;
+        ensure!(
+            !jid.is_status_broadcast() && !jid.is_broadcast_list(),
+            "Messages in this chat cannot be deleted"
+        );
 
         let mut seen = std::collections::HashSet::new();
         let mut prepared = Vec::new();
