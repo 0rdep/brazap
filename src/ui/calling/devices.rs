@@ -2,7 +2,10 @@
 //! call itself. A check opens devices only while its page is on screen.
 use super::{MIC, VIDEO};
 use crate::{
-    calling::{CallStatus, DeviceStatus, devices::Devices, media::Audio, video::Video},
+    calling::{
+        CallStatus, DeviceStatus, PreviewFrame, VideoFlow, devices::Devices, media::Audio,
+        video::Video,
+    },
     settings::{CallSettings, DeviceChoice},
     ui::{Command, Event, State, UiWake, emit, locale, preferences, view::*},
 };
@@ -119,7 +122,7 @@ pub(in crate::ui) enum CheckCommand {
 pub(in crate::ui) struct CheckReport {
     status: CallStatus,
     error: Option<String>,
-    picture: Option<(u32, u32, Vec<u8>)>,
+    picture: Option<PreviewFrame>,
 }
 
 #[derive(Default)]
@@ -146,7 +149,7 @@ pub(in crate::ui) async fn run_checks(
     let mut sequence = 0;
     // At most one unread report, even while the window is not drawing.
     let pending = Arc::new(AtomicBool::new(false));
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut tick = tokio::time::interval(Duration::from_millis(33));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
@@ -202,13 +205,10 @@ pub(in crate::ui) async fn run_checks(
                 } else {
                     CallStatus::read(audio.as_ref(), video.as_ref())
                 };
-                let picture = video.as_ref().and_then(|v| v.preview(true, sequence)).and_then(|frame| {
-                    use base64::Engine;
-                    sequence = frame.sequence;
-                    let bytes = base64::engine::general_purpose::STANDARD.decode(frame.jpeg).ok()?;
-                    let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
-                    Some((image.width(), image.height(), image.into_raw()))
-                });
+                let picture = video.as_ref().and_then(|v| v.preview(true, sequence));
+                if let Some(picture) = &picture {
+                    sequence = picture.sequence;
+                }
                 emit(&events, &wake, Event::DeviceCheck(
                     Box::new(CheckReport { status, error: error.clone(), picture }),
                     pending.clone(),
@@ -273,10 +273,12 @@ impl State {
         panel.status = report.status;
         panel.error = report.error;
         if panel.check.camera
-            && let Some((width, height, rgba)) = report.picture
+            && let Some(picture) = report.picture
         {
-            changed |= panel.picture.size() != (width, height);
-            panel.picture.set(width, height, rgba);
+            changed |= panel.picture.size() != (picture.width, picture.height);
+            panel
+                .picture
+                .set_shared(picture.width, picture.height, picture.rgba);
         }
         changed
     }
@@ -495,10 +497,43 @@ fn device_row(
 /// The device choices inside a call.
 pub(super) fn call_panel(s: &State, layer: &mut Vec<El>) -> El {
     let mut rows = col().gap(14.0);
+    let status = s.call.status.as_ref();
+    let receiving = status.and_then(|status| status.receiving);
+    let sending = status.and_then(|status| status.sending);
+    if receiving.is_some() || sending.is_some() {
+        let mut flows = col().w_full().gap(5.0);
+        if let Some(flow) = receiving {
+            flows = flows.child(flow_line(
+                "Receiving {size} · {fps} fps · {shown} on screen",
+                flow,
+                s.call.shown.fps(),
+            ));
+        }
+        if let Some(flow) = sending {
+            flows = flows.child(flow_line("Sending {size} · {fps} fps", flow, 0));
+        }
+        rows = rows.child(flows.key("call-video-flow"));
+    }
     for kind in Kind::ALL {
         rows = rows.child(device_row(s, kind, true, s.call.status.as_ref(), layer));
     }
     preferences::card(rows.child(hint()))
+}
+
+fn flow_line(text: &str, flow: VideoFlow, shown: u32) -> El {
+    label(
+        locale::format(
+            text,
+            &[
+                ("size", format!("{}×{}", flow.width, flow.height)),
+                ("fps", flow.fps.to_string()),
+                ("shown", shown.to_string()),
+            ],
+        ),
+        11.0,
+        MUTED,
+    )
+    .wrap()
 }
 
 fn hint() -> El {

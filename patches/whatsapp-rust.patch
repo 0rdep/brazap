@@ -1,3 +1,24 @@
+diff --git a/src/bot.rs b/src/bot.rs
+index 1561fdb..5dac4b6 100644
+--- a/src/bot.rs
++++ b/src/bot.rs
+@@ -1311,6 +1311,16 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
+         self
+     }
+ 
++    /// Forward the media seam already supported by ClientBuilder.
++    #[cfg(feature = "voip-control")]
++    pub fn with_voip_media_backend_arc(
++        mut self,
++        backend: Arc<dyn wacore::voip_control::VoipMediaBackend>,
++    ) -> Self {
++        self.client_builder = self.client_builder.with_voip_media_backend_arc(backend);
++        self
++    }
++
+     /// Retain self-sent history notifications and chunks before ACK/receipt.
+     /// See [`HistorySyncDurabilityHook`] for backend requirements and replay.
+     pub fn with_history_sync_durability_hook<Hd>(mut self, hook: Hd) -> Self
 diff --git a/src/client/app_state.rs b/src/client/app_state.rs
 index 6ac7e5d..ad6645e 100644
 --- a/src/client/app_state.rs
@@ -40,10 +61,24 @@ index 0564c82..c8b7fd7 100644
  }
  
  /// Optional capture of history-sync bytes before attempting their receipt.
+diff --git a/src/voip_control/wacore_backend.rs b/src/voip_control/wacore_backend.rs
+index 4a7e04c..7361267 100644
+--- a/src/voip_control/wacore_backend.rs
++++ b/src/voip_control/wacore_backend.rs
+@@ -59,7 +59,7 @@ fn with_platform_audio_codec(engine: CallEngine) -> CallEngine {
+ }
+ 
+ /// Build the engine from the neutral spec, applying the group media the spec carries.
+-fn build_engine(
++pub fn build_engine(
+     spec: MediaSessionSpec,
+     tx_ids: Box<dyn wacore::voip::engine::TxIdSource>,
+ ) -> Result<CallEngine, MediaSetupError> {
 diff --git a/wacore/src/send/classify.rs b/wacore/src/send/classify.rs
+index ddec7de..d0d2de7 100644
 --- a/wacore/src/send/classify.rs
 +++ b/wacore/src/send/classify.rs
-@@ -38,6 +38,7 @@ macro_rules! for_each_classified_fp_wrapper {
+@@ -40,6 +40,7 @@ macro_rules! for_each_classified_fp_wrapper {
          $callback!(question_reply_message);
          $callback!(spoiler_message);
          $callback!(lottie_sticker_message);
@@ -51,7 +86,104 @@ diff --git a/wacore/src/send/classify.rs b/wacore/src/send/classify.rs
          $callback!(limit_sharing_message);
          $callback!(newsletter_admin_profile_message);
          $callback!(newsletter_admin_profile_message_v2);
+diff --git a/wacore/src/voip/engine.rs b/wacore/src/voip/engine.rs
+index 6389685..0755e28 100644
+--- a/wacore/src/voip/engine.rs
++++ b/wacore/src/voip/engine.rs
+@@ -2316,7 +2316,9 @@ impl CallEngine {
+     /// Record the peer's device orientation (0..3, ×90°) from a `<video>` stanza; stamped on every
+     /// subsequently reassembled inbound AU.
+     pub fn set_peer_video_orientation(&mut self, orientation: u8) {
+-        self.peer_video_orientation = orientation & 0x03;
++        // Signaling counts quarter turns in the opposite direction to the RTP
++        // rotation bits that `VideoFrame::orientation` carries.
++        self.peer_video_orientation = orientation.wrapping_neg() & 0x03;
+     }
+ 
+     /// Record orientation for one authenticated group participant/device.
+@@ -2905,7 +2907,13 @@ impl CallEngine {
+         );
+         self.outbox
+             .push_back(Output::Transmit(Bytes::from(audio_sr)));
+-        if let Some(v) = m.video.as_mut().filter(|v| v.active && !v.send_gated) {
++        // A peer that hears nothing about its video lowers it, whether or not ours is being sent.
++        if let Some(v) = m.video.as_mut().filter(|v| v.active && v.send_gated) {
++            if let Some(report) = v.reception.report(monotonic_ms) {
++                let report = v.pipe.video_receiver_report(&report);
++                self.outbox.push_back(Output::Transmit(Bytes::from(report)));
++            }
++        } else if let Some(v) = m.video.as_mut().filter(|v| v.active) {
+             let video_report = v.reception.report(monotonic_ms);
+             let video_sr =
+                 v.pipe
+diff --git a/wacore/src/voip/rtcp.rs b/wacore/src/voip/rtcp.rs
+index 80321f1..dabc677 100644
+--- a/wacore/src/voip/rtcp.rs
++++ b/wacore/src/voip/rtcp.rs
+@@ -708,6 +708,27 @@ pub(crate) fn build_sender_report_with_sdes_and_reports(
+     compound
+ }
+ 
++/// The Receiver Report form of the native 1:1 report, for a sender that has transmitted no RTP.
++/// It carries no sender info; its report block keeps the Sender Report form's 24-byte extension.
++pub(crate) fn build_whatsapp_receiver_report_with_sdes(
++    local_ssrc: u32,
++    cname: &[u8; WHATSAPP_RTCP_CNAME_LEN],
++    report: &RtcpReceptionReport,
++    profile_extension: bool,
++) -> Vec<u8> {
++    let mut receiver_report = vec![0x81, RTCP_PT_RR, 0, 0];
++    if profile_extension {
++        receiver_report[0] |= 0x10;
++    }
++    receiver_report.extend_from_slice(&local_ssrc.to_be_bytes());
++    encode_whatsapp_reception_report(report, &mut receiver_report);
++    let words = receiver_report.len() / 4 - 1;
++    receiver_report[2..4].copy_from_slice(&(words as u16).to_be_bytes());
++    let sdes = build_whatsapp_source_description(local_ssrc, cname, profile_extension);
++    receiver_report.extend_from_slice(&sdes);
++    receiver_report
++}
++
+ /// The native 1:1 path associates one receive stream with each RTCP sender. Its report block is
+ /// the RFC 3550 block followed by 24 bytes of WhatsApp transport/BWE statistics.
+ pub(crate) fn build_whatsapp_sender_report_with_sdes(
+diff --git a/wacore/src/voip/session.rs b/wacore/src/voip/session.rs
+index 06f4cdb..631c6ed 100644
+--- a/wacore/src/voip/session.rs
++++ b/wacore/src/voip/session.rs
+@@ -329,6 +329,17 @@ impl SrtcpSender {
+         )
+     }
+ 
++    /// Build and SRTCP-protect a Receiver Report for `ssrc`, which is sending no media.
++    fn receiver_report(&mut self, ssrc: u32, report: &RtcpReceptionReport) -> Vec<u8> {
++        let plain = super::rtcp::build_whatsapp_receiver_report_with_sdes(
++            ssrc,
++            &self.cname,
++            report,
++            self.profile_extension,
++        );
++        self.protect(ssrc, &plain)
++    }
++
+     /// Build and SRTCP-protect a Sender Report for `ssrc` at wall-clock `now_ms`.
+     fn sender_report(
+         &mut self,
+@@ -1019,6 +1030,11 @@ impl VideoPipeline {
+             .sender_report(self.rtp.ssrc, timestamp, wallclock_ms, report)
+     }
+ 
++    /// What reached us of the peer's video, while ours is not being sent.
++    pub(crate) fn video_receiver_report(&mut self, report: &RtcpReceptionReport) -> Vec<u8> {
++        self.srtcp.receiver_report(self.rtp.ssrc, report)
++    }
++
+     /// Our video's RTP timestamp at `monotonic_ms`, for [`Self::video_sender_report`].
+     pub(crate) fn report_timestamp(&self, monotonic_ms: u64) -> u32 {
+         self.clock_anchor
 diff --git a/waproto/build.rs b/waproto/build.rs
+index ee9e6f5..f55797a 100644
 --- a/waproto/build.rs
 +++ b/waproto/build.rs
 @@ -84,6 +84,16 @@ const LOCAL_FIELDS: &[LocalField] = &[
@@ -71,52 +203,3 @@ diff --git a/waproto/build.rs b/waproto/build.rs
  ];
  
  fn main() -> std::io::Result<()> {
-diff --git a/src/bot.rs b/src/bot.rs
-index 1561fdb..5dac4b6 100644
---- a/src/bot.rs
-+++ b/src/bot.rs
-@@ -1311,6 +1311,16 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
-         self
-     }
- 
-+    /// Forward the media seam already supported by ClientBuilder.
-+    #[cfg(feature = "voip-control")]
-+    pub fn with_voip_media_backend_arc(
-+        mut self,
-+        backend: Arc<dyn wacore::voip_control::VoipMediaBackend>,
-+    ) -> Self {
-+        self.client_builder = self.client_builder.with_voip_media_backend_arc(backend);
-+        self
-+    }
-+
-     /// Retain self-sent history notifications and chunks before ACK/receipt.
-     /// See [`HistorySyncDurabilityHook`] for backend requirements and replay.
-     pub fn with_history_sync_durability_hook<Hd>(mut self, hook: Hd) -> Self
-diff --git a/src/voip_control/wacore_backend.rs b/src/voip_control/wacore_backend.rs
-index 4a7e04c..7361267 100644
---- a/src/voip_control/wacore_backend.rs
-+++ b/src/voip_control/wacore_backend.rs
-@@ -59,7 +59,7 @@ fn with_platform_audio_codec(engine: CallEngine) -> CallEngine {
- }
- 
- /// Build the engine from the neutral spec, applying the group media the spec carries.
--fn build_engine(
-+pub fn build_engine(
-     spec: MediaSessionSpec,
-     tx_ids: Box<dyn wacore::voip::engine::TxIdSource>,
- ) -> Result<CallEngine, MediaSetupError> {
-diff --git a/wacore/src/voip/engine.rs b/wacore/src/voip/engine.rs
-index 6389685..3a2bdb5 100644
---- a/wacore/src/voip/engine.rs
-+++ b/wacore/src/voip/engine.rs
-@@ -2316,7 +2316,9 @@ impl CallEngine {
-     /// Record the peer's device orientation (0..3, ×90°) from a `<video>` stanza; stamped on every
-     /// subsequently reassembled inbound AU.
-     pub fn set_peer_video_orientation(&mut self, orientation: u8) {
--        self.peer_video_orientation = orientation & 0x03;
-+        // Signaling counts quarter turns in the opposite direction to the RTP
-+        // rotation bits that `VideoFrame::orientation` carries.
-+        self.peer_video_orientation = orientation.wrapping_neg() & 0x03;
-     }
- 
-     /// Record orientation for one authenticated group participant/device.

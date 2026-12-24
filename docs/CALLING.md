@@ -32,6 +32,16 @@ specific PipeWire/PulseAudio output in the system's sound settings.
 Video keeps its original proportions in the call panel, the floating window and
 the video sent; it is scaled, never stretched.
 
+Received video is shown at the size and frame rate the other person's phone
+sends, which WhatsApp adjusts to the network; Brazap adds no limit of its own.
+The camera is sent at up to 720p and 30 fps. Brazap steps down to 540p or 360p
+when the other side keeps losing pictures or this computer cannot keep up, and
+tries again later. **Devices** shows the size and frame rate of both directions,
+and how many received frames reach the screen. If few frames are received, the
+limit is the network or the phone; if many are received but few are on screen, it
+is this computer. In remote mode video still goes directly between this computer
+and WhatsApp's relay, not through your server.
+
 Call state, duration and outcome are saved in the shared SQLite archive. An
 unfinished lifecycle journal is recovered as an interrupted call on restart.
 Call audio/video are transient and are not recorded. Device workers and their
@@ -85,7 +95,9 @@ person. Use exact private-chat identifiers from `list_chats`.
 
 Run `brazap --demo --data-dir <empty-directory>`. Starting a call uses fictional
 contacts and no WhatsApp client or physical microphone/camera. Video runs the
-same synthetic black source through the bundled H.264 encoder and decoder. The internal
+same synthetic black source through the bundled H.264 encoder and decoder. Set
+`BRAZAP_DEMO_VIDEO=1280x720@30` to send a moving picture of that size and rate
+instead (up to 1280 pixels per side and 60 fps). The internal
 `simulate_incoming_call` operation is only available for a demo profile and routes
 through the normal incoming-offer handler. Calls from known, unlocked chats can
 ring even when the global chat-privacy refresh fails; locked chats, unverified

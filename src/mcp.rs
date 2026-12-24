@@ -1223,10 +1223,27 @@ pub async fn handle(
                 .map(|_| json!({})),
             Err(e) => Err(e),
         },
+        #[cfg(feature = "desktop")]
         "brazap/call/frame" => match text_arg(&params, "id") {
-            Ok(id) => Ok(
-                json!({"frame":service.call_preview(&id, params["local"].as_bool().unwrap_or(false), params["after"].as_u64().unwrap_or(0)).await}),
-            ),
+            Ok(id) => {
+                let frame = service
+                    .call_preview(
+                        &id,
+                        params["local"].as_bool().unwrap_or(false),
+                        params["after"].as_u64().unwrap_or(0),
+                    )
+                    .await;
+                match frame {
+                    Some(frame) => tokio::task::spawn_blocking(move || {
+                        crate::calling::EncodedFrame::encode(&frame)
+                    })
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .flatten()
+                    .map(|frame| json!({"frame":frame})),
+                    None => Ok(json!({"frame":null})),
+                }
+            }
             Err(e) => Err(e),
         },
         #[cfg(feature = "desktop")]

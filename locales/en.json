@@ -1377,5 +1377,7 @@
   "The request was denied.": "The request was denied.",
   "This request expired. Start the connection again from your agent.": "This request expired. Start the connection again from your agent.",
   "Keep Brazap open. You can close this tab after your agent opens.": "Keep Brazap open. You can close this tab after your agent opens.",
-  "brazap": "brazap"
+  "brazap": "brazap",
+  "Receiving {size} · {fps} fps · {shown} on screen": "Receiving {size} · {fps} fps · {shown} on screen",
+  "Sending {size} · {fps} fps": "Sending {size} · {fps} fps"
 }

@@ -74,10 +74,73 @@ impl LiveCall {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+/// The latest picture of one side of a call: upright, tightly packed RGBA.
+#[derive(Clone)]
 pub struct PreviewFrame {
     pub sequence: u64,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Arc<[u8]>,
+}
+
+impl Default for PreviewFrame {
+    fn default() -> Self {
+        Self {
+            sequence: 0,
+            width: 0,
+            height: 0,
+            rgba: Arc::new([]),
+        }
+    }
+}
+
+/// A picture for a desktop whose service runs in another process. In the same
+/// process pictures are shared as they are.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct EncodedFrame {
+    pub sequence: u64,
     pub jpeg: String,
+}
+#[cfg(feature = "desktop")]
+impl EncodedFrame {
+    pub(crate) fn encode(frame: &PreviewFrame) -> Result<Self> {
+        use base64::Engine;
+        let rgb: Vec<u8> = frame
+            .rgba
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        let mut bytes = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 85).encode(
+            &rgb,
+            frame.width,
+            frame.height,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        Ok(Self {
+            sequence: frame.sequence,
+            jpeg: base64::engine::general_purpose::STANDARD.encode(bytes),
+        })
+    }
+    pub(crate) fn decode(&self) -> Result<PreviewFrame> {
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&self.jpeg)?;
+        let image = image::load_from_memory(&bytes)?.to_rgba8();
+        Ok(PreviewFrame {
+            sequence: self.sequence,
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw().into(),
+        })
+    }
+}
+
+/// Pictures actually flowing in one direction of a call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct VideoFlow {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
 }
 
 /// A device carrying a call right now.
@@ -98,6 +161,10 @@ pub struct CallStatus {
     pub microphone: Option<DeviceStatus>,
     pub speaker: Option<DeviceStatus>,
     pub camera: Option<DeviceStatus>,
+    #[serde(default)]
+    pub sending: Option<VideoFlow>,
+    #[serde(default)]
+    pub receiving: Option<VideoFlow>,
 }
 
 #[cfg(feature = "desktop")]
@@ -113,6 +180,8 @@ impl CallStatus {
             microphone,
             speaker,
             camera: video.filter(|v| !v.camera_stopped()).map(|v| v.status()),
+            sending: video.and_then(|v| v.flow(true)),
+            receiving: video.and_then(|v| v.flow(false)),
         }
     }
 
@@ -139,6 +208,7 @@ impl CallStatus {
                 missing: true,
                 ..Default::default()
             }),
+            ..Default::default()
         }
     }
 }
@@ -186,6 +256,25 @@ impl Service {
         }
     }
 
+    /// Like [`Self::call_preview`], without waiting for an operation in progress.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn call_preview_now(
+        &self,
+        id: &str,
+        local: bool,
+        after: u64,
+    ) -> Option<PreviewFrame> {
+        self.live_calls
+            .session
+            .try_lock()
+            .ok()?
+            .as_ref()
+            .filter(|s| s.view.id == id && !s.view.ended())?
+            .video
+            .as_ref()?
+            .preview(local, after)
+    }
+
     /// The devices and levels of this computer's side of a call.
     #[cfg(feature = "desktop")]
     pub(crate) async fn call_status(&self, id: &str) -> Option<CallStatus> {
@@ -199,7 +288,12 @@ impl Service {
             .as_ref()
             .filter(|s| s.view.id == id && !s.view.ended())?;
         if let Some(settings) = demo {
-            return Some(CallStatus::demo(&settings, session.view.camera));
+            let video = session.video.as_ref();
+            return Some(CallStatus {
+                sending: video.and_then(|v| v.flow(true)),
+                receiving: video.and_then(|v| v.flow(false)),
+                ..CallStatus::demo(&settings, session.view.camera)
+            });
         }
         Some(CallStatus::read(
             session.audio.as_ref(),

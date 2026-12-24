@@ -96,7 +96,7 @@ impl Engine {
         let (control, video_ctl) = control::video_control_channel();
         let (rekey, answer) = queue::bounded(1);
         let (tx, events) = queue::bounded(64);
-        let (video_out, pictures) = queue::bounded(4);
+        let (video_out, pictures) = queue::bounded(video::QUEUE);
         let (capture, frames) = queue::bounded(2);
         let (ready, dialed) = queue::bounded(1);
         let channels = CallChannels {

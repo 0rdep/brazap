@@ -170,9 +170,7 @@ enum Event {
     CallFrame(
         String,
         bool,
-        u32,
-        u32,
-        Vec<u8>,
+        crate::calling::PreviewFrame,
         Arc<std::sync::atomic::AtomicBool>,
     ),
     CallStatus(String, crate::calling::CallStatus),
@@ -794,12 +792,10 @@ fn emit(sender: &mpsc::Sender<Event>, wake: &Arc<std::sync::Mutex<UiWake>>, even
                 app.update(move |state, _| state.receive_call_result(result));
                 return;
             }
-            Event::CallFrame(id, local, width, height, rgba, pending) => {
+            Event::CallFrame(id, local, frame, pending) => {
                 // Pixels wakes every window actually showing this stream; only
                 // a new picture shape needs another layout.
-                app.update_if(move |state, _| {
-                    state.receive_call_frame(id, local, width, height, rgba, pending)
-                });
+                app.update_if(move |state, _| state.receive_call_frame(id, local, frame, pending));
                 return;
             }
             Event::CallStatus(id, status) => {
@@ -1006,7 +1002,6 @@ async fn worker(
     let mut preview_call: Option<crate::calling::LiveCall> = None;
     let mut expiry_tick = tokio::time::interval(Duration::from_secs(1));
     expiry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut preview_id = String::new();
     let sequences = Arc::new(std::sync::Mutex::new([0u64; 2]));
     // At most one unconsumed preview per direction, including minimized windows.
     let frame_pending: [Arc<std::sync::atomic::AtomicBool>; 2] =
@@ -1014,7 +1009,26 @@ async fn worker(
     // Previews are fetched off this loop, so a slow service never delays chat
     // selection, sends or call controls behind a video frame.
     let frames_in_flight = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Pictures decoded in this process have a task of their own: nothing this
+    // loop waits for may hold back a frame.
+    let in_process = network || instance.owned.is_some();
+    let (shown_call, watched_call) = tokio::sync::watch::channel(None);
+    if in_process {
+        let owned = instance.owned.clone();
+        let calls = desktop_calls.clone();
+        let (events, wake, pending) = (events.clone(), wake.clone(), frame_pending.clone());
+        assets.spawn(calling::show_pictures(
+            watched_call,
+            move |id: &str, local, after| match &owned {
+                Some(service) if !network => service.call_preview_now(id, local, after),
+                _ => calls.preview(id, local, after),
+            },
+            pending,
+            move |event| emit(&events, &wake, event),
+        ));
+    }
     loop {
+        shown_call.send_replace(preview_call.clone().filter(|c| !c.ended()));
         tokio::select! {
             _=retry_queue.tick(),if queue.as_ref().is_some_and(|q|q.pending && q.connected && q.online)=>{
                 if let Some(q)=queue.as_mut() && let Err(e)=q.start(&remote,&mut deliveries) {log::warn!("Delivery: {e:#}");}
@@ -1620,10 +1634,6 @@ async fn worker(
             _=call_tick.tick(), if preview_call.as_ref().is_some_and(|c| !c.ended() && (c.camera || c.phase=="active"))=>{
                 use std::sync::atomic::Ordering;
                 let Some(call)=preview_call.clone() else { continue };
-                if preview_id != call.id {
-                    preview_id=call.id.clone();
-                    *sequences.lock().unwrap_or_else(|e|e.into_inner())=[0,0];
-                }
                 if frames_in_flight.swap(true,Ordering::AcqRel) { continue; }
                 let (remote,events,wake,sequences,frame_pending,in_flight)=(remote.clone(),events.clone(),wake.clone(),sequences.clone(),frame_pending.clone(),frames_in_flight.clone());
                 let calls=desktop_calls.clone();
@@ -1636,32 +1646,18 @@ async fn worker(
                             .and_then(|mut value|serde_json::from_value(value["status"].take()).ok().flatten())
                     };
                     if let Some(status)=status { emit(&events,&wake,Event::CallStatus(call.id.clone(),status)); }
+                    // The service runs in another process and sends encoded pictures.
                     for (index,local) in [false,true].into_iter().enumerate() {
-                        if frame_pending[index].load(Ordering::Acquire) || !(if local { call.camera } else { call.peer_camera }) { continue; }
+                        if in_process || frame_pending[index].load(Ordering::Acquire) || !(if local { call.camera } else { call.peer_camera }) { continue; }
                         let after=sequences.lock().unwrap_or_else(|e|e.into_inner())[index];
-                        let frame=if network{
-                            calls.preview(&call.id,local,after)
-                        }else{
-                            let Ok(value)=remote.request("brazap/call/frame",json!({"id":call.id,"local":local,"after":after})).await else { continue };
-                            serde_json::from_value(value["frame"].clone()).ok().flatten()
-                        };
-                        let Some(frame)=frame else{continue};
+                        let Ok(mut value)=remote.request("brazap/call/frame",json!({"id":call.id,"local":local,"after":after})).await else { continue };
+                        let Ok(Some(frame))=serde_json::from_value::<Option<crate::calling::EncodedFrame>>(value["frame"].take()) else { continue };
                         // Sequences are process-wide, so a reply that outlives its call is harmless.
                         sequences.lock().unwrap_or_else(|e|e.into_inner())[index]=frame.sequence;
-                        use base64::Engine;
-                        let Ok(bytes)=base64::engine::general_purpose::STANDARD.decode(frame.jpeg) else { continue };
-                        let Ok(image)=image::load_from_memory(&bytes) else { continue };
-                        let mut image=image.to_rgba8();
-                        if !local {
-                            image=match calling::remote_rotation() {
-                                1=>image::imageops::rotate90(&image),
-                                2=>image::imageops::rotate180(&image),
-                                3=>image::imageops::rotate270(&image),
-                                _=>image,
-                            };
-                        }
+                        let Ok(frame)=frame.decode() else { continue };
                         frame_pending[index].store(true,Ordering::Release);
-                        emit(&events,&wake,Event::CallFrame(call.id.clone(),local,image.width(),image.height(),image.into_raw(),frame_pending[index].clone()));
+                        let frame=if local { frame } else { calling::rotated(frame) };
+                        emit(&events,&wake,Event::CallFrame(call.id.clone(),local,frame,frame_pending[index].clone()));
                     }
                     in_flight.store(false,Ordering::Release);
                 });
@@ -1857,8 +1853,8 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                 state.receive_call_result(result);
                 changed = true;
             }
-            Event::CallFrame(id, local, width, height, rgba, pending) => {
-                changed |= state.receive_call_frame(id, local, width, height, rgba, pending);
+            Event::CallFrame(id, local, frame, pending) => {
+                changed |= state.receive_call_frame(id, local, frame, pending);
             }
             Event::CallStatus(id, status) => changed |= state.receive_call_status(&id, status),
             Event::Devices(list) => changed |= state.receive_devices(list),
@@ -2988,9 +2984,7 @@ impl State {
         &mut self,
         id: String,
         local: bool,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
+        frame: crate::calling::PreviewFrame,
         pending: Arc<std::sync::atomic::AtomicBool>,
     ) -> bool {
         pending.store(false, std::sync::atomic::Ordering::Release);
@@ -3003,10 +2997,11 @@ impl State {
             let pixels = if local {
                 &self.call.local
             } else {
+                self.call.shown.add();
                 &self.call.remote
             };
-            let reshaped = pixels.size() != (width, height);
-            pixels.set(width, height, rgba);
+            let reshaped = pixels.size() != (frame.width, frame.height);
+            pixels.set_shared(frame.width, frame.height, frame.rgba);
             if reshaped {
                 self.sync_floating();
             }

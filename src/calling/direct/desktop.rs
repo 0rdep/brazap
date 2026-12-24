@@ -45,8 +45,13 @@ impl DesktopCalls {
         let active = active.as_ref().filter(|a| a.id == id)?;
         let video = active.video.upgrade();
         if demo {
-            let camera = video.is_some_and(|v| !v.camera_stopped());
-            return Some(CallStatus::demo(&self.settings(), camera));
+            let camera = video.as_ref().is_some_and(|v| !v.camera_stopped());
+            let video = video.as_ref();
+            return Some(CallStatus {
+                sending: video.and_then(|v| v.flow(true)),
+                receiving: video.and_then(|v| v.flow(false)),
+                ..CallStatus::demo(&self.settings(), camera)
+            });
         }
         Some(CallStatus::read(
             active.audio.upgrade().as_deref(),
@@ -221,7 +226,7 @@ impl DesktopCalls {
         let mut engine: Option<Engine> = None;
         let mut dialed = false;
         let mut ping = tokio::time::interval(Duration::from_secs(8));
-        let mut devices = tokio::time::interval(Duration::from_millis(300));
+        let mut devices = tokio::time::interval(Duration::from_millis(100));
         let mut deadline = tokio::time::Instant::now() + Duration::from_secs(25);
         let mut opening = tokio::task::JoinSet::new();
         let mut sending = camera.is_some();
@@ -266,7 +271,7 @@ impl DesktopCalls {
                 }
                 event=engine_event(&mut engine,dialed),if engine.is_some()=>match event?{
                     Event::Dialed=>{dialed=true;send(out,&Desktop::Dialed).await?;}
-                    Event::Picture(pic)=>if let Some(c)=&camera{let _=c.sink().try_send(pic);},
+                    Event::Picture(pic)=>if let Some(c)=&camera{c.deliver(pic);},
                     Event::Media(MediaEvent::MediaConnected)=>send(out,&Desktop::Connected).await?,
                     Event::Media(MediaEvent::VideoKeyframeNeeded)=>if let Some(c)=&camera{c.keyframe();},
                     Event::Media(MediaEvent::Closed(_)|MediaEvent::RelayAllocateFailed(_)|MediaEvent::RelayAllocateTimedOut|MediaEvent::RelayReconnectTimedOut)=>anyhow::bail!("Call media failed"),

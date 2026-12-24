@@ -1,7 +1,7 @@
 mod devices;
 mod floating;
 use super::{Command, State, locale, media, view::*};
-use crate::calling::{CallStatus, LiveCall};
+use crate::calling::{CallStatus, LiveCall, PreviewFrame, video};
 pub(super) use devices::{
     CheckCommand, CheckReport, DevicePanel, run_checks, settings as device_settings,
 };
@@ -9,7 +9,10 @@ pub(super) use floating::Floating;
 use rune::{Color, El, Icon, Pixels, Tx, col, el, icon, row};
 use rune_kit::glyphs;
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU8, Ordering},
+};
 
 pub(super) const VIDEO: Icon = Icon {
     name: "start-video-call",
@@ -54,6 +57,99 @@ const RED: Color = Color {
     a: 1.0,
 };
 
+/// Hands each side's newest picture to the interface as it is decoded. While the
+/// last one is still being drawn it waits, so frames never pile up.
+pub(super) async fn show_pictures(
+    call: tokio::sync::watch::Receiver<Option<LiveCall>>,
+    read: impl Fn(&str, bool, u64) -> Option<PreviewFrame>,
+    pending: [Arc<AtomicBool>; 2],
+    show: impl Fn(super::Event),
+) {
+    let mut sequences = [0; 2];
+    let mut waiting = false;
+    loop {
+        let retry = std::time::Duration::from_millis(if waiting { 4 } else { 100 });
+        let _ = tokio::time::timeout(retry, video::new_picture()).await;
+        waiting = false;
+        let Some(call) = call.borrow().clone() else {
+            if call.has_changed().is_err() {
+                return;
+            }
+            continue;
+        };
+        for (index, local) in [false, true].into_iter().enumerate() {
+            if !(if local { call.camera } else { call.peer_camera }) {
+                continue;
+            }
+            if pending[index].load(Ordering::Acquire) {
+                waiting = true;
+                continue;
+            }
+            // Sequences are process-wide, so they need no reset between calls.
+            let Some(frame) = read(&call.id, local, sequences[index]) else {
+                continue;
+            };
+            sequences[index] = frame.sequence;
+            let frame = if local { frame } else { rotated(frame) };
+            pending[index].store(true, Ordering::Release);
+            show(super::Event::CallFrame(
+                call.id.clone(),
+                local,
+                frame,
+                pending[index].clone(),
+            ));
+        }
+    }
+}
+
+/// Applies the viewer's own rotation.
+pub(super) fn rotated(frame: PreviewFrame) -> PreviewFrame {
+    use image::{ImageBuffer, Rgba, imageops};
+    let turns = remote_rotation();
+    if turns == 0 {
+        return frame;
+    }
+    let Some(picture) =
+        ImageBuffer::<Rgba<u8>, _>::from_raw(frame.width, frame.height, &frame.rgba[..])
+    else {
+        return frame;
+    };
+    let turned = match turns {
+        1 => imageops::rotate90(&picture),
+        2 => imageops::rotate180(&picture),
+        _ => imageops::rotate270(&picture),
+    };
+    PreviewFrame {
+        sequence: frame.sequence,
+        width: turned.width(),
+        height: turned.height(),
+        rgba: turned.into_raw().into(),
+    }
+}
+
+/// The rate at which the peer's pictures reach the screen.
+#[derive(Default)]
+pub(super) struct Shown {
+    since: Option<std::time::Instant>,
+    count: u32,
+    fps: u32,
+}
+impl Shown {
+    pub(super) fn add(&mut self) {
+        let since = *self.since.get_or_insert_with(std::time::Instant::now);
+        self.count += 1;
+        let elapsed = since.elapsed().as_secs_f32();
+        if elapsed >= 1.0 {
+            self.fps = (self.count as f32 / elapsed).round() as u32;
+            self.since = Some(std::time::Instant::now());
+            self.count = 0;
+        }
+    }
+    fn fps(&self) -> u32 {
+        self.fps
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Panel {
     pub minimized: bool,
@@ -62,6 +158,7 @@ pub(super) struct Panel {
     pub local: Pixels,
     pub remote: Pixels,
     pub status: Option<CallStatus>,
+    pub shown: Shown,
     pub devices_open: bool,
     pub next_tick: f64,
 }

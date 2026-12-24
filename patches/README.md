@@ -87,6 +87,9 @@ RTP (`set_peer_video_orientation`): WhatsApp counts quarter turns in opposite
 directions there, so portrait video would otherwise be shown upside down.
 Upstream documents both conventions in `VideoOrientation`; drop the hunk when
 the pinned revision includes that conversion.
+Reception reports for the peer's video are also sent while our own camera is off
+(a reduced backport of upstream `61aefd3`): without them the phone cannot tell
+that its video arrives and lowers it.
 It also backports upstream's audio-sticker classification so the encrypted
 message is sent with the sticker media type.
 The pinned descriptor also retains `StickerAction.audio` (field 14 from
