@@ -1229,6 +1229,11 @@ pub async fn handle(
             ),
             Err(e) => Err(e),
         },
+        #[cfg(feature = "desktop")]
+        "brazap/call/status" => match text_arg(&params, "id") {
+            Ok(id) => Ok(json!({"status":service.call_status(&id).await})),
+            Err(e) => Err(e),
+        },
         "brazap/diagnostics" => service.diagnostics().await,
         "brazap/snapshot" => service
             .snapshot(

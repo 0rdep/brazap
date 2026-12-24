@@ -655,8 +655,10 @@ pub(super) fn view(s: &State, cx: &mut Cx<State>) -> El {
         layer.push(modal);
         layer.extend(above);
     }
-    if let Some(call) = super::calling::overlay(s) {
+    let mut call_menus = Vec::new();
+    if let Some(call) = super::calling::overlay(s, &mut call_menus) {
         layer.push(call);
+        layer.extend(call_menus);
     }
     super::global_search::dialog(s, &mut layer);
     if let Some(mcp) = super::mcp::modal(s).or_else(|| super::preferences::device_modal(s)) {

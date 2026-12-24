@@ -42,6 +42,7 @@ impl Page {
         match self {
             Self::Appearance => &DISPLAY,
             Self::Notifications => &BELL,
+            Self::Calls => &PHONE,
             Self::Privacy => &glyphs::LOCK,
             Self::Transcription => &glyphs::MIC,
             Self::Storage => &STORAGE,

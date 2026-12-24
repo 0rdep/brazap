@@ -133,6 +133,9 @@ enum Command {
     Viewing(Option<String>),
     Focused(bool),
     NotificationSettings(crate::settings::NotificationSettings, String),
+    CallDevices(crate::settings::CallSettings),
+    ListDevices,
+    DeviceCheck(calling::CheckCommand),
     /// Whether the window is on screen; hidden windows refresh less often.
     Visible(bool),
     Tool(&'static str, Value),
@@ -170,6 +173,12 @@ enum Event {
         u32,
         u32,
         Vec<u8>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ),
+    CallStatus(String, crate::calling::CallStatus),
+    Devices(Option<crate::calling::devices::Devices>),
+    DeviceCheck(
+        Box<calling::CheckReport>,
         Arc<std::sync::atomic::AtomicBool>,
     ),
     Snapshot(Snapshot, Instant),
@@ -256,6 +265,7 @@ pub(super) struct State {
     voice_next_tick: Option<f64>,
     voice_rate: f64,
     call: calling::Panel,
+    devices: calling::DevicePanel,
     floating: Option<calling::Floating>,
     recording: Option<recording::Panel>,
     attachments: Option<attachments::Panel>,
@@ -505,6 +515,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         voice_next_tick: None,
         voice_rate: 1.0,
         call: Default::default(),
+        devices: Default::default(),
         floating: None,
         recording: None,
         attachments: None,
@@ -784,11 +795,23 @@ fn emit(sender: &mpsc::Sender<Event>, wake: &Arc<std::sync::Mutex<UiWake>>, even
                 return;
             }
             Event::CallFrame(id, local, width, height, rgba, pending) => {
+                // Pixels wakes every window actually showing this stream; only
+                // a new picture shape needs another layout.
                 app.update_if(move |state, _| {
-                    state.receive_call_frame(id, local, width, height, rgba, pending);
-                    // Pixels wakes every window actually showing this stream.
-                    false
+                    state.receive_call_frame(id, local, width, height, rgba, pending)
                 });
+                return;
+            }
+            Event::CallStatus(id, status) => {
+                app.update_if(move |state, _| state.receive_call_status(&id, status));
+                return;
+            }
+            Event::Devices(list) => {
+                app.update_if(move |state, _| state.receive_devices(list));
+                return;
+            }
+            Event::DeviceCheck(report, pending) => {
+                app.update_if(move |state, _| state.receive_device_check(*report, &pending));
                 return;
             }
             event => {
@@ -913,6 +936,16 @@ async fn worker(
         ));
     }
     let desktop_calls = Arc::new(crate::calling::DesktopCalls::default());
+    if network && let Ok(Some(local)) = crate::settings::DesktopSettings::load(&config) {
+        desktop_calls.configure(local.calls);
+    }
+    let (device_checks, checks) = tokio::sync::mpsc::unbounded_channel();
+    assets.spawn(calling::run_checks(
+        checks,
+        config.demo,
+        events.clone(),
+        wake.clone(),
+    ));
     let mut interval = tokio::time::interval(if network {
         Duration::from_secs(10)
     } else {
@@ -1401,6 +1434,16 @@ async fn worker(
                     }
                     Some(Command::Viewing(chat))=>{viewing=chat;}
                     Some(Command::NotificationSettings(options,language))=>{alerts.configure(options,language); continue;}
+                    Some(Command::CallDevices(settings))=>{desktop_calls.configure(settings); continue;}
+                    Some(Command::DeviceCheck(command))=>{let _=device_checks.send(command); continue;}
+                    Some(Command::ListDevices)=>{
+                        let (events,wake,demo)=(events.clone(),wake.clone(),config.demo);
+                        assets.spawn(async move {
+                            let list=tokio::task::spawn_blocking(move||crate::calling::devices::list(demo)).await;
+                            emit(&events,&wake,Event::Devices(list.ok()));
+                        });
+                        continue;
+                    }
                     Some(Command::Focused(now))=>{focused=now;interval.reset_immediately();}
                     Some(Command::Visible(now))=>{visible=now;}
                     Some(Command::Select(chat,generation))=>{
@@ -1574,7 +1617,7 @@ async fn worker(
                     }
                 }
             },
-            _=call_tick.tick(), if preview_call.as_ref().is_some_and(|c| !c.ended() && (c.camera || (c.phase=="active" && c.peer_camera)))=>{
+            _=call_tick.tick(), if preview_call.as_ref().is_some_and(|c| !c.ended() && (c.camera || c.phase=="active"))=>{
                 use std::sync::atomic::Ordering;
                 let Some(call)=preview_call.clone() else { continue };
                 if preview_id != call.id {
@@ -1584,9 +1627,17 @@ async fn worker(
                 if frames_in_flight.swap(true,Ordering::AcqRel) { continue; }
                 let (remote,events,wake,sequences,frame_pending,in_flight)=(remote.clone(),events.clone(),wake.clone(),sequences.clone(),frame_pending.clone(),frames_in_flight.clone());
                 let calls=desktop_calls.clone();
+                let demo=config.demo;
                 assets.spawn(async move {
+                    let status=if network {
+                        calls.status(&call.id,demo)
+                    }else{
+                        remote.request("brazap/call/status",json!({"id":call.id})).await.ok()
+                            .and_then(|mut value|serde_json::from_value(value["status"].take()).ok().flatten())
+                    };
+                    if let Some(status)=status { emit(&events,&wake,Event::CallStatus(call.id.clone(),status)); }
                     for (index,local) in [false,true].into_iter().enumerate() {
-                        if frame_pending[index].load(Ordering::Acquire) { continue; }
+                        if frame_pending[index].load(Ordering::Acquire) || !(if local { call.camera } else { call.peer_camera }) { continue; }
                         let after=sequences.lock().unwrap_or_else(|e|e.into_inner())[index];
                         let frame=if network{
                             calls.preview(&call.id,local,after)
@@ -1808,6 +1859,11 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             }
             Event::CallFrame(id, local, width, height, rgba, pending) => {
                 changed |= state.receive_call_frame(id, local, width, height, rgba, pending);
+            }
+            Event::CallStatus(id, status) => changed |= state.receive_call_status(&id, status),
+            Event::Devices(list) => changed |= state.receive_devices(list),
+            Event::DeviceCheck(report, pending) => {
+                changed |= state.receive_device_check(*report, &pending);
             }
             Event::Activate(chat) => {
                 match chat {
@@ -2414,6 +2470,7 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     let visible = tx.window_visible();
     state.set_visibility(visible);
     state.poll_mcp(elapsed, tx);
+    state.poll_devices(elapsed, tx);
     if visible {
         state.update_animations();
     } else {
@@ -2948,8 +3005,12 @@ impl State {
             } else {
                 &self.call.remote
             };
+            let reshaped = pixels.size() != (width, height);
             pixels.set(width, height, rgba);
-            true
+            if reshaped {
+                self.sync_floating();
+            }
+            reshaped
         } else {
             false
         }

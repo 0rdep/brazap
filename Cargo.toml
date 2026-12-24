@@ -1,6 +1,6 @@
 [package]
 name = "brazap"
-version = "0.1.37-dev.13"
+version = "0.1.38-dev.1"
 edition = "2024"
 rust-version = "1.99.1"
 description = "A native WhatsApp desktop client with a local MCP interface"
@@ -85,8 +85,17 @@ tempfile = "3"
 [build-dependencies]
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 
+# Dependencies change rarely: optimize them once and keep no incremental state
+# (several GB for the patched Rune and whatsapp-rust sources). Brazap itself is
+# rebuilt on every edit, so it stays unoptimized and incremental.
 [profile.dev]
 debug = 0
+opt-level = 1
+incremental = false
+
+[profile.dev.package.brazap]
+opt-level = 0
+incremental = true
 
 [profile.release]
 lto = "thin"

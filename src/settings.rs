@@ -14,6 +14,7 @@ pub struct Settings {
     pub storage: StorageSettings,
     pub mcp: McpSettings,
     pub transcription: TranscriptionSettings,
+    pub calls: CallSettings,
     pub update_channel: crate::updates::UpdateChannel,
 }
 impl Default for Settings {
@@ -25,9 +26,28 @@ impl Default for Settings {
             storage: Default::default(),
             mcp: Default::default(),
             transcription: Default::default(),
+            calls: Default::default(),
             update_channel: Default::default(),
         }
     }
+}
+/// A device picked for calls. The name identifies it while it is unplugged.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeviceChoice {
+    pub id: String,
+    pub name: String,
+}
+/// Devices for calls on this computer. `None` follows the system default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CallSettings {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub microphone: Option<DeviceChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<DeviceChoice>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub camera: Option<DeviceChoice>,
 }
 /// Voice messages are transcribed on this computer. The speech model downloads
 /// the first time it is needed.
@@ -360,6 +380,10 @@ impl Service {
         if settings.transcription.enabled != value.transcription.enabled {
             self.transcription_toggled(value.transcription.enabled);
         }
+        #[cfg(feature = "desktop")]
+        if settings.calls != value.calls {
+            self.use_call_devices(&value.calls).await;
+        }
         *settings = value.clone();
         // Presence follows the window focus and this setting on the next desktop poll.
         self.changed();
@@ -562,6 +586,7 @@ mod tests {
 pub(crate) struct DesktopSettings {
     appearance: AppearanceSettings,
     notifications: NotificationSettings,
+    pub calls: CallSettings,
     pub channel: crate::updates::UpdateChannel,
 }
 
@@ -578,6 +603,7 @@ impl DesktopSettings {
         Self {
             appearance: settings.appearance.clone(),
             notifications: settings.notifications.clone(),
+            calls: settings.calls.clone(),
             channel: settings.update_channel,
         }
     }
@@ -585,6 +611,7 @@ impl DesktopSettings {
     pub(crate) fn overlay(&self, settings: &mut Settings) {
         settings.appearance.clone_from(&self.appearance);
         settings.notifications.clone_from(&self.notifications);
+        settings.calls.clone_from(&self.calls);
     }
 
     #[cfg(feature = "desktop")]

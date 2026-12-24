@@ -1,6 +1,10 @@
+mod devices;
 mod floating;
 use super::{Command, State, locale, media, view::*};
-use crate::calling::LiveCall;
+use crate::calling::{CallStatus, LiveCall};
+pub(super) use devices::{
+    CheckCommand, CheckReport, DevicePanel, run_checks, settings as device_settings,
+};
 pub(super) use floating::Floating;
 use rune::{Color, El, Icon, Pixels, Tx, col, el, icon, row};
 use rune_kit::glyphs;
@@ -57,6 +61,8 @@ pub(super) struct Panel {
     pub error: Option<String>,
     pub local: Pixels,
     pub remote: Pixels,
+    pub status: Option<CallStatus>,
+    pub devices_open: bool,
     pub next_tick: f64,
 }
 
@@ -297,10 +303,40 @@ fn has_video(call: &LiveCall) -> bool {
     !call.ended() && (call.camera || (call.phase == "active" && call.peer_camera))
 }
 
-fn tile(height: f32, compact: bool) -> El {
+/// Width over height of the picture on screen, or of what usually comes before it.
+fn aspect(pixels: &Pixels, before: f32) -> f32 {
+    let (width, height) = pixels.size();
+    if width == 0 || height == 0 {
+        return before;
+    }
+    (width as f32 / height as f32).clamp(0.4, 2.5)
+}
+
+/// Phones hold calls upright; a computer's camera is wide.
+const PHONE_SHAPE: f32 = 3.0 / 4.0;
+const CAMERA_SHAPE: f32 = 16.0 / 9.0;
+const TILE_GAP: f32 = 12.0;
+
+/// Widths of the peer's tile and yours at one height, each in its picture's own
+/// proportions, as large as the given space allows.
+fn tile_sizes(s: &State, call: &LiveCall, width: f32, height: f32) -> (f32, f32, f32) {
+    let peer = if call.peer_camera {
+        aspect(&s.call.remote, PHONE_SHAPE)
+    } else {
+        PHONE_SHAPE
+    };
+    let (own, gap) = if call.camera {
+        (aspect(&s.call.local, CAMERA_SHAPE), TILE_GAP)
+    } else {
+        (0.0, 0.0)
+    };
+    let height = height.min((width - gap) / (peer + own));
+    (peer * height, own * height, height)
+}
+
+fn tile(width: f32, height: f32, compact: bool) -> El {
     let radius = if compact { 14.0 } else { 18.0 };
-    el().grow(1.0)
-        .min_w(0.0)
+    el().w(width)
         .h(height)
         .radius(radius)
         .clip_rounded(radius)
@@ -310,8 +346,13 @@ fn tile(height: f32, compact: bool) -> El {
 
 /// The peer's video (or their avatar). The full view puts your own camera
 /// beside it at the same size; the picture-in-picture shows only the peer.
-fn video_tiles(s: &State, call: &LiveCall, height: f32, compact: bool) -> El {
-    let mut peer = tile(height, compact);
+fn video_tiles(
+    s: &State,
+    call: &LiveCall,
+    (peer_width, own_width, height): (f32, f32, f32),
+    compact: bool,
+) -> El {
+    let mut peer = tile(peer_width, height, compact);
     let remote = call.peer_camera && s.call.remote.size().0 > 0;
     if remote {
         peer = peer
@@ -345,9 +386,9 @@ fn video_tiles(s: &State, call: &LiveCall, height: f32, compact: bool) -> El {
         }
         peer = peer.child(placeholder);
     }
-    let mut tiles = row().w_full().gap(12.0).child(peer);
+    let mut tiles = row().w_full().center().gap(TILE_GAP).child(peer);
     if !compact && call.camera {
-        let mut own = tile(height, false);
+        let mut own = tile(own_width, height, false);
         if s.call.local.size().0 > 0 {
             own = own.pixels_fit(&s.call.local, rune::SurfaceFit::Fit);
         }
@@ -361,7 +402,7 @@ fn video_tiles(s: &State, call: &LiveCall, height: f32, compact: bool) -> El {
     tiles
 }
 
-/// The minimized video call: a small portrait window inside the app that
+/// The minimized video call: a small window inside the app that
 /// leaves every other control usable.
 fn picture_in_picture(s: &State, call: &LiveCall, caption: String) -> El {
     let id = call.id.clone();
@@ -370,7 +411,13 @@ fn picture_in_picture(s: &State, call: &LiveCall, caption: String) -> El {
     let muted = call.muted;
     let camera = call.camera;
     let active = call.phase == "active";
-    let canvas = video_tiles(s, call, 288.0, true).child(
+    let shape = if call.peer_camera {
+        aspect(&s.call.remote, PHONE_SHAPE)
+    } else {
+        PHONE_SHAPE
+    };
+    let height = (216.0 / shape).clamp(110.0, 320.0);
+    let canvas = video_tiles(s, call, (216.0, 0.0, height), true).child(
         video_button(&EXPAND, "Expand call", |s, _| s.expand_call()).pin(
             None,
             Some(8.0),
@@ -437,7 +484,7 @@ fn picture_in_picture(s: &State, call: &LiveCall, caption: String) -> El {
         )
 }
 
-pub(super) fn overlay(s: &State) -> Option<El> {
+pub(super) fn overlay(s: &State, layer: &mut Vec<El>) -> Option<El> {
     let call = s.snapshot.live_call.as_ref()?;
     if call.phase == "elsewhere" {
         return Some(
@@ -493,18 +540,20 @@ pub(super) fn overlay(s: &State) -> Option<El> {
         );
     }
     let has_video = has_video(call);
-    // Video takes the window's height in a phone-like portrait frame; the rest
-    // of the card (header, name, controls) needs about 330 points.
-    let video_height = (s.viewport[1] - 48.0 - 330.0).clamp(240.0, 900.0);
+    let devices_open = s.call.devices_open && !call.ended() && call.phase != "ringing";
+    // Video takes the window's height; the rest of the card (header, name,
+    // controls and any device choices) needs about this many points.
+    let reserved = if devices_open { 660.0 } else { 372.0 };
+    let video_height = (s.viewport[1] - 48.0 - reserved).clamp(200.0, 900.0);
+    let widest = (s.viewport[0] - 48.0).clamp(380.0, 1500.0);
+    let tiles = tile_sizes(s, call, widest - 48.0, video_height);
     let width = if has_video {
-        // One portrait tile per camera, side by side.
-        let tiles = if call.camera { 2.0 } else { 1.0 };
-        (video_height * 0.75 * tiles + 12.0 * (tiles - 1.0) + 48.0)
-            .clamp(420.0, (s.viewport[0] - 48.0).clamp(380.0, 1100.0))
+        let gap = if call.camera { TILE_GAP } else { 0.0 };
+        (tiles.0 + tiles.1 + gap + 48.0).clamp(if devices_open { 560.0 } else { 440.0 }, widest)
     } else {
         (s.chat_bounds[2] + 150.0).clamp(380.0, 760.0)
     };
-    let mut body = col()
+    let mut card = col()
         .key("call-card")
         .w(width)
         .max_w(width)
@@ -515,11 +564,21 @@ pub(super) fn overlay(s: &State) -> Option<El> {
         .border(1.0, Color::WHITE.alpha(0.10))
         .on_press(|_: &mut State| {});
     // As with the media viewer, avoid full-window blur on every camera frame.
-    body = if has_video {
-        body.fill(PANEL.alpha(1.0))
+    card = if has_video {
+        card.fill(PANEL.alpha(1.0))
     } else {
-        body.backdrop_blur(18.0)
+        card.backdrop_blur(18.0)
     };
+    // A short window scrolls everything but the call controls (about 100 points
+    // with their gap), so hanging up is always in reach.
+    let mut body = col()
+        .key("call-details")
+        .w_full()
+        .gap(18.0)
+        .max_h((s.viewport[1] - 48.0 - 48.0 - 100.0).max(120.0))
+        .scroll(rune::ScrollSpec {
+            stick_bottom: false,
+        });
     body = body.child(
         row()
             .w_full()
@@ -549,7 +608,7 @@ pub(super) fn overlay(s: &State) -> Option<El> {
             )),
     );
     if has_video {
-        body = body.child(video_tiles(s, call, video_height, false));
+        body = body.child(video_tiles(s, call, tiles, false));
     } else {
         body = body.child(el().w_full().h(123.0).center().child(media::avatar(
             s,
@@ -567,16 +626,31 @@ pub(super) fn overlay(s: &State) -> Option<El> {
     if !call.phone.is_empty() {
         identity = identity.child(label(&call.phone, 12.0, MUTED));
     }
-    body = body.child(identity.child(label(caption, 13.0, MUTED).wrap()));
-    if call.camera_fallback && !call.ended() {
+    body = body.child(
+        identity
+            .key("call-identity")
+            .child(label(caption, 13.0, MUTED).wrap()),
+    );
+    // The device panel below says the same, per device.
+    if call.camera_fallback && !call.ended() && !devices_open {
         body = body.child(
             label(
                 locale::tr("Camera unavailable · sending black video"),
                 12.0,
                 MUTED,
             )
-            .wrap(),
+            .wrap()
+            .key("call-camera-fallback"),
         );
+    }
+    if call.phase == "active"
+        && !devices_open
+        && let Some(status) = &s.call.status
+    {
+        body = body.child(devices::levels(status).key("call-levels"));
+    }
+    if devices_open {
+        body = body.child(devices::call_panel(s, layer).key("call-devices"));
     }
     if let Some(error) = &s.call.error {
         body = body.child(
@@ -590,7 +664,8 @@ pub(super) fn overlay(s: &State) -> Option<El> {
                     a: 1.0,
                 },
             )
-            .wrap(),
+            .wrap()
+            .key("call-error"),
         );
     }
     let mut controls = row().w_full().gap(24.0).center();
@@ -673,6 +748,17 @@ pub(super) fn overlay(s: &State) -> Option<El> {
                 move |s, _| s.call_action("camera_call", json!({"id":camera_id,"enabled":!camera})),
             ))
             .child(control(
+                &devices::DEVICES,
+                "Devices",
+                s.call.devices_open,
+                false,
+                true,
+                |s, _| {
+                    s.call.devices_open = !s.call.devices_open;
+                    s.preferences.select_menu = None;
+                },
+            ))
+            .child(control(
                 &HANGUP,
                 "End call",
                 false,
@@ -681,7 +767,6 @@ pub(super) fn overlay(s: &State) -> Option<El> {
                 move |s, _| s.call_action("end_call", json!({"id":id})),
             ));
     }
-    body = body.child(controls);
     Some(
         el().key("live-call-modal")
             .absolute(0.0, 0.0)
@@ -694,6 +779,6 @@ pub(super) fn overlay(s: &State) -> Option<El> {
             .label(locale::tr("Current call"))
             .modal(false, State::minimize_call)
             .on_press(|s: &mut State| s.minimize_call())
-            .child(dialog_entrance(body)),
+            .child(dialog_entrance(card.child(body).child(controls))),
     )
 }

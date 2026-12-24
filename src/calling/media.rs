@@ -1,32 +1,72 @@
 //! Real-time device callbacks only move samples through bounded, lock-free rings.
 //! Resampling and channel delivery stay on a dedicated call-audio worker.
+use super::{
+    DeviceStatus,
+    devices::{self, Side},
+};
+use crate::settings::{CallSettings, DeviceChoice};
 use anyhow::{Context, Result};
 use cpal::{
     ErrorKind, SampleFormat, SizedSample,
-    traits::{DeviceTrait, HostTrait, StreamTrait},
+    traits::{DeviceTrait, StreamTrait},
 };
 use ringbuf::{HeapCons, HeapProd, HeapRb, traits::*};
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use whatsapp_rust::async_channel::{self, Receiver, Sender};
 
 const RATE: u32 = 16_000;
 const FRAME: usize = 960;
+/// Samples of the speaker test tone.
+const TONE: usize = RATE as usize * 6 / 10;
+
+/// Reopen a lost device, or look for the chosen one, this often.
+const RETRY: Duration = Duration::from_secs(2);
+/// The meters span this range below full scale; anything quieter reads as 0.
+const FLOOR_DB: f32 = 60.0;
+
+/// A peak level with a short decay, written only by the audio worker.
+#[derive(Default)]
+struct Meter(AtomicU32);
+impl Meter {
+    fn update(&self, peak: f32) {
+        let held = f32::from_bits(self.0.load(Ordering::Relaxed)) * 0.95;
+        self.0.store(peak.max(held).to_bits(), Ordering::Relaxed);
+    }
+    fn percent(&self) -> u8 {
+        let level = f32::from_bits(self.0.load(Ordering::Relaxed)).max(1e-6);
+        ((20.0 * level.log10() / FLOOR_DB + 1.0) * 100.0).clamp(0.0, 100.0) as u8
+    }
+}
 
 #[derive(Default)]
 struct Control {
     stop: AtomicBool,
     muted: AtomicBool,
-    failed: AtomicBool,
+    tone: AtomicBool,
     error: Mutex<Option<String>>,
+    choices: Mutex<[Option<DeviceChoice>; 2]>,
+    changed: [AtomicBool; 2],
+    meters: [Meter; 2],
+    /// Level is filled in from the meters when read.
+    lines: Mutex<[DeviceStatus; 2]>,
+}
+impl Control {
+    fn choice(&self, side: Side) -> Option<DeviceChoice> {
+        self.choices.lock().unwrap_or_else(|e| e.into_inner())[side as usize].clone()
+    }
+    fn report(&self, side: Side, status: DeviceStatus) {
+        self.lines.lock().unwrap_or_else(|e| e.into_inner())[side as usize] = status;
+    }
 }
 
-pub(super) struct Audio {
+pub(crate) struct Audio {
     control: Arc<Control>,
     input: Receiver<Vec<i16>>,
     output: Sender<Vec<i16>>,
@@ -37,8 +77,11 @@ impl Drop for Audio {
     }
 }
 impl Audio {
-    pub async fn start() -> Result<Self> {
-        let control = Arc::new(Control::default());
+    pub async fn start(settings: &CallSettings) -> Result<Self> {
+        let control = Arc::new(Control {
+            choices: Mutex::new([settings.microphone.clone(), settings.speaker.clone()]),
+            ..Default::default()
+        });
         let (input_tx, input) = async_channel::bounded(3);
         let (output, output_rx) = async_channel::bounded(4);
         let (ready, wait) = tokio::sync::oneshot::channel();
@@ -63,8 +106,42 @@ impl Audio {
         tokio::time::timeout(Duration::from_secs(10), wait)
             .await
             .context("Audio devices took too long to open")?
-            .context("Could not open audio devices")??;
+            .context("Could not open audio devices")?;
         Ok(audio)
+    }
+    /// Moves the running call to other devices without interrupting it.
+    pub fn select(&self, settings: &CallSettings) {
+        let mut choices = self
+            .control
+            .choices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (side, choice) in [&settings.microphone, &settings.speaker]
+            .into_iter()
+            .enumerate()
+        {
+            if choices[side] != *choice {
+                choices[side].clone_from(choice);
+                self.control.changed[side].store(true, Ordering::Release);
+            }
+        }
+    }
+    /// The microphone (before muting) and speaker in use, with their levels.
+    pub fn status(&self) -> [DeviceStatus; 2] {
+        let mut lines = self
+            .control
+            .lines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for (line, meter) in lines.iter_mut().zip(&self.control.meters) {
+            line.level = meter.percent();
+        }
+        lines
+    }
+    /// Plays a short tone on the speaker in use.
+    pub fn tone(&self) {
+        self.control.tone.store(true, Ordering::Release);
     }
     pub fn source(&self) -> Receiver<Vec<i16>> {
         self.input.clone()
@@ -84,12 +161,14 @@ impl Audio {
     }
 }
 
-fn stream_error(control: &Control, error: cpal::Error) {
+/// Anything else means the stream is gone, including a replaced system default
+/// where the backend does not follow it. The worker opens a new stream.
+fn stream_error(failed: &AtomicBool, error: cpal::Error) {
     if !matches!(
         error.kind(),
         ErrorKind::Xrun | ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied
     ) {
-        control.failed.store(true, Ordering::Relaxed);
+        failed.store(true, Ordering::Relaxed);
     }
 }
 
@@ -97,7 +176,7 @@ fn input<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut ring: HeapProd<f32>,
-    control: Arc<Control>,
+    failed: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample,
@@ -113,7 +192,7 @@ where
                 let _ = ring.try_push(mono);
             }
         },
-        move |e| stream_error(&control, e),
+        move |e| stream_error(&failed, e),
         None,
     )?)
 }
@@ -122,7 +201,7 @@ fn output<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut ring: HeapCons<f32>,
-    control: Arc<Control>,
+    failed: Arc<AtomicBool>,
 ) -> Result<cpal::Stream>
 where
     T: SizedSample + cpal::FromSample<f32>,
@@ -136,7 +215,7 @@ where
                 frame.fill(sample);
             }
         },
-        move |e| stream_error(&control, e),
+        move |e| stream_error(&failed, e),
         None,
     )?)
 }
@@ -168,50 +247,28 @@ impl Resampler {
     }
 }
 
-fn run(
-    control: &Arc<Control>,
-    input_tx: Sender<Vec<i16>>,
-    output_rx: Receiver<Vec<i16>>,
-    ready: tokio::sync::oneshot::Sender<Result<()>>,
-) -> Result<()> {
-    let host = cpal::default_host();
-    let microphone = host
-        .default_input_device()
-        .context("No microphone is available")?;
-    let speaker = host
-        .default_output_device()
-        .context("No speaker is available")?;
-    let input_config = microphone.default_input_config()?;
-    let output_config = speaker.default_output_config()?;
-    let input_rate = input_config.sample_rate();
-    let output_rate = output_config.sample_rate();
-    let (input_ring, mut input_samples) = HeapRb::<f32>::new(input_rate as usize / 4).split();
-    let (mut output_samples, output_ring) = HeapRb::<f32>::new(output_rate as usize / 4).split();
-    #[cfg(target_os = "windows")]
-    for _ in 0..(output_rate / 10) {
-        let _ = output_samples.try_push(0.0);
-    }
+/// One open device, its sample ring and the conversion to or from call audio.
+struct Line<R> {
+    _stream: cpal::Stream,
+    ring: R,
+    resampler: Resampler,
+    rate: u32,
+    failed: Arc<AtomicBool>,
+}
+type Input = Line<HeapCons<f32>>;
+type Output = Line<HeapProd<f32>>;
+
+fn open_input(device: &cpal::Device) -> Result<Input> {
+    let supported = device.default_input_config()?;
+    let rate = supported.sample_rate();
+    let (ring, samples) = HeapRb::<f32>::new(rate as usize / 4).split();
+    let failed = Arc::new(AtomicBool::new(false));
     macro_rules! capture {
         ($t:ty) => {
-            input::<$t>(
-                &microphone,
-                input_config.config(),
-                input_ring,
-                control.clone(),
-            )?
+            input::<$t>(device, supported.config(), ring, failed.clone())?
         };
     }
-    macro_rules! playback {
-        ($t:ty) => {
-            output::<$t>(
-                &speaker,
-                output_config.config(),
-                output_ring,
-                control.clone(),
-            )?
-        };
-    }
-    let input_stream = match input_config.sample_format() {
+    let stream = match supported.sample_format() {
         SampleFormat::I8 => capture!(i8),
         SampleFormat::I16 => capture!(i16),
         SampleFormat::I32 => capture!(i32),
@@ -222,7 +279,32 @@ fn run(
         SampleFormat::F64 => capture!(f64),
         _ => anyhow::bail!("Unsupported microphone sample format"),
     };
-    let output_stream = match output_config.sample_format() {
+    stream.play()?;
+    Ok(Line {
+        _stream: stream,
+        ring: samples,
+        resampler: Resampler::new(rate, RATE),
+        rate,
+        failed,
+    })
+}
+
+fn open_output(device: &cpal::Device) -> Result<Output> {
+    let supported = device.default_output_config()?;
+    let rate = supported.sample_rate();
+    #[cfg_attr(not(target_os = "windows"), allow(unused_mut))]
+    let (mut samples, ring) = HeapRb::<f32>::new(rate as usize / 4).split();
+    #[cfg(target_os = "windows")]
+    for _ in 0..(rate / 10) {
+        let _ = samples.try_push(0.0);
+    }
+    let failed = Arc::new(AtomicBool::new(false));
+    macro_rules! playback {
+        ($t:ty) => {
+            output::<$t>(device, supported.config(), ring, failed.clone())?
+        };
+    }
+    let stream = match supported.sample_format() {
         SampleFormat::I8 => playback!(i8),
         SampleFormat::I16 => playback!(i16),
         SampleFormat::I32 => playback!(i32),
@@ -233,37 +315,209 @@ fn run(
         SampleFormat::F64 => playback!(f64),
         _ => anyhow::bail!("Unsupported speaker sample format"),
     };
-    input_stream.play()?;
-    output_stream.play()?;
-    let _ = ready.send(Ok(()));
-    let mut capture = Resampler::new(input_rate, RATE);
-    let mut playback = Resampler::new(RATE, output_rate);
-    let mut frame = Vec::with_capacity(FRAME);
-    while !control.stop.load(Ordering::Acquire) {
-        anyhow::ensure!(
-            !control.failed.load(Ordering::Relaxed),
-            "Audio device disconnected"
-        );
-        while let Some(sample) = input_samples.try_pop() {
-            capture.push(sample, |sample| {
-                frame.push(if control.muted.load(Ordering::Relaxed) {
-                    0
-                } else {
-                    (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-                });
-                if frame.len() == FRAME {
-                    let _ =
-                        input_tx.try_send(std::mem::replace(&mut frame, Vec::with_capacity(FRAME)));
-                }
-            });
+    stream.play()?;
+    Ok(Line {
+        _stream: stream,
+        ring: samples,
+        resampler: Resampler::new(RATE, rate),
+        rate,
+        failed,
+    })
+}
+
+/// Keeps one direction on the chosen device, on the system default while that
+/// one is missing, and closed only while there is none.
+struct Route<R> {
+    side: Side,
+    open: fn(&cpal::Device) -> Result<Line<R>>,
+    line: Option<Line<R>>,
+    retry: Instant,
+    /// The chosen device was connected when last checked.
+    present: bool,
+    lookup: Option<mpsc::Receiver<bool>>,
+}
+impl<R> Route<R> {
+    fn new(side: Side, open: fn(&cpal::Device) -> Result<Line<R>>) -> Self {
+        Self {
+            side,
+            open,
+            line: None,
+            retry: Instant::now(),
+            present: false,
+            lookup: None,
         }
-        while let Ok(frame) = output_rx.try_recv() {
-            for sample in frame {
-                playback.push(sample as f32 / i16::MAX as f32, |sample| {
-                    let _ = output_samples.try_push(sample);
-                });
+    }
+
+    fn connect(&mut self, control: &Control) -> Result<()> {
+        // Release the old device first: some drivers allow a single user.
+        self.line = None;
+        self.lookup = None;
+        self.retry = Instant::now() + RETRY;
+        let choice = control.choice(self.side);
+        let chosen = choice.as_ref().and_then(devices::chosen_audio);
+        self.present = chosen.is_some();
+        let mut result = Err(anyhow::anyhow!("No audio device is available"));
+        for (device, fallback) in chosen
+            .into_iter()
+            .map(|device| (device, false))
+            .chain(devices::default_audio(self.side).map(|device| (device, choice.is_some())))
+        {
+            match (self.open)(&device) {
+                Ok(line) => {
+                    control.report(
+                        self.side,
+                        DeviceStatus {
+                            name: device.to_string(),
+                            fallback,
+                            ..Default::default()
+                        },
+                    );
+                    self.line = Some(line);
+                    return Ok(());
+                }
+                Err(error) => result = Err(error),
             }
         }
+        control.report(
+            self.side,
+            DeviceStatus {
+                missing: true,
+                ..Default::default()
+            },
+        );
+        result
+    }
+
+    fn maintain(&mut self, control: &Control) {
+        let changed = control.changed[self.side as usize].swap(false, Ordering::AcqRel);
+        let failed = self
+            .line
+            .as_ref()
+            .is_some_and(|line| line.failed.load(Ordering::Relaxed));
+        if failed && !changed && Instant::now() < self.retry {
+            // It broke right after opening: pause before trying again.
+            self.line = None;
+            return;
+        }
+        if changed || failed || (self.line.is_none() && Instant::now() >= self.retry) {
+            if failed {
+                log::warn!("Call audio device stopped; opening a replacement");
+            }
+            let retrying = self.line.is_none() && !changed;
+            if let Err(error) = self.connect(control)
+                && !retrying
+            {
+                log::warn!("Call audio device unavailable: {error:#}");
+            }
+            return;
+        }
+        // Return to the chosen device once it is connected again. Listing can
+        // take longer than the audio buffered here, so do it on another thread.
+        if let Some(lookup) = &self.lookup {
+            match lookup.try_recv() {
+                Ok(present) => {
+                    self.lookup = None;
+                    if present && !self.present {
+                        self.retry = Instant::now();
+                        self.line = None;
+                    }
+                    self.present = present;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => self.lookup = None,
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        } else if Instant::now() >= self.retry
+            && control.lines.lock().unwrap_or_else(|e| e.into_inner())[self.side as usize].fallback
+            && let Some(choice) = control.choice(self.side)
+        {
+            self.retry = Instant::now() + RETRY;
+            let (send, receive) = mpsc::channel();
+            self.lookup = Some(receive);
+            let _ = std::thread::Builder::new()
+                .name("brazap-call-devices".into())
+                .spawn(move || {
+                    let _ = send.send(devices::chosen_audio(&choice).is_some());
+                });
+        }
+    }
+}
+
+fn run(
+    control: &Arc<Control>,
+    input_tx: Sender<Vec<i16>>,
+    output_rx: Receiver<Vec<i16>>,
+    ready: tokio::sync::oneshot::Sender<()>,
+) -> Result<()> {
+    let mut microphone = Route::new(Side::Input, open_input);
+    let mut speaker = Route::new(Side::Output, open_output);
+    microphone.connect(control).context("Open microphone")?;
+    speaker.connect(control).context("Open speaker")?;
+    let _ = ready.send(());
+    let frame_time = Duration::from_secs_f64(FRAME as f64 / RATE as f64);
+    let mut frame = Vec::with_capacity(FRAME);
+    let mut captured = Instant::now();
+    let mut tone = 0;
+    while !control.stop.load(Ordering::Acquire) {
+        microphone.maintain(control);
+        speaker.maintain(control);
+        let mut peak = 0f32;
+        if let Some(line) = &mut microphone.line {
+            while let Some(sample) = line.ring.try_pop() {
+                peak = peak.max(sample.abs());
+                line.resampler.push(sample, |sample| {
+                    frame.push(if control.muted.load(Ordering::Relaxed) {
+                        0
+                    } else {
+                        (sample.clamp(-1.0, 1.0) * i16::MAX as f32) as i16
+                    });
+                    if frame.len() == FRAME {
+                        let _ = input_tx
+                            .try_send(std::mem::replace(&mut frame, Vec::with_capacity(FRAME)));
+                    }
+                });
+            }
+            captured = Instant::now();
+        } else if captured.elapsed() >= frame_time {
+            // Keep the outgoing stream alive while there is no microphone.
+            captured += frame_time;
+            frame.clear();
+            let _ = input_tx.try_send(vec![0; FRAME]);
+        }
+        control.meters[Side::Input as usize].update(peak);
+
+        let mut peak = 0f32;
+        let mut play = |line: &mut Option<Output>, sample: f32| {
+            peak = peak.max(sample.abs());
+            if let Some(line) = line {
+                let ring = &mut line.ring;
+                line.resampler.push(sample, |sample| {
+                    let _ = ring.try_push(sample);
+                });
+            }
+        };
+        while let Ok(frame) = output_rx.try_recv() {
+            for sample in frame {
+                play(&mut speaker.line, sample as f32 / i16::MAX as f32);
+            }
+        }
+        if control.tone.swap(false, Ordering::AcqRel) {
+            tone = TONE;
+        }
+        while tone > 0
+            && speaker
+                .line
+                .as_ref()
+                .is_some_and(|line| line.ring.occupied_len() < line.rate as usize / 10)
+        {
+            let at = (TONE - tone) as f32 / RATE as f32;
+            let fade = (at * 40.0).min(tone as f32 / RATE as f32 * 40.0).min(1.0);
+            play(
+                &mut speaker.line,
+                (at * 523.25 * std::f32::consts::TAU).sin() * 0.25 * fade,
+            );
+            tone -= 1;
+        }
+        control.meters[Side::Output as usize].update(peak);
         std::thread::sleep(Duration::from_millis(5));
     }
     Ok(())

@@ -105,3 +105,18 @@ index 4a7e04c..7361267 100644
      spec: MediaSessionSpec,
      tx_ids: Box<dyn wacore::voip::engine::TxIdSource>,
  ) -> Result<CallEngine, MediaSetupError> {
+diff --git a/wacore/src/voip/engine.rs b/wacore/src/voip/engine.rs
+index 6389685..3a2bdb5 100644
+--- a/wacore/src/voip/engine.rs
++++ b/wacore/src/voip/engine.rs
+@@ -2316,7 +2316,9 @@ impl CallEngine {
+     /// Record the peer's device orientation (0..3, ×90°) from a `<video>` stanza; stamped on every
+     /// subsequently reassembled inbound AU.
+     pub fn set_peer_video_orientation(&mut self, orientation: u8) {
+-        self.peer_video_orientation = orientation & 0x03;
++        // Signaling counts quarter turns in the opposite direction to the RTP
++        // rotation bits that `VideoFrame::orientation` carries.
++        self.peer_video_orientation = orientation.wrapping_neg() & 0x03;
+     }
+ 
+     /// Record orientation for one authenticated group participant/device.

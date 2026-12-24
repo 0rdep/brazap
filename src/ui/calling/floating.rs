@@ -31,7 +31,7 @@ pub(in crate::ui) struct Floating {
     window: WindowHandle,
     shown: bool,
     placed: bool,
-    video: bool,
+    size: (f32, f32),
     last: Option<Published>,
 }
 struct WindowState {
@@ -103,7 +103,7 @@ impl Floating {
             window,
             shown: false,
             placed: false,
-            video: false,
+            size: (0.0, 0.0),
             last: None,
         }
     }
@@ -150,13 +150,18 @@ impl State {
             avatar: avatar.is_some(),
         };
         let video = call.video || call.peer_camera || call.video_requested;
-        if !floating.shown || video != floating.video {
-            floating.video = video;
-            floating.window.resize_instant(if video {
-                (360.0, 600.0)
-            } else {
-                (380.0, 250.0)
-            });
+        // Follow the peer's phone between upright and sideways, and otherwise
+        // keep the size the user gave the window.
+        let size = if !video {
+            (380.0, 250.0)
+        } else if super::aspect(&self.call.remote, super::PHONE_SHAPE) > 1.0 {
+            (520.0, 470.0)
+        } else {
+            (360.0, 600.0)
+        };
+        if !floating.shown || size != floating.size {
+            floating.size = size;
+            floating.window.resize_instant(size);
         }
         if floating.last.as_ref() != Some(&published) {
             floating.last = Some(published.clone());

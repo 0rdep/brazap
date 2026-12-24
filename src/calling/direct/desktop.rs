@@ -1,5 +1,5 @@
 use super::*;
-use crate::ipc::Remote;
+use crate::{ipc::Remote, settings::CallSettings};
 use engine::Engine;
 use serde_json::Value;
 use std::sync::{Mutex as StdMutex, Weak};
@@ -8,6 +8,7 @@ use tokio::sync::mpsc;
 struct Active {
     id: String,
     controls: mpsc::Sender<Desktop>,
+    audio: Weak<media::Audio>,
     video: Weak<video::Video>,
 }
 
@@ -15,10 +16,42 @@ struct Active {
 pub(crate) struct DesktopCalls {
     current: StdMutex<Option<Active>>,
     last_owner: StdMutex<Option<String>>,
+    settings: StdMutex<CallSettings>,
 }
 impl DesktopCalls {
     fn active(&self) -> std::sync::MutexGuard<'_, Option<Active>> {
         self.current.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn settings(&self) -> CallSettings {
+        self.settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+    /// Keeps this computer's device choices and applies them to its call.
+    pub fn configure(&self, settings: CallSettings) {
+        *self.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
+        if let Some(active) = self.active().as_ref() {
+            if let Some(audio) = active.audio.upgrade() {
+                audio.select(&settings);
+            }
+            if let Some(video) = active.video.upgrade() {
+                video.select(&settings.camera);
+            }
+        }
+    }
+    pub fn status(&self, id: &str, demo: bool) -> Option<CallStatus> {
+        let active = self.active();
+        let active = active.as_ref().filter(|a| a.id == id)?;
+        let video = active.video.upgrade();
+        if demo {
+            let camera = video.is_some_and(|v| !v.camera_stopped());
+            return Some(CallStatus::demo(&self.settings(), camera));
+        }
+        Some(CallStatus::read(
+            active.audio.upgrade().as_deref(),
+            video.as_deref(),
+        ))
     }
     pub fn observe(&self, snapshot: &mut Option<LiveCall>) {
         let Some(call) = snapshot else { return };
@@ -34,6 +67,12 @@ impl DesktopCalls {
             call.phase = "elsewhere".into();
             call.camera = false;
             call.peer_camera = false;
+        } else if owner
+            && call.camera
+            && let Some(video) = self.active().as_ref().and_then(|a| a.video.upgrade())
+        {
+            // The server only knows whether the camera was missing at first.
+            call.camera_fallback = video.is_black();
         }
     }
     pub fn preview(&self, id: &str, local: bool, after: u64) -> Option<PreviewFrame> {
@@ -109,6 +148,7 @@ impl DesktopCalls {
                 // only need the entry in their shared call history.
                 id: call_id.clone(),
                 controls,
+                audio: Weak::new(),
                 video: Weak::new(),
             });
             *self.last_owner.lock().unwrap_or_else(|e| e.into_inner()) = Some(call_id.clone());
@@ -116,13 +156,14 @@ impl DesktopCalls {
         accepted(call_id);
         let result = async {
             let prepare = async {
+                let settings = self.settings();
                 let audio = if demo {
                     None
                 } else {
-                    Some(media::Audio::start().await?)
+                    Some(Arc::new(media::Audio::start(&settings).await?))
                 };
                 let video = if camera {
-                    Some(Arc::new(video::Video::start(demo).await?))
+                    Some(Arc::new(video::Video::start(demo, settings.camera).await?))
                 } else {
                     None
                 };
@@ -136,7 +177,12 @@ impl DesktopCalls {
                     _=>anyhow::bail!("Call cancelled"),
                 },
             };
+            if let Some(active) = self.active().as_mut() {
+                active.audio = audio.as_ref().map(Arc::downgrade).unwrap_or_default();
+            }
             self.set_video(video.as_ref());
+            // A device chosen while these were opening.
+            self.configure(self.settings());
             send(
                 &mut out,
                 &Desktop::Ready(video.as_ref().is_some_and(|v| v.is_black())),
@@ -164,7 +210,7 @@ impl DesktopCalls {
 
     async fn drive(
         &self,
-        audio: Option<media::Audio>,
+        audio: Option<Arc<media::Audio>>,
         mut camera: Option<Arc<video::Video>>,
         demo: bool,
         commands: &mut mpsc::Receiver<Desktop>,
@@ -202,11 +248,12 @@ impl DesktopCalls {
                     }
                     Desktop::Camera(true,_) if opening.is_empty() && !sending=>{
                         let old=camera.clone();
+                        let choice=self.settings().camera;
                         opening.spawn(async move{
                             tokio::time::timeout(Duration::from_secs(3),async{
                                 while old.as_ref().is_some_and(|v|!v.camera_stopped()){tokio::time::sleep(Duration::from_millis(25)).await;}
                             }).await?;
-                            video::Video::start(demo).await
+                            video::Video::start(demo,choice).await
                         });
                     }
                     _=>{}
@@ -233,7 +280,7 @@ impl DesktopCalls {
                         Server::Failed|Server::Denied=>anyhow::bail!("Could not connect the call. Please try again."),
                         Server::Open(setup)=>{
                             ensure!(engine.is_none() && !demo,"Unexpected media setup");
-                            let mut e=Engine::start(*setup,audio.as_ref().context("Audio unavailable")?)?;
+                            let mut e=Engine::start(*setup,audio.as_deref().context("Audio unavailable")?)?;
                             if sending{e.camera(camera.as_deref());}
                             engine=Some(e);
                         }

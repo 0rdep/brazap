@@ -82,6 +82,11 @@ the desktop can use the same codec setup without a second WhatsApp client.
 `whatsapp-rust.patch` exposes an awaited callback for a full app-state
 snapshot recovered from the primary phone. Brazap uses it to commit recovered
 chat locks before declaring their state ready and resuming MCP event delivery.
+It converts the video orientation received through signaling to the one used in
+RTP (`set_peer_video_orientation`): WhatsApp counts quarter turns in opposite
+directions there, so portrait video would otherwise be shown upside down.
+Upstream documents both conventions in `VideoOrientation`; drop the hunk when
+the pinned revision includes that conversion.
 It also backports upstream's audio-sticker classification so the encrypted
 message is sent with the sticker media type.
 The pinned descriptor also retains `StickerAction.audio` (field 14 from

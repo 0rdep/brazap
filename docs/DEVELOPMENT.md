@@ -43,6 +43,13 @@ Vulkan and desktop portals for native file dialogs.
 ./scripts/cargo build --locked --release
 ```
 
+Development builds optimize the dependencies once and compile Brazap itself
+unoptimized and incrementally (`[profile.dev]` in `Cargo.toml`). Avoid overriding
+that with `CARGO_PROFILE_DEV_*`: each combination rebuilds and stores another copy
+of every dependency. Set `CARGO_BUILD_JOBS` to use fewer cores. Cargo never removes
+artifacts of older revisions from `target/`; when it grows too large, delete
+`target/debug` and build again.
+
 The wrapper prepares `.build-deps/rune`, applying the tracked Rune patch to
 the exact upstream revision in `patches/rune.rev`. `.cargo/config.toml` points
 Cargo at that checkout, including the crates Rune vendors through its own

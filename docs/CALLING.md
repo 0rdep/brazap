@@ -10,20 +10,34 @@ Its controls share the same call; the return button (or Escape) brings the full
 call back to Brazap. Closing the floating window does not hang up. The window is
 created on demand and video pixels are shared with the main window.
 
-The default system microphone, speaker, and camera are used. Allow camera and
-microphone access in your operating system. A headset is recommended: this
-initial device bridge does not include acoustic echo cancellation. A failed
-camera, denied permission, or a disconnected camera switches to a synthetic black
-video feed. You can still send/answer video calls and see the other person without
-a webcam. The call panel identifies black video; turn video off and on to retry
-the camera. Codec or audio-device failures still report an error.
+The system's default microphone, speaker, and camera are used unless you choose
+others in **Settings → Calls**, or with the **Devices** button during a call.
+The choice belongs to this computer and applies to a call in progress. Allow
+camera and microphone access in your operating system. A headset is recommended:
+this initial device bridge does not include acoustic echo cancellation.
+
+A chosen microphone or speaker that is disconnected is replaced by the system
+default until it returns; the call continues. Without a usable camera, Brazap
+sends a synthetic black video feed and keeps looking for one, switching to it
+when it appears. You can still send/answer video calls and see the other person
+without a webcam. Codec failures, or starting a call without any microphone or
+speaker, still report an error.
+
+To find out where sound is going, the call panel shows live microphone and
+speaker levels with the name of the device actually in use. **Settings → Calls**
+can test the microphone, play a sound on the chosen speaker, and preview the
+camera without calling anyone. On Linux the lists show ALSA devices; pick a
+specific PipeWire/PulseAudio output in the system's sound settings.
+
+Video keeps its original proportions in the call panel, the floating window and
+the video sent; it is scaled, never stretched.
 
 Call state, duration and outcome are saved in the shared SQLite archive. An
 unfinished lifecycle journal is recovered as an interrupted call on restart.
 Call audio/video are transient and are not recorded. Device workers and their
 bounded queues stop when the call ends; codecs are initialized on demand.
 
-Group calls, device selection, screen sharing, and advanced audio processing are
+Group calls, screen sharing, and advanced audio processing are
 not implemented in this first integration. Incoming group calls are left to your
 other linked devices. Meta currently supports user-initiated calls to Cloud API
 businesses only from primary or companion iPhone/Android phones, excluding desktop

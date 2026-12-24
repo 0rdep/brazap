@@ -1,6 +1,10 @@
 //! Native camera capture and H.264. Only the latest small preview is retained;
 //! encoded queues are bounded and request an IDR after backpressure.
-use super::PreviewFrame;
+use super::{
+    DeviceStatus, PreviewFrame,
+    devices::{camera_turn, cameras},
+};
+use crate::settings::DeviceChoice;
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use image::{RgbImage, imageops};
@@ -19,9 +23,11 @@ use openh264::{
     formats::{RgbSliceU8, YUVBuffer, YUVSource},
 };
 use std::{
+    borrow::Cow,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -31,6 +37,12 @@ use whatsapp_rust::{
 };
 
 const FPS: u32 = 15;
+/// Previews keep the picture's own shape within this many pixels per side.
+const PREVIEW: u32 = 960;
+/// Look for a camera this often while sending black video, slowing down while
+/// the ones found cannot be opened.
+const SEARCH: Duration = Duration::from_secs(2);
+const SEARCH_SLOWEST: Duration = Duration::from_secs(10);
 #[derive(Default)]
 struct Control {
     stop: AtomicBool,
@@ -39,12 +51,17 @@ struct Control {
     capture_done: AtomicBool,
     keyframe: AtomicBool,
     lost: AtomicBool,
+    /// Granted by the system, possibly after the call started.
+    allowed: AtomicBool,
+    choice: Mutex<Option<DeviceChoice>>,
+    choice_changed: AtomicBool,
+    camera: Mutex<DeviceStatus>,
     error: Mutex<Option<String>>,
     local: Mutex<PreviewFrame>,
     remote: Mutex<PreviewFrame>,
 }
 #[derive(Clone)]
-pub(super) struct Source {
+pub(crate) struct Source {
     timed: Receiver<TimedVideoFrame>,
     legacy: Receiver<Vec<u8>>,
 }
@@ -59,7 +76,7 @@ impl VideoSource for Source {
         90_000 / FPS
     }
 }
-pub(super) struct Video {
+pub(crate) struct Video {
     control: Arc<Control>,
     source: Source,
     sink: Sender<VideoFrame>,
@@ -70,36 +87,39 @@ impl Drop for Video {
     }
 }
 impl Video {
-    pub async fn start(demo: bool) -> Result<Self> {
-        let camera_allowed = if !demo {
+    pub async fn start(demo: bool, camera: Option<DeviceChoice>) -> Result<Self> {
+        let control = Arc::new(Control {
+            choice: Mutex::new(camera),
+            ..Default::default()
+        });
+        let allowed = control.clone();
+        if !demo {
             let (tx, rx) = tokio::sync::oneshot::channel();
             let tx = Arc::new(Mutex::new(Some(tx)));
+            let answered = control.clone();
             nokhwa::nokhwa_initialize(move |allowed| {
+                answered.allowed.store(allowed, Ordering::Release);
                 if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                     let _ = tx.send(allowed);
                 }
             });
-            match tokio::time::timeout(Duration::from_secs(8), rx).await {
-                Ok(Ok(true)) => true,
-                _ => {
-                    log::warn!("Camera permission unavailable; using black video");
-                    false
-                }
+            if !matches!(
+                tokio::time::timeout(Duration::from_secs(8), rx).await,
+                Ok(Ok(true))
+            ) {
+                log::warn!("Camera permission unavailable; using black video");
             }
-        } else {
-            false
-        };
-        match Self::start_capture(camera_allowed, demo).await {
-            Ok(video) => Ok(video),
-            Err(error) if camera_allowed => {
+        }
+        match Self::start_capture(control, demo).await {
+            Err(error) if allowed.allowed.load(Ordering::Acquire) => {
+                // A camera that hangs its driver must not prevent the call.
                 log::warn!("Camera startup failed; using black video: {error:#}");
-                Self::start_capture(false, demo).await
+                Self::start_capture(Default::default(), demo).await
             }
-            Err(error) => Err(error),
+            result => result,
         }
     }
-    async fn start_capture(camera_allowed: bool, demo: bool) -> Result<Self> {
-        let control = Arc::new(Control::default());
+    async fn start_capture(control: Arc<Control>, demo: bool) -> Result<Self> {
         let (source_tx, timed) = async_channel::bounded(2);
         let (_unused, legacy) = async_channel::bounded(1);
         let (sink, received) = async_channel::bounded(2);
@@ -115,7 +135,7 @@ impl Video {
             .name("brazap-call-camera".into())
             .spawn(move || {
                 procwatch::alloc::tag_thread("call camera");
-                let result = capture_frames(&capture, source_tx, ready, camera_allowed, loopback);
+                let result = capture_frames(&capture, source_tx, ready, loopback);
                 capture.capture_done.store(true, Ordering::Release);
                 if let Err(e) = result {
                     log::warn!("Call camera failed: {e:#}");
@@ -144,6 +164,25 @@ impl Video {
     }
     pub fn is_black(&self) -> bool {
         self.control.black.load(Ordering::Acquire)
+    }
+    /// Switches cameras while the call keeps sending.
+    pub fn select(&self, camera: &Option<DeviceChoice>) {
+        let mut choice = self
+            .control
+            .choice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *choice != *camera {
+            choice.clone_from(camera);
+            self.control.choice_changed.store(true, Ordering::Release);
+        }
+    }
+    pub fn status(&self) -> DeviceStatus {
+        self.control
+            .camera
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
     pub fn source(&self) -> Source {
         self.source.clone()
@@ -182,8 +221,19 @@ impl Video {
     }
 }
 
+/// Shrinks a picture to fit the given bounds, never changing its proportions.
+fn fit(frame: &RgbImage, width: u32, height: u32) -> Cow<'_, RgbImage> {
+    let (w, h) = frame.dimensions();
+    let scale = (f64::from(width) / f64::from(w)).min(f64::from(height) / f64::from(h));
+    if scale >= 1.0 {
+        return Cow::Borrowed(frame);
+    }
+    let side = |n: u32| ((f64::from(n) * scale).round() as u32).max(1);
+    Cow::Owned(imageops::thumbnail(frame, side(w), side(h)))
+}
+
 fn preview(frame: &RgbImage, target: &Mutex<PreviewFrame>) -> Result<()> {
-    let small = imageops::thumbnail(frame, 640, 360);
+    let small = fit(frame, PREVIEW, PREVIEW);
     let mut bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 75).encode(
         small.as_raw(),
@@ -210,20 +260,25 @@ const CAPTURE_FORMAT: FrameFormat = FrameFormat::MJPEG;
 /// pointer to the frame channel and releases it when a late frame finds the
 /// receiver gone, so on macOS the device stays alive until in-flight frame
 /// callbacks have drained.
-fn release_camera(mut camera: Camera) {
+fn release_camera(camera: Camera) {
+    let _turn = camera_turn();
+    close_camera(camera);
+}
+fn close_camera(mut camera: Camera) {
     let _ = camera.stop_stream();
     #[cfg(target_os = "macos")]
     std::thread::sleep(Duration::from_millis(500));
     drop(camera);
 }
 
-fn open_camera() -> Result<Camera> {
+fn open_camera(index: &CameraIndex) -> Result<Camera> {
+    let _turn = camera_turn();
     let format = RequestedFormat::new::<RgbFormat>(RequestedFormatType::Closest(
         CameraFormat::new(Resolution::new(640, 480), CAPTURE_FORMAT, 30),
     ));
-    let mut camera = Camera::new(CameraIndex::Index(0), format).or_else(|_| {
+    let mut camera = Camera::new(index.clone(), format).or_else(|_| {
         Camera::new(
-            CameraIndex::Index(0),
+            index.clone(),
             RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate),
         )
     })?;
@@ -251,7 +306,7 @@ fn open_camera() -> Result<Camera> {
         ))?;
     }
     if let Err(error) = camera.open_stream() {
-        release_camera(camera);
+        close_camera(camera);
         return Err(error.into());
     }
     Ok(camera)
@@ -266,7 +321,7 @@ fn camera_frame(camera: &mut Camera) -> Result<RgbImage> {
     );
     let mut rgb = frame.decode_image::<RgbFormat>()?;
     if rgb.width() > 1280 || rgb.height() > 720 {
-        rgb = imageops::thumbnail(&rgb, 1280, 720);
+        rgb = fit(&rgb, 1280, 720).into_owned();
     }
     let (w, h) = (rgb.width() & !1, rgb.height() & !1);
     ensure!(w >= 2 && h >= 2, "Camera returned an empty frame");
@@ -276,25 +331,173 @@ fn camera_frame(camera: &mut Camera) -> Result<RgbImage> {
     Ok(rgb)
 }
 
+/// Finds and opens the camera to use. Listing runs on its own thread, so a slow
+/// driver never holds back the video being sent.
+struct Finder {
+    listing: Option<mpsc::Receiver<Vec<(DeviceChoice, CameraIndex)>>>,
+    next: Instant,
+    delay: Duration,
+    current: Option<String>,
+}
+impl Finder {
+    fn new() -> Self {
+        Self {
+            listing: None,
+            next: Instant::now(),
+            delay: SEARCH,
+            current: None,
+        }
+    }
+
+    fn list(&mut self) -> Option<Vec<(DeviceChoice, CameraIndex)>> {
+        if let Some(listing) = &self.listing {
+            match listing.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => return None,
+                result => {
+                    self.listing = None;
+                    self.next = Instant::now() + self.delay;
+                    return result.ok();
+                }
+            }
+        }
+        if Instant::now() >= self.next {
+            let (send, receive) = mpsc::channel();
+            self.listing = Some(receive);
+            let _ = std::thread::Builder::new()
+                .name("brazap-call-devices".into())
+                .spawn(move || match cameras() {
+                    Ok(found) => {
+                        let _ = send.send(found);
+                    }
+                    Err(error) => log::debug!("Could not list cameras: {error:#}"),
+                });
+        }
+        None
+    }
+
+    /// Opens the chosen camera, or the first that works while it is missing.
+    /// With no choice, a working camera is kept when others are plugged in.
+    /// Returns whether the picture source changed.
+    fn update(&mut self, control: &Control, camera: &mut Option<Camera>) -> bool {
+        if !control.allowed.load(Ordering::Acquire) {
+            return false;
+        }
+        let changed = control.choice_changed.swap(false, Ordering::AcqRel);
+        let choice = control
+            .choice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if changed {
+            self.next = Instant::now();
+            self.delay = SEARCH;
+            if choice.is_none() {
+                // Back to the default: reconsider the first camera.
+                self.current = None;
+            }
+        }
+        let settled = camera.is_some()
+            && self.current.is_some()
+            && choice
+                .as_ref()
+                .is_none_or(|c| self.current.as_ref() == Some(&c.id));
+        if settled {
+            return false;
+        }
+        let Some(found) = self.list() else {
+            return false;
+        };
+        self.adopt(control, camera, choice.as_ref(), found)
+    }
+
+    fn adopt(
+        &mut self,
+        control: &Control,
+        camera: &mut Option<Camera>,
+        choice: Option<&DeviceChoice>,
+        mut found: Vec<(DeviceChoice, CameraIndex)>,
+    ) -> bool {
+        let chosen = choice.is_some_and(|c| found.iter().any(|(d, _)| d.id == c.id));
+        if let Some(choice) = choice.filter(|_| chosen) {
+            found.retain(|(device, _)| device.id == choice.id);
+        } else if camera.is_some() && self.current.is_some() {
+            // The chosen camera is still missing: keep the replacement.
+            control
+                .camera
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .fallback = choice.is_some();
+            return false;
+        }
+        if found.is_empty() {
+            return false;
+        }
+        let mut released = false;
+        for (device, index) in found {
+            if let Some(old) = camera.take() {
+                release_camera(old);
+                released = true;
+            }
+            match open_camera(&index) {
+                Ok(opened) => {
+                    log::info!("Call camera opened");
+                    *camera = Some(opened);
+                    self.delay = SEARCH;
+                    self.current = Some(device.id);
+                    *control.camera.lock().unwrap_or_else(|e| e.into_inner()) = DeviceStatus {
+                        name: device.name,
+                        fallback: choice.is_some() && !chosen,
+                        ..Default::default()
+                    };
+                    control.black.store(false, Ordering::Release);
+                    return true;
+                }
+                Err(error) if self.delay == SEARCH => {
+                    log::warn!("Camera unavailable; using black video: {error:#}");
+                }
+                Err(error) => log::debug!("Camera still unavailable: {error:#}"),
+            }
+        }
+        self.delay = (self.delay * 2).min(SEARCH_SLOWEST);
+        self.next = Instant::now() + self.delay;
+        self.lost(control);
+        released
+    }
+
+    fn lost(&mut self, control: &Control) {
+        self.current = None;
+        *control.local.lock().unwrap_or_else(|e| e.into_inner()) = PreviewFrame::default();
+        *control.camera.lock().unwrap_or_else(|e| e.into_inner()) = DeviceStatus {
+            missing: true,
+            ..Default::default()
+        };
+        control.black.store(true, Ordering::Release);
+    }
+}
+
 fn capture_frames(
     control: &Control,
     send: Sender<TimedVideoFrame>,
     ready: tokio::sync::oneshot::Sender<Result<()>>,
-    camera_allowed: bool,
     loopback: Option<Sender<VideoFrame>>,
 ) -> Result<()> {
-    let mut camera = if camera_allowed {
-        match open_camera() {
-            Ok(camera) => Some(camera),
-            Err(error) => {
-                log::warn!("Camera unavailable; using black video: {error:#}");
-                None
+    let mut finder = Finder::new();
+    let mut camera = None;
+    finder.lost(control);
+    if control.allowed.load(Ordering::Acquire) {
+        // Start with the camera when there is one, instead of a black flash.
+        let choice = control
+            .choice
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match cameras() {
+            Ok(found) => {
+                finder.adopt(control, &mut camera, choice.as_ref(), found);
             }
+            Err(error) => log::warn!("Could not list cameras: {error:#}"),
         }
-    } else {
-        None
-    };
-    control.black.store(camera.is_none(), Ordering::Release);
+    }
     let black = RgbImage::new(640, 360);
     let config = EncoderConfig::new()
         .bitrate(BitRate::from_bps(700_000))
@@ -310,6 +513,9 @@ fn capture_frames(
     let mut yuv = None;
     while !control.stop.load(Ordering::Acquire) && !control.capture_stop.load(Ordering::Acquire) {
         let frame_start = Instant::now();
+        if finder.update(control, &mut camera) {
+            control.keyframe.store(true, Ordering::Relaxed);
+        }
         let actual = if let Some(device) = camera.as_mut() {
             match camera_frame(device) {
                 Ok(frame) => Some(frame),
@@ -318,9 +524,7 @@ fn capture_frames(
                     if let Some(device) = camera.take() {
                         release_camera(device);
                     }
-                    *control.local.lock().unwrap_or_else(|e| e.into_inner()) =
-                        PreviewFrame::default();
-                    control.black.store(true, Ordering::Release);
+                    finder.lost(control);
                     encoder.force_intra_frame();
                     None
                 }
@@ -395,6 +599,18 @@ fn capture_frames(
     Ok(())
 }
 
+/// Undoes the rotation a phone stamps on its frames. The bits count quarter
+/// turns counterclockwise: WhatsApp writes `Rotate90` as 3 and `Rotate270` as 1
+/// (`VideoOrientation` in whatsapp-rust's `voip_control/ports.rs`).
+fn upright(frame: RgbImage, orientation: u8) -> RgbImage {
+    match orientation & 3 {
+        1 => imageops::rotate270(&frame),
+        2 => imageops::rotate180(&frame),
+        3 => imageops::rotate90(&frame),
+        _ => frame,
+    }
+}
+
 fn decode_frames(control: &Control, receive: Receiver<VideoFrame>) -> Result<()> {
     let mut decoder = Decoder::new()?;
     let mut last_preview = Instant::now() - Duration::from_secs(1);
@@ -440,13 +656,7 @@ fn decode_frames(control: &Control, receive: Receiver<VideoFrame>) -> Result<()>
             );
             orientation = Some((frame.orientation, w, h));
         }
-        let rgb = match frame.orientation % 4 {
-            1 => imageops::rotate90(&rgb),
-            2 => imageops::rotate180(&rgb),
-            3 => imageops::rotate270(&rgb),
-            _ => rgb,
-        };
-        preview(&rgb, &control.remote)?;
+        preview(&upright(rgb, frame.orientation), &control.remote)?;
         last_preview = Instant::now();
     }
     Ok(())

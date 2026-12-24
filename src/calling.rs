@@ -19,9 +19,11 @@ mod direct;
 pub(crate) use direct::desktop::DesktopCalls;
 
 #[cfg(feature = "desktop")]
-mod media;
+pub(crate) mod devices;
 #[cfg(feature = "desktop")]
-mod video;
+pub(crate) mod media;
+#[cfg(feature = "desktop")]
+pub(crate) mod video;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LiveCall {
@@ -78,6 +80,69 @@ pub struct PreviewFrame {
     pub jpeg: String,
 }
 
+/// A device carrying a call right now.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceStatus {
+    pub name: String,
+    /// 0 is silence and 100 is full scale. Always 0 for a camera.
+    pub level: u8,
+    /// The chosen device is missing, so another one is in use.
+    pub fallback: bool,
+    /// No device is available.
+    pub missing: bool,
+}
+
+/// What this computer captures and plays in a call, for checking devices.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct CallStatus {
+    pub microphone: Option<DeviceStatus>,
+    pub speaker: Option<DeviceStatus>,
+    pub camera: Option<DeviceStatus>,
+}
+
+#[cfg(feature = "desktop")]
+impl CallStatus {
+    pub(crate) fn read(audio: Option<&media::Audio>, video: Option<&video::Video>) -> Self {
+        let (microphone, speaker) = audio
+            .map(|audio| {
+                let [microphone, speaker] = audio.status();
+                (microphone, speaker)
+            })
+            .unzip();
+        Self {
+            microphone,
+            speaker,
+            camera: video.filter(|v| !v.camera_stopped()).map(|v| v.status()),
+        }
+    }
+
+    /// Moving levels for a demo, which never opens a device.
+    pub(crate) fn demo(settings: &crate::settings::CallSettings, camera: bool) -> Self {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f32()
+            % 3600.0;
+        let line = |choice: &Option<crate::settings::DeviceChoice>, default: &str, speed: f32| {
+            Some(DeviceStatus {
+                name: choice
+                    .as_ref()
+                    .map_or_else(|| default.into(), |c| c.name.clone()),
+                level: (55.0 + 30.0 * (at * speed).sin()) as u8,
+                ..Default::default()
+            })
+        };
+        Self {
+            microphone: line(&settings.microphone, "Studio Microphone", 5.1),
+            speaker: line(&settings.speaker, "Built-in Speakers", 3.7),
+            camera: camera.then(|| DeviceStatus {
+                missing: true,
+                ..Default::default()
+            }),
+        }
+    }
+}
+
 struct Session {
     view: LiveCall,
     offer: Option<IncomingCall>,
@@ -118,6 +183,41 @@ impl Service {
         {
             let _ = (session, local, after);
             None
+        }
+    }
+
+    /// The devices and levels of this computer's side of a call.
+    #[cfg(feature = "desktop")]
+    pub(crate) async fn call_status(&self, id: &str) -> Option<CallStatus> {
+        let demo = if self.config.demo {
+            Some(self.settings.read().await.calls.clone())
+        } else {
+            None
+        };
+        let state = self.live_calls.session.lock().await;
+        let session = state
+            .as_ref()
+            .filter(|s| s.view.id == id && !s.view.ended())?;
+        if let Some(settings) = demo {
+            return Some(CallStatus::demo(&settings, session.view.camera));
+        }
+        Some(CallStatus::read(
+            session.audio.as_ref(),
+            session.video.as_ref(),
+        ))
+    }
+
+    /// Moves a call in progress to newly chosen devices.
+    #[cfg(feature = "desktop")]
+    pub(crate) async fn use_call_devices(&self, settings: &crate::settings::CallSettings) {
+        let state = self.live_calls.session.lock().await;
+        if let Some(session) = state.as_ref() {
+            if let Some(audio) = &session.audio {
+                audio.select(settings);
+            }
+            if let Some(video) = &session.video {
+                video.select(&settings.camera);
+            }
         }
     }
 
@@ -412,10 +512,11 @@ impl Service {
                     .await
                     .context("Camera took too long to stop")?;
                 }
+                let choice = self.settings.read().await.calls.camera.clone();
                 let devices = tokio::select! {
                     biased;
                     _=cancel.changed()=>return Ok(()),
-                    result=video::Video::start(self.config.demo)=>result?,
+                    result=video::Video::start(self.config.demo, choice)=>result?,
                 };
                 if let Some(handle) = &handle {
                     if let Some(token) = upgrade {
@@ -720,13 +821,14 @@ impl Service {
         offer: Option<IncomingCall>,
         video: bool,
     ) -> Result<()> {
+        let devices = self.settings.read().await.calls.clone();
         let audio = if self.config.demo {
             None
         } else {
-            Some(media::Audio::start().await?)
+            Some(media::Audio::start(&devices).await?)
         };
         let video = if video {
-            Some(video::Video::start(self.config.demo).await?)
+            Some(video::Video::start(self.config.demo, devices.camera).await?)
         } else {
             None
         };
@@ -804,6 +906,9 @@ impl Service {
             }
             self.archive.journal_live_call(&s.view).await?;
         }
+        // A device chosen while the call was being prepared.
+        let devices = self.settings.read().await.calls.clone();
+        self.use_call_devices(&devices).await;
         self.changed();
         self.monitor_call(id, handle);
         Ok(())

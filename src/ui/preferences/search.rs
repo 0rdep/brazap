@@ -433,6 +433,22 @@ const SETTINGS: &[(Page, &str, &[&str])] = &[
         &["Show caller names, senders and message text."],
     ),
     (
+        Calls,
+        "Microphone",
+        &["Audio", "Voice calls", "System default"],
+    ),
+    (
+        Calls,
+        "Speaker",
+        &["Audio", "Voice calls", "System default"],
+    ),
+    (Calls, "Camera", &["Video calls", "Automatic"]),
+    (
+        Calls,
+        "Test microphone and speaker",
+        &["Play test sound", "Test camera", "Volume"],
+    ),
+    (
         Privacy,
         "Keep deleted messages visible",
         &["Retain the content and mark messages deleted on WhatsApp."],

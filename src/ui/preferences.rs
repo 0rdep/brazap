@@ -40,6 +40,7 @@ pub(super) enum Page {
     #[default]
     Appearance,
     Notifications,
+    Calls,
     Privacy,
     Transcription,
     Storage,
@@ -51,9 +52,10 @@ pub(super) enum Page {
     About,
 }
 impl Page {
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::Appearance,
         Self::Notifications,
+        Self::Calls,
         Self::Privacy,
         Self::Transcription,
         Self::Storage,
@@ -69,6 +71,7 @@ impl Page {
         match self {
             Self::Appearance => "Appearance",
             Self::Notifications => "Notifications",
+            Self::Calls => "Calls",
             Self::Privacy => "Privacy",
             Self::Transcription => "Transcription",
             Self::Storage => "Storage",
@@ -261,6 +264,9 @@ impl State {
                 value.notifications.clone(),
                 value.appearance.language.clone(),
             ));
+        }
+        if value.calls != previous.calls {
+            self.device_choices_changed();
         }
         self.sync_density_layout();
         self.sync_floating();
@@ -713,7 +719,7 @@ pub(super) fn toggle(
     )
 }
 
-fn group(rows: impl IntoIterator<Item = El>) -> El {
+pub(super) fn group(rows: impl IntoIterator<Item = El>) -> El {
     let mut list = col().gap(16.0);
     for (index, row) in rows.into_iter().enumerate() {
         if index != 0 {
@@ -841,6 +847,7 @@ fn page_body(s: &State, mut body: El, content_width: f32, layer: &mut Vec<El>) -
     match s.preferences.page {
         Page::Appearance => body = appearance::view(s, body),
         Page::Notifications => body = notifications::view(s, body, layer),
+        Page::Calls => body = super::calling::device_settings(s, body, layer),
         Page::Privacy => {
             body = body
                 .child(section(
