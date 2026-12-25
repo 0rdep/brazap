@@ -38,10 +38,19 @@ pub(crate) async fn follow(
     emit: impl Fn(UpdateState) + Send + Sync + 'static,
 ) {
     let emit = std::sync::Arc::new(emit);
+    let cache = std::sync::Arc::new(Mutex::new(ReleaseCache::default()));
     let mut ready = None;
+    let mut published = None;
     while targets.changed().await.is_ok() {
+        let mut requested = true;
         loop {
-            let Some(target) = targets.borrow_and_update().clone() else {
+            let target = {
+                let target = targets.borrow_and_update();
+                // The timer can win over a retry that arrived with it.
+                requested |= target.has_changed();
+                target.clone()
+            };
+            let Some(target) = target else {
                 break;
             };
             let channel = target.channel;
@@ -50,16 +59,26 @@ pub(crate) async fn follow(
             }
             ready = None;
             let config = config.clone();
-            let send = emit.clone();
+            let cache = cache.clone();
+            let emit = emit.clone();
+            let mut last = published.take();
             let result = tokio::task::spawn_blocking(move || {
+                let mut send = |state: &UpdateState| {
+                    if last.as_ref() != Some(state) {
+                        last = Some(state.clone());
+                        emit(state.clone());
+                    }
+                };
                 let mut state = UpdateState::idle(channel);
-                state.status = "checking".into();
                 // A new server revision triggers a check. Only the desktop's
                 // own published package can populate its update offer.
-                send(state.clone());
-                match check(&config, channel, true, |progress| {
+                if requested {
+                    state.status = "checking".into();
+                    send(&state);
+                }
+                let update = match check(&config, &cache, channel, true, |progress| {
                     state = progress;
-                    send(state.clone());
+                    send(&state);
                 }) {
                     Ok(update) => update,
                     Err(error) => {
@@ -67,22 +86,29 @@ pub(crate) async fn follow(
                         state.status = "error".into();
                         state
                     }
-                }
+                };
+                send(&update);
+                (update.downloaded, last)
             })
             .await;
-            if let Ok(update) = result {
-                if update.downloaded {
+            if let Ok((downloaded, last)) = result {
+                if downloaded {
                     ready = Some(channel);
                 }
-                emit(update);
+                published = last;
             }
             if ready.is_some() {
                 break;
             }
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(300)) => {},
-                changed = targets.changed() => if changed.is_err() { return; },
-            }
+            requested = tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(300)) => false,
+                changed = targets.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    true
+                }
+            };
         }
     }
 }
