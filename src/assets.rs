@@ -173,11 +173,11 @@ impl Service {
                 .with_identities(self.stored_picture(chat, sender, id))
                 .await??;
             if let Some(bytes) = &stored
-                && let Some(mime) = viewer_original(bytes)
+                && let Some(photo) = viewer_original(bytes)
             {
                 return Ok(Some(Asset {
-                    mime: mime.into(),
-                    data: STANDARD.encode(bytes),
+                    mime: "image/jpeg".into(),
+                    data: STANDARD.encode(photo),
                 }));
             }
         }
@@ -604,11 +604,11 @@ impl Service {
                 };
                 if animated_sticker && animated_webp(&bytes) {
                     Some(bytes)
-                } else if let Some(mime) = viewer_original(&bytes) {
-                    // The media archive already holds these bytes; keep no second copy.
+                } else if let Some(photo) = viewer_original(&bytes) {
+                    // The media archive already holds this photo; keep no second copy.
                     return Ok(Some(Asset {
-                        mime: mime.into(),
-                        data: STANDARD.encode(bytes),
+                        mime: "image/jpeg".into(),
+                        data: STANDARD.encode(photo),
                     }));
                 } else {
                     Some(viewer_copy(bytes).await?)
@@ -627,7 +627,10 @@ impl Service {
         };
         let mime = if data.as_deref().is_some_and(animated_webp) {
             "image/webp"
-        } else if data.as_deref().is_some_and(|b| b.starts_with(JPEG)) {
+        } else if data
+            .as_deref()
+            .is_some_and(|b| b.starts_with(b"\xff\xd8\xff"))
+        {
             "image/jpeg"
         } else {
             "image/png"
@@ -782,41 +785,48 @@ fn image_limits() -> image::Limits {
     limits
 }
 
-/// The MIME type of a still picture the viewer can show as it was received. Reads only the
-/// header. Pictures with an EXIF rotation are left out: thumbnails ignore it and Rune's decoder
-/// applies it, so the picture would turn when it opened.
-fn viewer_original(bytes: &[u8]) -> Option<&'static str> {
-    use image::{
-        ImageDecoder, ImageFormat,
-        codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
-        metadata::Orientation,
-    };
-    if bytes.len() > VIEWER_ORIGINAL_LIMIT {
+/// A JPEG the viewer can show with its picture data as received, or `None` when it must be encoded
+/// again. Reads only the header. Rune applies EXIF rotations and color profiles, which thumbnails
+/// ignore, so rotated photos are left out and profiles are removed: a photo must not turn or change
+/// color when it opens.
+fn viewer_original(bytes: &[u8]) -> Option<Vec<u8>> {
+    use image::{ImageDecoder, codecs::jpeg::JpegDecoder, metadata::Orientation};
+    if bytes.len() > VIEWER_ORIGINAL_LIMIT || !bytes.starts_with(JPEG) {
         return None;
     }
-    let input = Cursor::new(bytes);
-    let format = image::guess_format(bytes).ok()?;
-    let (animated, mut decoder): (bool, Box<dyn ImageDecoder + '_>) = match format {
-        ImageFormat::Jpeg => (false, Box::new(JpegDecoder::new(input).ok()?)),
-        ImageFormat::Png => {
-            // A compressed color profile can unpack to hundreds of megabytes in the UI.
-            let header = bytes.windows(4).position(|name| name == b"IDAT")?;
-            if bytes[..header].windows(4).any(|name| name == b"iCCP") {
-                return None;
-            }
-            let decoder = PngDecoder::with_limits(input, image_limits()).ok()?;
-            (decoder.is_apng().ok()?, Box::new(decoder))
-        }
-        ImageFormat::WebP => {
-            let decoder = WebPDecoder::new(input).ok()?;
-            (decoder.has_animation(), Box::new(decoder))
-        }
-        _ => return None,
-    };
+    let photo = without_color_profile(bytes);
+    let mut decoder = JpegDecoder::new(Cursor::new(&photo)).ok()?;
     let (width, height) = decoder.dimensions();
     let fits = (1..=VIEWER_SIDE).contains(&width) && (1..=VIEWER_SIDE).contains(&height);
-    (!animated && fits && decoder.orientation().ok()? == Orientation::NoTransforms)
-        .then(|| format.to_mime_type())
+    (fits
+        && decoder.icc_profile().ok()?.is_none()
+        && decoder.orientation().ok()? == Orientation::NoTransforms)
+        .then_some(photo)
+}
+
+/// Copies a JPEG without the color profile segments of its header.
+fn without_color_profile(jpeg: &[u8]) -> Vec<u8> {
+    const START_OF_SCAN: u8 = 0xda;
+    const APP2: u8 = 0xe2;
+    let mut output = Vec::with_capacity(jpeg.len());
+    let (start, mut rest) = jpeg.split_at(2);
+    output.extend_from_slice(start);
+    while let [0xff, marker, high, low, ..] = *rest
+        && marker != START_OF_SCAN
+        && let Some((segment, after)) =
+            rest.split_at_checked(2 + usize::from(u16::from_be_bytes([high, low])))
+    {
+        if marker != APP2
+            || !segment
+                .get(4..)
+                .is_some_and(|data| data.starts_with(b"ICC_PROFILE\0"))
+        {
+            output.extend_from_slice(segment);
+        }
+        rest = after;
+    }
+    output.extend_from_slice(rest);
+    output
 }
 
 fn decode(bytes: Vec<u8>) -> Result<image::DynamicImage> {
@@ -829,20 +839,21 @@ fn decode(bytes: Vec<u8>) -> Result<image::DynamicImage> {
     reader.decode().context("Unsupported image format")
 }
 
-/// A picture for the viewer, never enlarged. Only transparency needs a PNG.
+/// A picture for the viewer, never enlarged. Photos stay JPEG; anything else keeps every pixel.
 async fn viewer_copy(bytes: Vec<u8>) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         procwatch::alloc::tag_thread("image transforms");
+        let photo = bytes.starts_with(JPEG);
         let mut image = decode(bytes)?;
         if image.width().max(image.height()) > VIEWER_SIDE {
             image = image.thumbnail(VIEWER_SIDE, VIEWER_SIDE);
         }
         let mut output = Cursor::new(Vec::new());
-        if image.color().has_alpha() {
-            image.write_to(&mut output, image::ImageFormat::Png)?;
-        } else {
+        if photo {
             image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 90)
                 .encode_image(&image.into_rgb8())?;
+        } else {
+            image.write_to(&mut output, image::ImageFormat::Png)?;
         }
         Ok(output.into_inner())
     })
