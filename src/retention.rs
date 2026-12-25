@@ -11,11 +11,14 @@ use diesel::{
     prelude::*,
     sql_types::{BigInt, Binary, Text},
 };
+use std::collections::HashSet;
 use whatsapp_rust::{prelude::wa, waproto::buffa::Message as ProtoMessage};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// `accessed_at` is refreshed at most this often, so reading media stays cheap.
 pub(crate) const TOUCH_INTERVAL_MS: i64 = DAY_MS;
+/// Attachments removed per transaction, so other writes can run in between.
+const EVICT_BATCH: usize = 100;
 
 #[derive(QueryableByName)]
 struct Candidate {
@@ -29,6 +32,12 @@ struct Candidate {
     bytes: i64,
     #[diesel(sql_type = Binary)]
     encoded: Vec<u8>,
+}
+
+#[derive(QueryableByName)]
+struct PreviewKey {
+    #[diesel(sql_type = Text)]
+    key: String,
 }
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -47,6 +56,34 @@ fn redownloadable(message: &wa::Message) -> bool {
             && (media.direct_path().is_some_and(|path| !path.is_empty())
                 || media.static_url().is_some_and(|url| !url.is_empty()))
     })
+}
+
+/// Drop the full-size previews (`image:chat:sender:id`) of evicted messages. A
+/// key keeps the chat and sender spelling the preview was requested with, which
+/// may no longer be a known alias, so match on the message id alone. The keys
+/// are read once for all ids, straight from the primary key index.
+fn forget_previews(
+    conn: &mut SqliteConnection,
+    account: i64,
+    ids: &HashSet<&str>,
+) -> QueryResult<()> {
+    let keys: Vec<PreviewKey> = diesel::sql_query(
+        "SELECT key FROM brazap_assets WHERE account=? AND key>='image:' AND key<'image;'",
+    )
+    .bind::<BigInt, _>(account)
+    .load(conn)?;
+    for PreviewKey { key } in keys {
+        if key
+            .match_indices(':')
+            .any(|(at, _)| ids.contains(&key[at + 1..]))
+        {
+            diesel::sql_query("DELETE FROM brazap_assets WHERE account=? AND key=?")
+                .bind::<BigInt, _>(account)
+                .bind::<Text, _>(key)
+                .execute(conn)?;
+        }
+    }
+    Ok(())
 }
 
 impl Archive {
@@ -109,34 +146,32 @@ impl Archive {
             }
             report.items += evict.len() as u64;
             report.bytes += evict.iter().map(|item| item.3.max(0) as u64).sum::<u64>();
-            self.sql()
-                .run(move |conn| {
-                    conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                        for (chat, sender, id, _) in evict {
-                            for table in ["brazap_media", "brazap_media_usage"] {
-                                diesel::sql_query(format!(
-                                    "DELETE FROM {table} WHERE account=? AND chat=? AND sender=? AND id=?"
-                                ))
-                                .bind::<BigInt, _>(account)
-                                .bind::<Text, _>(&chat)
-                                .bind::<Text, _>(&sender)
-                                .bind::<Text, _>(&id)
-                                .execute(conn)?;
+            for batch in evict.chunks(EVICT_BATCH) {
+                let batch = batch.to_vec();
+                self.sql()
+                    .run(move |conn| {
+                        conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                            for (chat, sender, id, _) in &batch {
+                                for table in ["brazap_media", "brazap_media_usage"] {
+                                    diesel::sql_query(format!(
+                                        "DELETE FROM {table} WHERE account=? AND chat=? AND sender=? AND id=?"
+                                    ))
+                                    .bind::<BigInt, _>(account)
+                                    .bind::<Text, _>(chat)
+                                    .bind::<Text, _>(sender)
+                                    .bind::<Text, _>(id)
+                                    .execute(conn)?;
+                                }
                             }
-                            // The full-size preview is derived from the bytes just removed.
-                            diesel::sql_query(
-                                "DELETE FROM brazap_assets WHERE account=? AND key LIKE 'image:%' AND substr(key,-length(?)-1)=':'||?",
-                            )
-                            .bind::<BigInt, _>(account)
-                            .bind::<Text, _>(&id)
-                            .bind::<Text, _>(&id)
-                            .execute(conn)?;
-                        }
-                        Ok(())
+                            // The full-size previews are derived from the bytes just removed.
+                            let ids = batch.iter().map(|item| item.2.as_str()).collect();
+                            forget_previews(conn, account, &ids)?;
+                            Ok(())
+                        })
+                        .map_err(db_error)
                     })
-                    .map_err(db_error)
-                })
-                .await?;
+                    .await?;
+            }
         }
         self.sql()
             .run(move |conn| {
