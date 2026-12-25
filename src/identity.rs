@@ -13,6 +13,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+use whatsapp_rust::prelude::wa;
 
 #[derive(Default)]
 pub(crate) struct Identities {
@@ -92,6 +93,52 @@ fn address(value: &str, server: &str) -> Option<String> {
     };
     let (user, host) = jid.split_once('@')?;
     (!user.is_empty() && host == server && user.bytes().all(|b| b.is_ascii_digit())).then_some(jid)
+}
+
+/// The phone/LID pairs (as bare numbers) a history chunk teaches, one per phone.
+/// The library learns the same ones, but only after the chunk was stored. Its
+/// explicit table outranks what each conversation says about itself.
+pub(crate) fn history_links(history: &wa::HistorySync) -> Vec<(String, String)> {
+    let pair = |phone: &str, lid: &str| {
+        let phone: whatsapp_rust::Jid = phone.parse().ok()?;
+        let lid: whatsapp_rust::Jid = lid.parse().ok()?;
+        (phone.server.is_pn_family()
+            && lid.server.is_lid_family()
+            && !phone.user_base().is_empty()
+            && !lid.user_base().is_empty())
+        .then(|| (lid.user_base().to_owned(), phone.user_base().to_owned()))
+    };
+    let table = history
+        .phone_number_to_lid_mappings
+        .iter()
+        .filter_map(|link| pair(link.pn_jid.as_deref()?, link.lid_jid.as_deref()?));
+    // A conversation is addressed by one of the two itself.
+    let chats = history.conversations.iter().filter_map(|chat| {
+        pair(
+            chat.pn_jid.as_deref().unwrap_or(&chat.id),
+            chat.lid_jid.as_deref().unwrap_or(&chat.id),
+        )
+    });
+    let mut phones = HashSet::new();
+    table
+        .chain(chats)
+        .filter(|(_, phone)| phones.insert(phone.clone()))
+        .collect()
+}
+
+/// Adds a pair for a LID nobody has linked yet. Dated 0, so it never outranks
+/// what the library has learned or will learn about the phone.
+pub(crate) fn store_history_link(
+    conn: &mut SqliteConnection,
+    account: i64,
+    lid: &str,
+    phone: &str,
+) -> QueryResult<usize> {
+    diesel::sql_query("INSERT OR IGNORE INTO brazap_identity_links(account,lid,phone_number,updated_at) SELECT ?1,?2,?3,0 WHERE NOT EXISTS(SELECT 1 FROM lid_pn_mapping WHERE device_id=?1 AND lid=?2)")
+        .bind::<BigInt, _>(account)
+        .bind::<Text, _>(lid)
+        .bind::<Text, _>(phone)
+        .execute(conn)
 }
 
 impl Identities {

@@ -1590,12 +1590,8 @@ impl Service {
                     }
                     bail!("Could not decode a history sync chunk");
                 };
-                if let Err(error) = ingest_history(&self.archive, &decoded).await {
-                    if background {
-                        self.failed_history_sync().await;
-                    }
-                    return Err(error);
-                }
+                // The library publishes a chunk only after `on_compressed_chunk`
+                // has stored it, replays included, so its messages are saved.
                 if let Err(error) = self
                     .archive
                     .history_response(request_id.as_deref(), decoded.progress.or(progress))
@@ -2847,45 +2843,24 @@ impl HistorySyncDurabilityHook for Persistence {
     }
 }
 
+/// Messages stored per transaction. Larger batches store a chunk only slightly
+/// faster, but keep a live message waiting for longer.
+const HISTORY_BATCH: usize = 50;
+
+/// Store a history chunk. Every step commits on its own and repeating any of
+/// them changes nothing, so an interrupted chunk is simply stored again.
 pub(crate) async fn ingest_history(archive: &Archive, history: &wa::HistorySync) -> Result<()> {
-    for conversation in &history.conversations {
-        if let Some(locked) = conversation.locked {
-            archive
-                .set_chat_locked(conversation.id.clone(), locked, 0)
-                .await?;
-        } else {
-            archive
-                .note_history_visibility(conversation.id.clone())
-                .await?;
-        }
-        if archive.identities().await?.is_locked(&conversation.id) {
-            continue;
-        }
-        if conversation.end_of_history_transfer_type == Some(wa::conversation::EndOfHistoryTransferType::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY) {
-            archive
-                .complete_history(conversation.id.clone(), "server_complete")
-                .await?;
-        }
-        if let Some(pinned) = conversation.pinned {
-            archive
-                .set_chat_action(
-                    conversation.id.clone(),
-                    crate::chat::ChatAction::Pin,
-                    pinned > 0,
-                    0,
-                    0,
-                )
-                .await?;
-        }
-        archive
-            .name_chat(
-                conversation.id.clone(),
-                conversation.name.clone().unwrap_or_default(),
-                conversation.unread_count.unwrap_or(0) as i64,
-                conversation.conversation_timestamp.unwrap_or(0) as i64,
-            )
-            .await?;
-        let mut rows = Vec::new();
+    archive.store_history_visibility(history).await?;
+    let identities = archive.identities().await?;
+    let chats: Vec<_> = history
+        .conversations
+        .iter()
+        .filter(|chat| !identities.is_locked(&chat.id))
+        .collect();
+    drop(identities);
+    archive.store_history_chats(&chats).await?;
+    let mut rows = Vec::new();
+    for conversation in chats {
         for item in &conversation.messages {
             if let Some(info) = item.message.as_option()
                 && let Some(key) = info.key.as_option()
@@ -2912,25 +2887,22 @@ pub(crate) async fn ingest_history(archive: &Archive, history: &wa::HistorySync)
                     row.view.status = crate::storage::history_status(info, &row.view.chat).into();
                 }
                 rows.push(row);
+                if rows.len() == HISTORY_BATCH {
+                    // Checks locks and aliases again: they may change meanwhile.
+                    archive
+                        .store_messages(std::mem::take(&mut rows), false)
+                        .await?;
+                }
             }
         }
+    }
+    if !rows.is_empty() {
         archive.store_messages(rows, false).await?;
     }
     archive
         .ingest_status_history(&history.status_v3_messages)
         .await?;
-    for contact in &history.pushnames {
-        if let Some(jid) = &contact.id {
-            archive
-                .contact(
-                    jid.clone(),
-                    contact.pushname.clone().unwrap_or_default(),
-                    serde_json::to_string(contact)?,
-                    false,
-                )
-                .await?;
-        }
-    }
+    archive.store_history_contacts(&history.pushnames).await?;
     if !history.call_log_records.is_empty() {
         let own = archive.own_jids().await?;
         for record in &history.call_log_records {

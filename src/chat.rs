@@ -35,6 +35,41 @@ struct HistoryRow {
     data: Vec<u8>,
 }
 
+/// Applies a pin, mute or archive to every address of a chat, unless a newer one is stored.
+pub(crate) fn store_chat_action(
+    conn: &mut SqliteConnection,
+    account: i64,
+    aliases: Vec<String>,
+    action: ChatAction,
+    enabled: bool,
+    mute_until: i64,
+    at: i64,
+) -> QueryResult<()> {
+    let (column, clock) = match action {
+        ChatAction::Mute => ("muted", "mute_changed_at"),
+        ChatAction::Pin => ("pinned", "pin_changed_at"),
+        ChatAction::Archive => ("archived", "archive_changed_at"),
+    };
+    let sql = format!(
+        "INSERT INTO brazap_chat_settings(account,jid,{column},mute_until_ms,{clock}) VALUES(?,?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET {column}=excluded.{column},{} {clock}=excluded.{clock} WHERE excluded.{clock}>=brazap_chat_settings.{clock}",
+        if matches!(action, ChatAction::Mute) {
+            "mute_until_ms=excluded.mute_until_ms,"
+        } else {
+            ""
+        }
+    );
+    for jid in aliases {
+        diesel::sql_query(&sql)
+            .bind::<BigInt, _>(account)
+            .bind::<Text, _>(jid)
+            .bind::<BigInt, _>(i64::from(enabled))
+            .bind::<BigInt, _>(mute_until)
+            .bind::<BigInt, _>(at)
+            .execute(conn)?;
+    }
+    Ok(())
+}
+
 impl Archive {
     pub(crate) async fn restore_contact_names(&self) -> Result<()> {
         if self.preference("contact_names_v1".into()).await?.is_some() {
@@ -103,32 +138,10 @@ impl Archive {
     ) -> Result<()> {
         let account = self.account as i64;
         let aliases = self.chat_aliases(&jid).await?;
-        let (column, clock) = match action {
-            ChatAction::Mute => ("muted", "mute_changed_at"),
-            ChatAction::Pin => ("pinned", "pin_changed_at"),
-            ChatAction::Archive => ("archived", "archive_changed_at"),
-        };
-        let sql = format!(
-            "INSERT INTO brazap_chat_settings(account,jid,{column},mute_until_ms,{clock}) VALUES(?,?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET {column}=excluded.{column},{} {clock}=excluded.{clock} WHERE excluded.{clock}>=brazap_chat_settings.{clock}",
-            if matches!(action, ChatAction::Mute) {
-                "mute_until_ms=excluded.mute_until_ms,"
-            } else {
-                ""
-            }
-        );
         self.sql()
             .run(move |conn| {
-                for jid in aliases {
-                    diesel::sql_query(&sql)
-                        .bind::<BigInt, _>(account)
-                        .bind::<Text, _>(jid)
-                        .bind::<BigInt, _>(i64::from(enabled))
-                        .bind::<BigInt, _>(mute_until)
-                        .bind::<BigInt, _>(at)
-                        .execute(conn)
-                        .map_err(db_error)?;
-                }
-                Ok(())
+                store_chat_action(conn, account, aliases, action, enabled, mute_until, at)
+                    .map_err(db_error)
             })
             .await?;
         Ok(())
