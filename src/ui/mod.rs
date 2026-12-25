@@ -970,6 +970,7 @@ async fn worker(
     let mut snapshot_generation = 0u64;
     let mut snapshot_pending = false;
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
+    call_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut preview_call: Option<crate::calling::LiveCall> = None;
     let mut expiry_tick = tokio::time::interval(Duration::from_secs(1));
     expiry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
