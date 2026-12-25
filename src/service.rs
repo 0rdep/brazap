@@ -783,6 +783,9 @@ impl Service {
         {
             return Ok(());
         }
+        // Most receipts and acks repeat what the archive already shows; a new
+        // revision would make every desktop rebuild its snapshot for nothing.
+        let mut visible = true;
         match &*event {
             Event::Connected(_) => {
                 self.notifications_ready.store(false, Ordering::Release);
@@ -1236,11 +1239,11 @@ impl Service {
             }
             Event::Receipt(receipt) => {
                 use whatsapp_rust::wacore::types::presence::ReceiptType;
-                if matches!(
+                visible = matches!(
                     receipt.r#type,
                     ReceiptType::ReadSelf | ReceiptType::PlayedSelf
-                ) && receipt.source.is_from_me
-                {
+                );
+                if visible && receipt.source.is_from_me {
                     if receipt.source.chat.to_string() == crate::stories::CHAT {
                         let author = receipt.source.recipient.as_ref().map(ToString::to_string);
                         let ids: Vec<_> = receipt
@@ -1271,7 +1274,8 @@ impl Service {
                     _ => None,
                 };
                 if let Some(status) = status {
-                    self.archive
+                    visible |= self
+                        .archive
                         .receipt(
                             receipt.source.chat.to_string(),
                             receipt
@@ -1284,9 +1288,13 @@ impl Service {
                         .await?;
                 }
             }
-            Event::ServerAck(ack) if ack.class.as_deref() == Some("message") => {
-                if let Some(chat) = &ack.from {
-                    self.archive
+            Event::ServerAck(ack) => {
+                visible = false;
+                if ack.class.as_deref() == Some("message")
+                    && let Some(chat) = &ack.from
+                {
+                    visible = self
+                        .archive
                         .receipt(
                             chat.to_string(),
                             vec![ack.id.clone()],
@@ -1645,7 +1653,9 @@ impl Service {
                 )
                 .await?;
         }
-        self.changed();
+        if visible {
+            self.changed();
+        }
         Ok(())
     }
 
