@@ -13,7 +13,7 @@ use whatsapp_rust::{prelude::wa, waproto::buffa::Message as ProtoMessage};
 
 pub(crate) const CHAT_PAGE_SIZE: usize = 30;
 
-fn timeline_select() -> String {
+pub(crate) fn timeline_select() -> String {
     // ORDER BY can otherwise tempt SQLite into scanning the account-wide
     // search index, especially for an alias with few or no stored messages.
     MESSAGE_SELECT.replacen(

@@ -1,8 +1,9 @@
 //! Status updates share the durable message/media archive but never the chat list.
 use crate::{
+    history::timeline_select,
     model::{Message, StatusUpdate, now},
     service::Service,
-    storage::{Archive, db_error, project_message},
+    storage::{Archive, MessageRow, db_error, project_message},
 };
 use anyhow::{Context, Result};
 use diesel::{
@@ -67,15 +68,23 @@ impl Archive {
     ) -> Result<Option<Message>> {
         let identities = self.chat_history_identities(&chat).await?;
         let account = self.account as i64;
-        let aliases = identities.aliases_json(&chat);
-        let row: Option<crate::storage::MessageRow> = self.sql().read(move |conn| {
-            diesel::sql_query(format!("{} WHERE m.account=? AND m.chat IN (SELECT value FROM json_each(?)) AND json_extract(m.payload,'$.kind')='audio' AND (m.timestamp,m.id,m.sender)>(?,?,?) AND NOT EXISTS(SELECT 1 FROM brazap_deletions d WHERE d.account=m.account AND d.chat=m.chat AND d.id=m.id) ORDER BY m.timestamp,m.id,m.sender LIMIT 1",crate::storage::MESSAGE_SELECT))
-                .bind::<BigInt,_>(account).bind::<Text,_>(aliases).bind::<BigInt,_>(cursor.timestamp).bind::<Text,_>(cursor.id).bind::<Text,_>(cursor.sender)
-                .get_result(conn).optional().map_err(db_error)
+        let sources = identities.aliases(&chat);
+        let select = timeline_select();
+        let rows: Vec<MessageRow> = self.sql().read(move |conn| {
+            let mut rows=Vec::new();
+            for source in sources {
+            rows.extend(diesel::sql_query(format!("{select} WHERE m.account=? AND m.chat=? AND json_extract(m.payload,'$.kind')='audio' AND (m.timestamp,m.id,m.sender)>(?,?,?) AND NOT EXISTS(SELECT 1 FROM brazap_deletions d WHERE d.account=m.account AND d.chat=m.chat AND d.id=m.id) ORDER BY m.timestamp,m.id,m.sender LIMIT 1"))
+                .bind::<BigInt,_>(account).bind::<Text,_>(source).bind::<BigInt,_>(cursor.timestamp).bind::<Text,_>(&cursor.id).bind::<Text,_>(&cursor.sender)
+                .load::<MessageRow>(conn).map_err(db_error)?);
+            } Ok(rows)
         }).await?;
-        row.map(crate::search::decode)
-            .transpose()
-            .map(|m| m.map(|m| identities.message(m)))
+        let next = rows
+            .into_iter()
+            .map(crate::search::decode)
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .min_by(|a, b| (a.timestamp, &a.id, &a.sender).cmp(&(b.timestamp, &b.id, &b.sender)));
+        Ok(next.map(|m| identities.message(m)))
     }
 
     /// Initial status sync arrives outside the regular conversations. Import
