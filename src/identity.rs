@@ -11,6 +11,7 @@ use diesel::{
     sql_types::{BigInt, Text},
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -70,17 +71,23 @@ pub(crate) struct MessageSource {
     pub sender: String,
 }
 
-fn normalize(jid: &str) -> String {
-    if jid == "self" {
+fn normalize(jid: &str) -> Cow<'_, str> {
+    // Most addresses are a bare number at one of these, which parsing keeps.
+    let plain = jid.split_once('@').is_some_and(|(user, server)| {
+        !user.is_empty()
+            && user.bytes().all(|b| b.is_ascii_digit())
+            && matches!(server, "lid" | "s.whatsapp.net" | "g.us")
+    });
+    if plain || jid == "self" {
         return jid.into();
     }
     jid.parse::<whatsapp_rust::Jid>()
-        .map(|j| j.to_non_ad().to_string())
+        .map(|j| j.to_non_ad().to_string().into())
         .unwrap_or_else(|_| jid.into())
 }
 fn address(value: &str, server: &str) -> Option<String> {
     let jid = if value.contains('@') {
-        normalize(value)
+        normalize(value).into_owned()
     } else {
         format!("{value}@{server}")
     };
@@ -97,7 +104,10 @@ impl Identities {
     }
     pub(crate) fn canonical(&self, jid: &str) -> String {
         let jid = normalize(jid);
-        self.canonical.get(&jid).cloned().unwrap_or(jid)
+        self.canonical
+            .get(jid.as_ref())
+            .cloned()
+            .unwrap_or_else(|| jid.into_owned())
     }
     pub(crate) fn aliases(&self, jid: &str) -> Vec<String> {
         let canonical = self.canonical(jid);
