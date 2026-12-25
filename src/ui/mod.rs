@@ -1522,8 +1522,11 @@ async fn worker(
                         } else {
                             // Keep active calls, typing expiry and startup on the
                             // original cadence, even between revision changes.
-                            local_snapshot = (snapshot.connection.phase == Phase::Connected
-                                && !snapshot.connection.initial_sync
+                            let connection = &snapshot.connection;
+                            local_snapshot = ((connection.phase == Phase::Connected
+                                // Offline with a restored session. Pairing and errors keep polling.
+                                || (connection.phase == Phase::Reconnecting && connection.has_session))
+                                && !connection.initial_sync
                                 && snapshot.live_call.as_ref().is_none_or(|call| call.ended())
                                 && snapshot.presence.as_ref().is_none_or(|p| p.activity.is_empty()))
                                 .then_some((snapshot.revision, started));
