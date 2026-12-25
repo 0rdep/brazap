@@ -64,8 +64,6 @@ static VOICE_STATUS: std::sync::Mutex<Option<video::Status>> = std::sync::Mutex:
 const SNAPSHOT_LOAD_ERROR: &str =
     "The local service is taking too long to load your conversations. Try again.";
 const SSH_LOAD_ERROR: &str = "Cannot reach the Brazap server. Check the connection and try again.";
-/// A healthy first sync replaces the saved list before the offline notice shows.
-const RESTORE_GRACE: Duration = Duration::from_secs(3);
 
 pub(crate) fn memory_report() -> Value {
     use std::sync::atomic::Ordering::Relaxed;
@@ -375,8 +373,6 @@ pub(super) struct State {
     busy: bool,
     queued: HashMap<String, bool>,
     offline: bool,
-    /// When the saved list opened, until the first sync settles or is clearly late.
-    restoring: Option<Instant>,
     authenticated: bool,
     focused: bool,
     /// The modifiers held down now, refreshed by `App::on_modifiers` wherever focus is and
@@ -607,7 +603,6 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         busy: false,
         queued: Default::default(),
         offline: false,
-        restoring: None,
         authenticated: false,
         focused: false,
         held_mods: rune::Mods::default(),
@@ -891,15 +886,9 @@ async fn worker(
     } else if config.connect.is_some()
         && let Some(q) = queue.as_mut()
     {
-        // The first sync replaces this list. Until then everything stays as when offline.
-        match tokio::task::block_in_place(|| q.cached(None)) {
-            Ok(Some(snapshot)) => {
-                emit(&events, &wake, Event::Snapshot(snapshot, Instant::now()));
-                if let Err(error) = q.report() {
-                    log::warn!("Offline queue: {error:#}");
-                }
-            }
-            Ok(None) => {}
+        // Never shown here: it only spares the first sync the rows that did not change.
+        match tokio::task::block_in_place(|| q.saved_chats()) {
+            Ok(chats) => remote.resume(chats),
             Err(error) => log::warn!("Could not read the saved chat list: {error:#}"),
         }
     }
@@ -1768,13 +1757,6 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
     MESSAGE_COUNT.store(state.timeline.len(), Relaxed);
     crate::diagnostics::IMAGE_TEXTURES.set(IMAGE_BYTES.load(Relaxed) as usize);
     let mut changed = updates::poll_server(state, tx);
-    if state
-        .restoring
-        .is_some_and(|at| at.elapsed() >= RESTORE_GRACE)
-    {
-        state.restoring = None;
-        changed = true;
-    }
     changed |= preferences::search::poll(state);
     while let Ok(event) = state.rx.try_recv() {
         match event {
@@ -1940,7 +1922,6 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
             }
             Event::SnapshotFailed(error) => {
                 state.linking = false;
-                state.restoring = None;
                 if state.authenticated
                     && error == SSH_LOAD_ERROR
                     && state.snapshot.delivery_scope.is_some()
@@ -2654,19 +2635,11 @@ fn receive_snapshot(
     {
         return false;
     }
-    // A saved list still queued when the server refused this device must not reopen.
-    if snapshot.offline && state.sync_id.is_some() {
-        return false;
-    }
     let mut recovered = state.startup_error.take().is_some();
     recovered |= state.offline != snapshot.offline;
     state.offline = snapshot.offline;
     if !snapshot.offline {
-        state.restoring = None;
         recovered |= updates::confirm_server(state, &snapshot, tx);
-    } else if !state.authenticated {
-        state.restoring = Some(Instant::now());
-        tx.wake_after(RESTORE_GRACE);
     }
     if state.snapshot.delivery_scope.is_some()
         && state.snapshot.delivery_scope != snapshot.delivery_scope
@@ -2842,12 +2815,7 @@ fn receive_snapshot(
         // catch-up settled successfully. A waiter that timed out, lost its
         // connection, or failed to ingest history never increments it.
         let completed = snapshot.connection.sync_completed;
-        // The saved list has no count, so the first sync must not look like a new catch-up.
-        let previous_completed = if snapshot.offline {
-            None
-        } else {
-            state.sync_completed.replace(completed)
-        };
+        let previous_completed = state.sync_completed.replace(completed);
         if was_authenticated
             && state.authenticated
             && snapshot.connection.phase == crate::model::Phase::Connected

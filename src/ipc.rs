@@ -286,6 +286,14 @@ impl Local {
 }
 
 impl Remote {
+    /// Chats kept by this desktop, so its first sync transfers only the ones that changed.
+    #[cfg(feature = "desktop")]
+    pub(crate) fn resume(&self, chats: Vec<Value>) {
+        if let Transport::Network(client) = &self.0 {
+            client.resume(chats);
+        }
+    }
+
     pub async fn snapshot(&self, chat: Option<&str>) -> Result<Snapshot> {
         Ok(serde_json::from_value(
             self.request("brazap/snapshot", json!({"chat":chat}))

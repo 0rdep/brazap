@@ -12,6 +12,8 @@ pub(crate) struct Client {
     slots: Semaphore,
     idle: Mutex<Vec<Channel>>,
     sync: Mutex<Option<Channel>>,
+    /// Chats the desktop saved, until the first sync uses them.
+    saved: std::sync::Mutex<Vec<Value>>,
 }
 
 struct Channel {
@@ -24,7 +26,7 @@ struct Channel {
 
 impl Client {
     pub(crate) async fn call_channel(&self) -> Result<tokio::io::DuplexStream> {
-        let mut channel = self.connect(false).await?;
+        let mut channel = self.connect(false, &mut None).await?;
         write_message(
             &mut channel.output,
             &json!({"method":"brazap/direct-call/1"}),
@@ -52,10 +54,18 @@ impl Client {
             slots: Semaphore::new(5),
             idle: Mutex::default(),
             sync: Mutex::default(),
+            saved: Default::default(),
         })
     }
 
-    async fn connect(&self, sync: bool) -> Result<Channel> {
+    pub(crate) fn resume(&self, chats: Vec<Value>) {
+        if let Ok(mut saved) = self.saved.lock() {
+            *saved = chats;
+        }
+    }
+
+    /// A new WSS link carries `first` with the credentials and takes it.
+    async fn connect(&self, sync: bool, first: &mut Option<Vec<u8>>) -> Result<Channel> {
         while let Some(mut channel) = if sync {
             self.sync.lock().await.take()
         } else {
@@ -79,7 +89,11 @@ impl Client {
             }
         }
         let mut channel = if let Some(key) = &self.key {
-            let stream = crate::ipc::socket::connect(&self.host, self.demo, key, None).await?;
+            let stream = if let Some(request) = first.take() {
+                crate::ipc::socket::connect_with(&self.host, self.demo, key, &request).await?
+            } else {
+                crate::ipc::socket::connect(&self.host, self.demo, key, None).await?
+            };
             let (input, output) = tokio::io::split(stream);
             Channel {
                 last_used: std::time::Instant::now(),
@@ -162,8 +176,35 @@ impl Client {
         } else {
             Some(self.slots.acquire().await?)
         };
-        let mut channel =
-            tokio::time::timeout(Duration::from_secs(12), self.connect(sync)).await??;
+        // Only the first sync tries this. Any later attempt is a plain, full one.
+        let saved = match self.saved.lock() {
+            Ok(mut saved) if sync => std::mem::take(&mut *saved),
+            _ => Vec::new(),
+        };
+        let mut first = None;
+        if !saved.is_empty() {
+            header["params"]["known"] = json!(delta::known(&saved));
+            let mut bytes = serde_json::to_vec(&header)?;
+            bytes.push(b'\n');
+            first = Some(bytes);
+        }
+        let mut resumed = first.is_some();
+        let mut channel = tokio::time::timeout(Duration::from_secs(12), async {
+            match self.connect(sync, &mut first).await {
+                Err(error) if error.is::<crate::ipc::socket::NoVerdict>() => {
+                    resumed = false;
+                    self.connect(sync, &mut None).await
+                }
+                result => result,
+            }
+        })
+        .await??;
+        let sent = resumed && first.is_none();
+        if resumed {
+            channel.baseline = json!({"chats":saved});
+        } else if sync && let Some(params) = header["params"].as_object_mut() {
+            params.remove("known");
+        }
         let exchange = async {
             if let Some(path) = &path
                 && direction == Transfer::Upload
@@ -179,7 +220,7 @@ impl Client {
                 header["length"] = json!(metadata.len());
                 write_message(&mut channel.output, &header).await?;
                 copy_exact(&mut file, &mut channel.output, metadata.len()).await?;
-            } else {
+            } else if !sent {
                 write_message(&mut channel.output, &header).await?;
             }
             let mut reply = read_message(&mut channel.input)

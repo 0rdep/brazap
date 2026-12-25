@@ -174,6 +174,18 @@ impl Queue {
         Ok(Some(s))
     }
 
+    /// The rows of the saved list, without opening it: the server decides what is shown.
+    pub fn saved_chats(&mut self) -> Result<Vec<Value>> {
+        let Some(row) = diesel::sql_query("SELECT data FROM cache WHERE chat=''")
+            .get_result::<Body>(&mut self.db)
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut saved: Value = serde_json::from_str(&row.data)?;
+        Ok(serde_json::from_value(saved["chats"].take())?)
+    }
+
     pub fn observe(&mut self, s: &Snapshot) -> Result<()> {
         self.online = true;
         self.connected = s.connection.phase == Phase::Connected;

@@ -577,9 +577,6 @@ fn list_pane(s: &State, reduced_motion: bool, layer: &mut Vec<El>) -> El {
 
 /// A single line for reconnection or account-wide catch-up.
 fn connection_status(s: &State) -> Option<El> {
-    if s.restoring.is_some() {
-        return None;
-    }
     let connection = &s.snapshot.connection;
     let offline = connection.sync_offline.as_ref();
     let history = connection.sync_progress.filter(|_| connection.sync_history);
