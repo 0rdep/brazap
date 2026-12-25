@@ -1235,7 +1235,7 @@ pub async fn handle(
             Err(error) => Err(error),
         },
         "brazap/updates" => service
-            .check_updates(params["download"].as_bool().unwrap_or(false))
+            .check_updates(params["download"].as_bool().unwrap_or(false), false)
             .await
             .map(|v| json!(v.for_desktop(service.config.server))),
         "brazap/logout" => service
