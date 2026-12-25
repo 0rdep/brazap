@@ -65,12 +65,13 @@ Compare the Build step, cache restore/save durations and total elapsed time
 between runs. The first run populates the cache and eviction can cause misses.
 
 GitHub evicts the least recently used caches above 10 GB per repository. After
-each dev build, `scripts/prune-dev-caches.py` deletes that platform's superseded
-dev caches so they do not push out the compiler cache that stable builds restore
-from `main`. List what it would delete with:
+each build on `dev` or `main`, `scripts/prune-caches.py` deletes that branch's
+superseded caches for the platform. Otherwise dev caches push out the compiler
+cache that stable builds restore from `main`. List what it would delete with:
 
 ```sh
-GH_REPO=0rdep/brazap RUNNER_IMAGE=ubuntu-24.04 python3 scripts/prune-dev-caches.py --dry-run
+GH_REPO=0rdep/brazap GITHUB_REF=refs/heads/dev RUNNER_IMAGE=ubuntu-24.04 \
+  python3 scripts/prune-caches.py --dry-run
 ```
 
 GitHub also cancels jobs that no runner accepts within 15 minutes, mostly on
