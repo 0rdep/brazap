@@ -629,6 +629,9 @@ impl Service {
             kind: kind.into(),
             ..Default::default()
         };
+        if self.media_retry_waits(&message).await {
+            return None;
+        }
         match self.download_media(&message, proto).await {
             Ok(bytes) => Some(bytes),
             Err(error) => {
