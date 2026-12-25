@@ -6,6 +6,7 @@ use diesel::{
     prelude::*,
     sql_types::{BigInt, Binary, Nullable, Text},
 };
+use image::GenericImageView;
 use serde::{Deserialize, Serialize};
 use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 
@@ -243,7 +244,7 @@ impl Service {
                 // embedded JPEG at all, so the uploaded image is the only picture available.
                 let uploaded = match link.and_then(LinkThumbnail::new) {
                     Some(thumbnail) => match self.link_thumbnail(&thumbnail).await {
-                        Ok(bytes) => resize(bytes, 480).await.ok(),
+                        Ok(bytes) => resize_preview(bytes, 480).await.ok(),
                         Err(LinkThumbnailError::Expired) => None,
                         Err(LinkThumbnailError::Unavailable) => {
                             // Offline or a passing failure: show what is embedded without
@@ -257,7 +258,7 @@ impl Service {
                 match uploaded {
                     Some(bytes) => Some(bytes),
                     None => match embedded {
-                        Some(bytes) => Some(resize(bytes, 480).await?),
+                        Some(bytes) => Some(resize_preview(bytes, 480).await?),
                         None if retry => return Ok(None),
                         None => None,
                     },
@@ -282,7 +283,7 @@ impl Service {
                 })
                 .await?;
                 match bytes {
-                    Ok(bytes) => Some(resize(bytes, 240).await?),
+                    Ok(bytes) => Some(resize_preview(bytes, 240).await?),
                     Err(error) => {
                         // Offline or a passing failure: ask again next time the profile opens.
                         log::debug!("Catalog picture unavailable: {error:#}");
@@ -482,7 +483,7 @@ impl Service {
                 // Never feed the cached movie bytes into the image decoder.
                 if let Some(video) = base.video_message.as_option() {
                     match video.jpeg_thumbnail.as_ref().filter(|b| !b.is_empty()) {
-                        Some(bytes) => Some(resize(bytes.clone(), 360).await?),
+                        Some(bytes) => Some(resize_preview(bytes.clone(), 360).await?),
                         None => {
                             #[cfg(feature = "desktop")]
                             if let Some(bytes) = self
@@ -506,7 +507,7 @@ impl Service {
                     Some(if animated_webp(&bytes) {
                         bytes
                     } else {
-                        resize(bytes, 360).await?
+                        resize_preview(bytes, 360).await?
                     })
                 } else {
                     let thumbnail = base
@@ -525,7 +526,7 @@ impl Service {
                         });
                     let mut thumbnail = thumbnail.filter(|b| !b.is_empty());
                     if !animated_sticker && let Some(bytes) = thumbnail.take() {
-                        Some(resize(bytes, 360).await?)
+                        Some(resize_preview(bytes, 360).await?)
                     } else if let Some(bytes) = self
                         .media_for_preview(chat, sender, id, proto.clone(), &base)
                         .await
@@ -533,11 +534,11 @@ impl Service {
                         Some(if animated_webp(&bytes) {
                             bytes
                         } else {
-                            resize(bytes, 360).await?
+                            resize_preview(bytes, 360).await?
                         })
                     } else if let Some(bytes) = thumbnail {
                         retry = true;
-                        Some(resize(bytes, 360).await?)
+                        Some(resize_preview(bytes, 360).await?)
                     } else {
                         return Ok(None);
                     }
@@ -582,6 +583,11 @@ impl Service {
         };
         let mime = if data.as_deref().is_some_and(animated_webp) {
             "image/webp"
+        } else if data
+            .as_deref()
+            .is_some_and(|b| b.starts_with(b"\xff\xd8\xff"))
+        {
+            "image/jpeg"
         } else {
             "image/png"
         };
@@ -721,6 +727,15 @@ pub(crate) fn animated_webp(bytes: &[u8]) -> bool {
 }
 
 async fn resize(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>> {
+    resize_as(bytes, side, false).await
+}
+
+/// Like `resize`, but as JPEG when nothing is transparent: photos are far smaller than as PNG.
+async fn resize_preview(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>> {
+    resize_as(bytes, side, true).await
+}
+
+async fn resize_as(bytes: Vec<u8>, side: u32, jpeg: bool) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         procwatch::alloc::tag_thread("image transforms");
         ensure!(
@@ -738,7 +753,13 @@ async fn resize(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>> {
             .context("Unsupported image format")?
             .thumbnail(side, side);
         let mut output = Cursor::new(Vec::new());
-        image.write_to(&mut output, image::ImageFormat::Png)?;
+        // Many opaque images still carry an alpha channel, so look at the pixels.
+        if jpeg && image.pixels().all(|(_, _, pixel)| pixel.0[3] == u8::MAX) {
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 85);
+            image.to_rgb8().write_with_encoder(encoder)?;
+        } else {
+            image.write_to(&mut output, image::ImageFormat::Png)?;
+        }
         Ok(output.into_inner())
     })
     .await?
