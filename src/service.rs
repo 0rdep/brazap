@@ -137,6 +137,7 @@ pub struct Service {
     pub(crate) presence: std::sync::Mutex<crate::presence::Watch>,
     media_jobs: std::sync::Mutex<std::collections::HashSet<String>>,
     media_retry: crate::media_retry::MediaRetry,
+    media_locks: crate::media_locks::MediaLocks,
     /// Groups whose name was looked up this session, so each is asked for once.
     group_names: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The region of the account's own number, once known.
@@ -253,6 +254,7 @@ impl Service {
             presence: Default::default(),
             media_jobs: std::sync::Mutex::new(std::collections::HashSet::new()),
             media_retry: Default::default(),
+            media_locks: Default::default(),
             group_names: std::sync::Mutex::new(std::collections::HashSet::new()),
             region: std::sync::Mutex::new(None),
             transcriber: Default::default(),
@@ -2486,22 +2488,55 @@ impl Service {
             message.kind != "view_once" && !proto.is_view_once(),
             crate::content::VIEW_ONCE_LOCKED
         );
-        if let Some(bytes) = self
+        if let Some(bytes) = self.stored_media(message).await? {
+            return Ok(bytes);
+        }
+        let base = crate::content::media_message(&proto);
+        // Documents are saved where the user chooses, never kept.
+        if base.document_message.is_set() {
+            return self.fetch_media(message, &base).await;
+        }
+        let key = match self
             .archive
+            .message_source(&message.chat, &message.sender, &message.id)
+            .await
+        {
+            Ok(source) => (source.chat, source.sender, message.id.clone()),
+            Err(_) => (
+                message.chat.clone(),
+                message.sender.clone(),
+                message.id.clone(),
+            ),
+        };
+        let stored = async {
+            // The chat may have been locked while this waited.
+            self.archive.allow_chat(&message.chat).await?;
+            self.stored_media(message).await
+        };
+        let fetch = async {
+            let bytes = self.fetch_media(message, &base).await?;
+            self.archive.put_media(message, bytes.clone()).await?;
+            self.changed();
+            Ok(bytes)
+        };
+        self.media_locks.run(key, stored, fetch).await
+    }
+
+    async fn stored_media(&self, message: &Message) -> Result<Option<Vec<u8>>> {
+        self.archive
             .media(
                 message.chat.clone(),
                 message.sender.clone(),
                 message.id.clone(),
             )
-            .await?
-        {
-            return Ok(bytes);
-        }
+            .await
+    }
+
+    async fn fetch_media(&self, message: &Message, base: &wa::Message) -> Result<Vec<u8>> {
         let epoch = self.connection_epoch.load(Ordering::Acquire);
         let client = self.connected().await?;
-        let base = crate::content::media_message(&proto);
-        let downloadable = crate::content::downloadable(&base)
-            .context("Message has no downloadable attachment")?;
+        let downloadable =
+            crate::content::downloadable(base).context("Message has no downloadable attachment")?;
         let bytes = match crate::media_recovery::download(&client, message, downloadable).await {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -2522,12 +2557,6 @@ impl Service {
         if let Some(key) = self.media_retry_key(message).await {
             self.media_retry.recovered(&key);
         }
-        // Documents are saved where the user chooses, never kept.
-        if base.document_message.is_set() {
-            return Ok(bytes);
-        }
-        self.archive.put_media(message, bytes.clone()).await?;
-        self.changed();
         Ok(bytes)
     }
 
