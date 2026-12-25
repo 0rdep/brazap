@@ -1,8 +1,11 @@
+use crate::media_retry::RecoveryError;
 use crate::model::Message;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::path::Path;
 use whatsapp_rust::download::{ClientDownloadError, DownloadLimits, Downloadable, MediaType};
-use whatsapp_rust::{Client, MediaRetryResult, MediaReuploadRequest, MessageRef};
+use whatsapp_rust::{
+    Client, MediaRetryResult, MediaReuploadError, MediaReuploadRequest, MessageRef,
+};
 
 // Preserve the original encryption key and integrity hashes. Only the expired
 // CDN reference changes; retained message protobufs remain untouched.
@@ -151,17 +154,17 @@ async fn renew(client: &Client, message: &Message, media: &dyn Downloadable) -> 
         .await;
     match result {
         Ok(MediaRetryResult::Success { direct_path }) => Ok(direct_path),
-        Ok(MediaRetryResult::NotFound) => bail!(
-            "WhatsApp could not restore this attachment. It may no longer be available on your phone."
-        ),
-        Ok(_) => {
-            bail!("WhatsApp could not restore this attachment. Try again with your phone online.")
-        }
+        Ok(MediaRetryResult::NotFound) => Err(RecoveryError::NotFound.into()),
+        Ok(_) => Err(RecoveryError::Failed.into()),
         Err(error) => {
             log::debug!("Attachment renewal failed: {error:?}");
-            bail!(
-                "Could not renew this attachment's download link. Keep WhatsApp online on your phone and try again."
-            );
+            Err(match error {
+                MediaReuploadError::Timeout { .. } | MediaReuploadError::Rejected { .. } => {
+                    RecoveryError::Unanswered
+                }
+                _ => RecoveryError::Interrupted,
+            }
+            .into())
         }
     }
 }

@@ -21,7 +21,9 @@ fn row_key(row: &Value) -> Option<(&str, &str)> {
 
 // Keep unchanged top-level fields. For chat/message lists refer to rows by
 // their old position, including moves (a new message bumps a chat to the top).
-fn patch(old: &Value, new: &Value) -> Value {
+// Clients that ask for runs get consecutive positions as `[start, length]`.
+// Rows are objects, so neither form can be mistaken for one.
+fn patch(old: &Value, new: &Value, runs: bool) -> Value {
     let mut fields = json!({});
     let mut lists = json!({});
     for (key, value) in new.as_object().expect("snapshot object") {
@@ -38,7 +40,9 @@ fn patch(old: &Value, new: &Value) -> Value {
                     indices.insert(id, i);
                 }
             }
-            let rows = after
+            // Runs refer to each old row once: `apply` moves them out of the baseline.
+            let mut used = vec![false; before.len()];
+            let rows: Vec<_> = after
                 .iter()
                 .enumerate()
                 .map(|(i, row)| {
@@ -46,14 +50,23 @@ fn patch(old: &Value, new: &Value) -> Value {
                         .and_then(|id| indices.get(&id))
                         .copied()
                         .unwrap_or(i);
-                    if before.get(index) == Some(row) {
-                        json!(index)
+                    if before.get(index) == Some(row)
+                        && !(runs && std::mem::replace(&mut used[index], true))
+                    {
+                        Ok(index)
                     } else {
-                        row.clone()
+                        Err(row)
                     }
                 })
                 .collect();
-            lists[key] = Value::Array(rows);
+            lists[key] = rows
+                .chunk_by(|a, b| runs && matches!((a, b), (Ok(a), Ok(b)) if a + 1 == *b))
+                .map(|run| match run[0] {
+                    Err(row) => row.clone(),
+                    Ok(index) if run.len() == 1 => json!(index),
+                    Ok(start) => json!([start, run.len()]),
+                })
+                .collect();
         } else {
             fields[key] = value.clone();
         }
@@ -82,18 +95,29 @@ pub(super) fn apply(old: &mut Value, mut patch: Value) -> Result<()> {
     fields.append(patch["fields"].as_object_mut().context("Invalid fields")?);
     for (key, rows) in patch["lists"].as_object_mut().context("Invalid lists")? {
         let before = fields
-            .get(key)
-            .and_then(Value::as_array)
+            .get_mut(key)
+            .and_then(Value::as_array_mut)
             .context("Missing baseline list")?;
+        let mut after = Vec::new();
         for row in rows.as_array_mut().context("Invalid rows")? {
             if let Some(i) = row.as_u64() {
-                *row = before
-                    .get(usize::try_from(i)?)
-                    .context("Invalid row index")?
-                    .clone();
+                // Older servers may repeat a position, so keep the old row.
+                let row = before.get(usize::try_from(i)?);
+                let row = row.filter(|row| row.is_object());
+                after.push(row.context("Invalid row index")?.clone());
+            } else if row.is_array() {
+                // Moving rows out bounds every run, and their total, by the baseline.
+                let (start, length): (usize, usize) = serde_json::from_value(row.take())?;
+                let end = start.checked_add(length).context("Invalid row run")?;
+                for row in before.get_mut(start..end).context("Invalid row run")? {
+                    ensure!(row.is_object(), "Repeated row run");
+                    after.push(row.take());
+                }
+            } else {
+                after.push(row.take());
             }
         }
-        fields.insert(key.clone(), rows.take());
+        fields.insert(key.clone(), Value::Array(after));
     }
     Ok(())
 }
@@ -120,13 +144,14 @@ impl Baseline {
         &mut self,
         output: &mut (impl AsyncWrite + Unpin),
         chat: Value,
+        runs: bool,
         mut result: Value,
     ) -> Result<()> {
         let next = result["snapshot"].take();
         if next.is_null() {
             return send_result(output, &result, true).await;
         }
-        result["snapshot"] = patch(&self.snapshot, &next);
+        result["snapshot"] = patch(&self.snapshot, &next, runs);
         self.snapshot = next;
         self.chat = chat;
         self.refreshed = Some(std::time::Instant::now());

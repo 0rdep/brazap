@@ -166,6 +166,10 @@ impl Client {
         };
         let mut header = json!({"method":method,"params":params,"zlib":true});
         let sync = method == "brazap/sync";
+        if sync {
+            // Older servers ignore this and send one position per row.
+            header["params"]["runs"] = json!(true);
+        }
         let _slot = if sync {
             None
         } else {
