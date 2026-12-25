@@ -1,6 +1,6 @@
 use crate::{
     model::{Chat, Message, MessageCursor, SearchHit, SearchResults},
-    storage::{Archive, MESSAGE_SELECT, MessageRow, db_error, display_identity},
+    storage::{Archive, CountRow, MESSAGE_SELECT, MessageRow, db_error, display_identity},
 };
 use anyhow::Result;
 use diesel::{
@@ -172,29 +172,47 @@ impl Archive {
         let phrase = format!("\"{}\"", query.replace('"', "\"\""));
         let scoped = chat.is_some();
         let rows: Vec<MessageRow> = self.sql().read(move |conn| {
-            // Stop probing the account-wide trigram index after one page.
-            // For sparse hits, force FTS first: otherwise SQLite can scan the
-            // entire account in timestamp order even on a miss.
-            const CANDIDATES: usize = 401;
+            const CANDIDATES: i64 = 401;
+            // Text index hits worth sorting; more would make a common word slower.
+            const MAX_HITS: i64 = 20_000;
+            // Either read every hit from the text index and sort them, or walk the
+            // messages newest first until a page fills. The walk reads about
+            // CANDIDATES/hits of all messages, or every one when hits are rare or
+            // in other chats, and one hit costs about two steps of the walk.
             let sparse = if indexed {
-                #[derive(QueryableByName)]
-                struct Plan {
-                    #[diesel(sql_type = diesel::sql_types::Bool)]
-                    sparse: bool,
-                }
-                diesel::sql_query(format!(
-                    "SELECT NOT EXISTS (SELECT 1 FROM brazap_message_fts
-                     WHERE brazap_message_fts MATCH ? LIMIT 1 OFFSET {}) AS sparse",
-                    CANDIDATES - 1
+                let hits = diesel::sql_query(format!(
+                    "SELECT count(*) AS count FROM (SELECT 1 FROM brazap_message_fts
+                     WHERE brazap_message_fts MATCH ? LIMIT {})",
+                    MAX_HITS + 1
                 ))
                 .bind::<Text, _>(&phrase)
-                .get_result::<Plan>(conn)
-                .map_err(db_error)?.sparse
+                .get_result::<CountRow>(conn)
+                .map_err(db_error)?
+                .count;
+                let worth = hits.max(hits * hits * 2 / CANDIDATES);
+                hits <= MAX_HITS && worth <= if scoped {
+                    diesel::sql_query(
+                        "SELECT count(*) AS count FROM (SELECT 1 FROM json_each(?) alias
+                         CROSS JOIN brazap_messages m INDEXED BY brazap_messages_timeline
+                         WHERE m.account=? AND m.chat=alias.value LIMIT ?)",
+                    )
+                    .bind::<Text, _>(&allowed)
+                    .bind::<BigInt, _>(account)
+                    .bind::<BigInt, _>(worth)
+                    .get_result::<CountRow>(conn)
+                } else {
+                    // The newest rowid is close enough, and does not count a large table.
+                    diesel::sql_query(
+                        "SELECT COALESCE(MAX(rowid),0) AS count FROM brazap_message_search",
+                    )
+                    .get_result::<CountRow>(conn)
+                }
+                .map_err(db_error)?
+                .count
             } else {
                 false
             };
-            // For common terms in one chat, stop as soon as its page fills.
-            // Leave the planner free to use timestamp order for global hits.
+            // In one chat, stop as soon as its page fills.
             let timeline = scoped && !sparse;
             let (from, predicate) = if sparse {
                 ("brazap_message_fts CROSS JOIN brazap_message_search s ON s.rowid=brazap_message_fts.rowid
@@ -204,10 +222,6 @@ impl Archive {
                 ("brazap_messages candidate INDEXED BY brazap_messages_timeline CROSS JOIN brazap_message_search s
                   ON candidate.account=s.account AND candidate.chat=s.chat
                       AND candidate.sender=s.sender AND candidate.id=s.id", "?1 != ''")
-            } else if indexed {
-                ("brazap_message_fts JOIN brazap_message_search s ON s.rowid=brazap_message_fts.rowid
-                  JOIN brazap_messages candidate ON candidate.account=s.account AND candidate.chat=s.chat
-                      AND candidate.sender=s.sender AND candidate.id=s.id", "brazap_message_fts MATCH ?1")
             } else {
                 ("brazap_messages candidate INDEXED BY brazap_messages_search_order JOIN brazap_message_search s
                   ON candidate.account=s.account AND candidate.chat=s.chat
@@ -215,6 +229,9 @@ impl Archive {
             };
             let scope = if timeline {
                 "candidate.chat=alias.value"
+            } else if sparse {
+                // Skip hits in other chats before looking up their messages.
+                "s.chat IN (SELECT value FROM json_each(?3))"
             } else {
                 "candidate.chat IN (SELECT value FROM json_each(?3))"
             };
