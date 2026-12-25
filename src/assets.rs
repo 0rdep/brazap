@@ -1,4 +1,8 @@
-use std::{io::Cursor, time::Duration};
+use std::{
+    io::Cursor,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -6,6 +10,7 @@ use diesel::{
     prelude::*,
     sql_types::{BigInt, Binary, Nullable, Text},
 };
+use image::GenericImageView;
 use serde::{Deserialize, Serialize};
 use whatsapp_rust::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 
@@ -117,8 +122,9 @@ impl Archive {
     ) -> Result<()> {
         let account = self.account as i64;
         let time = now();
+        // updated_at is the photo version desktops key avatars by, so it rises only with new content.
         self.sql().run(move |conn| {
-            diesel::sql_query("INSERT INTO brazap_assets(account,key,mime,data,updated_at,expires_at) VALUES(?,?,?,?,?,?) ON CONFLICT(account,key) DO UPDATE SET mime=excluded.mime,data=excluded.data,updated_at=MAX(brazap_assets.updated_at+1,excluded.updated_at),expires_at=excluded.expires_at")
+            diesel::sql_query("INSERT INTO brazap_assets(account,key,mime,data,updated_at,expires_at) VALUES(?,?,?,?,?,?) ON CONFLICT(account,key) DO UPDATE SET mime=excluded.mime,data=excluded.data,updated_at=CASE WHEN brazap_assets.data IS excluded.data AND brazap_assets.mime=excluded.mime THEN brazap_assets.updated_at ELSE MAX(brazap_assets.updated_at+1,excluded.updated_at) END,expires_at=excluded.expires_at")
                 .bind::<BigInt,_>(account).bind::<Text,_>(key).bind::<Text,_>(mime).bind::<Nullable<Binary>,_>(data)
                 .bind::<BigInt,_>(time).bind::<BigInt,_>(time.saturating_add(ttl)).execute(conn)
                 .map_err(|e|whatsapp_rust::store::error::StoreError::Database(Box::new(e)))?;
@@ -142,7 +148,81 @@ impl Archive {
 }
 
 impl Service {
-    pub async fn asset(&self, request: AssetRequest) -> Result<Option<Asset>> {
+    pub async fn asset(self: &Arc<Self>, request: AssetRequest) -> Result<Option<Asset>> {
+        if let AssetRequest::Avatar { jid, .. } = &request {
+            self.archive.allow_chat(jid).await?;
+            // An expired photo shows at once and is replaced when its refresh ends. An
+            // invalidated one (expires_at=0) is known to be old, so it waits below.
+            if let Some(cache) = self.archive.cached_asset(request.key()).await?
+                && cache.expires_at > 0
+                && let Some(bytes) = cache.data
+            {
+                if cache.expires_at <= now() && self.connected().await.is_ok() {
+                    let service = self.clone();
+                    tokio::spawn(async move { service.refresh_avatar(request).await });
+                }
+                return Ok(Some(Asset {
+                    mime: cache.mime,
+                    data: STANDARD.encode(bytes),
+                }));
+            }
+        }
+        self.load_asset(request).await
+    }
+
+    /// Replaces an expired avatar and waits for it, once per photo at a time.
+    /// Announces a replaced photo, and returns whether it found a first one instead.
+    async fn refresh_avatar(self: &Arc<Self>, request: AssetRequest) -> bool {
+        let key = request.key();
+        if !self
+            .avatar_refreshes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key.clone())
+        {
+            return false;
+        }
+        let result = async {
+            let _permit = self.avatar_slots.acquire().await?;
+            let previous = self.archive.cached_asset(key.clone()).await?;
+            let current = self.load_asset(request).await?;
+            // Desktops may hold the old photo under the version they know, so they need
+            // the new version to ask again.
+            let Some(previous) = previous.and_then(|c| c.data) else {
+                return Ok(current.is_some());
+            };
+            if current.is_none_or(|asset| asset.data != STANDARD.encode(previous)) {
+                self.avatars_changed();
+            }
+            anyhow::Ok(false)
+        }
+        .await;
+        self.avatar_refreshes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+        result.unwrap_or_else(|error| {
+            log::debug!("Avatar refresh: {error:#}");
+            false
+        })
+    }
+
+    /// Announces refreshed avatars at most once every two seconds, as each
+    /// announcement makes every desktop read a new snapshot.
+    fn avatars_changed(self: &Arc<Self>) {
+        if self.avatar_notice.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let service = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            service.avatar_notice.store(false, Ordering::Release);
+            service.changed();
+        });
+    }
+
+    /// Reads a cached asset, or fetches and stores it when it is missing or expired.
+    async fn load_asset(&self, request: AssetRequest) -> Result<Option<Asset>> {
         if let AssetRequest::Sticker { hash } = &request {
             self.archive.allow_sticker(hash).await?;
         }
@@ -242,7 +322,7 @@ impl Service {
                 // embedded JPEG at all, so the uploaded image is the only picture available.
                 let uploaded = match link.and_then(LinkThumbnail::new) {
                     Some(thumbnail) => match self.link_thumbnail(&thumbnail).await {
-                        Ok(bytes) => resize(bytes, 480).await.ok(),
+                        Ok(bytes) => resize_preview(bytes, 480).await.ok(),
                         Err(LinkThumbnailError::Expired) => None,
                         Err(LinkThumbnailError::Unavailable) => {
                             // Offline or a passing failure: show what is embedded without
@@ -256,7 +336,7 @@ impl Service {
                 match uploaded {
                     Some(bytes) => Some(bytes),
                     None => match embedded {
-                        Some(bytes) => Some(resize(bytes, 480).await?),
+                        Some(bytes) => Some(resize_preview(bytes, 480).await?),
                         None if retry => return Ok(None),
                         None => None,
                     },
@@ -281,7 +361,7 @@ impl Service {
                 })
                 .await?;
                 match bytes {
-                    Ok(bytes) => Some(resize(bytes, 240).await?),
+                    Ok(bytes) => Some(resize_preview(bytes, 240).await?),
                     Err(error) => {
                         // Offline or a passing failure: ask again next time the profile opens.
                         log::debug!("Catalog picture unavailable: {error:#}");
@@ -481,7 +561,7 @@ impl Service {
                 // Never feed the cached movie bytes into the image decoder.
                 if let Some(video) = base.video_message.as_option() {
                     match video.jpeg_thumbnail.as_ref().filter(|b| !b.is_empty()) {
-                        Some(bytes) => Some(resize(bytes.clone(), 360).await?),
+                        Some(bytes) => Some(resize_preview(bytes.clone(), 360).await?),
                         None => {
                             #[cfg(feature = "desktop")]
                             if let Some(bytes) = self
@@ -505,7 +585,7 @@ impl Service {
                     Some(if animated_webp(&bytes) {
                         bytes
                     } else {
-                        resize(bytes, 360).await?
+                        resize_preview(bytes, 360).await?
                     })
                 } else {
                     let thumbnail = base
@@ -524,7 +604,7 @@ impl Service {
                         });
                     let mut thumbnail = thumbnail.filter(|b| !b.is_empty());
                     if !animated_sticker && let Some(bytes) = thumbnail.take() {
-                        Some(resize(bytes, 360).await?)
+                        Some(resize_preview(bytes, 360).await?)
                     } else if let Some(bytes) = self
                         .media_for_preview(chat, sender, id, proto.clone(), &base)
                         .await
@@ -532,11 +612,11 @@ impl Service {
                         Some(if animated_webp(&bytes) {
                             bytes
                         } else {
-                            resize(bytes, 360).await?
+                            resize_preview(bytes, 360).await?
                         })
                     } else if let Some(bytes) = thumbnail {
                         retry = true;
-                        Some(resize(bytes, 360).await?)
+                        Some(resize_preview(bytes, 360).await?)
                     } else {
                         return Ok(None);
                     }
@@ -581,6 +661,11 @@ impl Service {
         };
         let mime = if data.as_deref().is_some_and(animated_webp) {
             "image/webp"
+        } else if data
+            .as_deref()
+            .is_some_and(|b| b.starts_with(b"\xff\xd8\xff"))
+        {
+            "image/jpeg"
         } else {
             "image/png"
         };
@@ -628,6 +713,9 @@ impl Service {
             kind: kind.into(),
             ..Default::default()
         };
+        if self.media_retry_waits(&message).await {
+            return None;
+        }
         match self.download_media(&message, proto).await {
             Ok(bytes) => Some(bytes),
             Err(error) => {
@@ -720,6 +808,15 @@ pub(crate) fn animated_webp(bytes: &[u8]) -> bool {
 }
 
 async fn resize(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>> {
+    resize_as(bytes, side, false).await
+}
+
+/// Like `resize`, but as JPEG when nothing is transparent: photos are far smaller than as PNG.
+async fn resize_preview(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>> {
+    resize_as(bytes, side, true).await
+}
+
+async fn resize_as(bytes: Vec<u8>, side: u32, jpeg: bool) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         procwatch::alloc::tag_thread("image transforms");
         ensure!(
@@ -737,7 +834,13 @@ async fn resize(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>> {
             .context("Unsupported image format")?
             .thumbnail(side, side);
         let mut output = Cursor::new(Vec::new());
-        image.write_to(&mut output, image::ImageFormat::Png)?;
+        // Many opaque images still carry an alpha channel, so look at the pixels.
+        if jpeg && image.pixels().all(|(_, _, pixel)| pixel.0[3] == u8::MAX) {
+            let encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 85);
+            image.to_rgb8().write_with_encoder(encoder)?;
+        } else {
+            image.write_to(&mut output, image::ImageFormat::Png)?;
+        }
         Ok(output.into_inner())
     })
     .await?
@@ -751,9 +854,11 @@ struct AvatarTarget {
     common_group: Option<String>,
 }
 impl Service {
-    /// Populate the durable small-avatar cache gradually; decoded UI images stay lazy.
+    /// Gradually looks up avatars that are missing or invalidated, and people whose "no
+    /// photo" entry expired. An expired photo waits for `asset` to show and refresh it.
+    /// Decoded UI images stay lazy.
     pub(crate) async fn warm_avatars(self: std::sync::Arc<Self>) -> Result<()> {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::atomic::AtomicBool;
         struct Guard<'a>(&'a AtomicBool);
         impl Drop for Guard<'_> {
             fn drop(&mut self) {
@@ -780,12 +885,13 @@ impl Service {
                     .map_err(crate::storage::db_error)
             })
             .await?;
+        let mut found = false;
         for target in targets {
             if self.connected().await.is_err() {
                 return Ok(());
             }
-            let _ = self
-                .asset(AssetRequest::Avatar {
+            found |= self
+                .refresh_avatar(AssetRequest::Avatar {
                     jid: target.jid,
                     common_group: target.common_group,
                 })
@@ -793,6 +899,9 @@ impl Service {
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
         WARMED.store(true, Ordering::Relaxed);
+        if found {
+            self.avatars_changed();
+        }
         Ok(())
     }
 }

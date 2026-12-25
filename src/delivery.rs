@@ -108,7 +108,7 @@ impl Service {
             return Ok(());
         };
         let rows=self.archive.sql().read(move|db|{
-            diesel::sql_query("SELECT state,body,attempts,due FROM brazap_delivery d WHERE scope=? AND body IS NOT NULL AND due<=? AND NOT EXISTS(SELECT 1 FROM brazap_delivery p WHERE p.scope=d.scope AND p.chat=d.chat AND p.body IS NOT NULL AND p.seq<d.seq) ORDER BY seq LIMIT 32")
+            diesel::sql_query("SELECT state,body,attempts,due FROM brazap_delivery d WHERE scope=? AND state IN ('queued','working') AND body IS NOT NULL AND due<=? AND NOT EXISTS(SELECT 1 FROM brazap_delivery p WHERE p.scope=d.scope AND p.chat=d.chat AND p.state IN ('queued','working') AND p.body IS NOT NULL AND p.seq<d.seq) ORDER BY seq LIMIT 32")
                 .bind::<Text,_>(scope).bind::<BigInt,_>(now()).load::<Row>(db).map_err(db_error)
         }).await?;
         for row in rows {

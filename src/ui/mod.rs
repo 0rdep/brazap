@@ -999,6 +999,7 @@ async fn worker(
     let mut snapshot_generation = 0u64;
     let mut snapshot_pending = false;
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
+    call_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut preview_call: Option<crate::calling::LiveCall> = None;
     let mut expiry_tick = tokio::time::interval(Duration::from_secs(1));
     expiry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1425,7 +1426,7 @@ async fn worker(
                         }
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let method=match action {"devices"|"device_decide"|"revoke"|"invite"=>"brazap/devices","get"=>"brazap/settings","save"=>"brazap/settings/save","patch"=>"brazap/settings/patch","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing",_=>"brazap/updates"};
+                            let method=match action {"devices"|"device_decide"|"revoke"|"invite"=>"brazap/devices","get"|"usage"=>"brazap/settings","save"=>"brazap/settings/save","patch"=>"brazap/settings/patch","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing",_=>"brazap/updates"};
                             let mut result=remote.request(method,args).await.map_err(|e|format!("{e:#}"));
                             if action=="privacy_set" && result.is_ok(){result=remote.request("brazap/privacy",json!({})).await.map_err(|e|format!("{e:#}"));}
                             if action!="typing" {emit(&events,&wake,Event::Preferences(action,result));}
@@ -1579,8 +1580,11 @@ async fn worker(
                         } else {
                             // Keep active calls, typing expiry and startup on the
                             // original cadence, even between revision changes.
-                            local_snapshot = (snapshot.connection.phase == Phase::Connected
-                                && !snapshot.connection.initial_sync
+                            let connection = &snapshot.connection;
+                            local_snapshot = ((connection.phase == Phase::Connected
+                                // Offline with a restored session. Pairing and errors keep polling.
+                                || (connection.phase == Phase::Reconnecting && connection.has_session))
+                                && !connection.initial_sync
                                 && snapshot.live_call.as_ref().is_none_or(|call| call.ended())
                                 && snapshot.presence.as_ref().is_none_or(|p| p.activity.is_empty()))
                                 .then_some((snapshot.revision, started));
@@ -2180,6 +2184,17 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                         }
                     }
                     Ok(None) => {
+                        // The photo was removed or hidden: stop showing the one loaded before.
+                        if let Some((jid, version)) =
+                            key.strip_prefix("avatar:").and_then(|k| k.rsplit_once(':'))
+                            && state
+                                .avatar_versions
+                                .get(jid)
+                                .is_some_and(|v| *v <= version.parse().unwrap_or(0))
+                        {
+                            state.avatars.remove(jid);
+                            state.avatar_versions.remove(jid);
+                        }
                         state
                             .image_failures
                             .insert(key, (crate::model::now(), None));
@@ -2914,6 +2929,7 @@ fn receive_snapshot(
         if refreshed {
             state.refresh_open_stickers();
         }
+        state.request_newer_avatars();
         state.request_chat_media();
         if initial_messages {
             // Message rows already lay out instantly. Keep the startup logo's
@@ -4002,7 +4018,7 @@ impl State {
             .is_some_and(|(jid, version)| {
                 self.avatar_versions
                     .get(jid)
-                    .is_some_and(|v| version.parse::<i64>().ok() == Some(*v))
+                    .is_some_and(|v| version.parse::<i64>().is_ok_and(|version| version <= *v))
             });
         if avatar_loaded
             || self.images.contains_key(&key)
@@ -4042,6 +4058,25 @@ impl State {
             sender_photo_version: version,
             ..Default::default()
         });
+    }
+
+    /// The chat list asks for photos only when its visible rows change, so a new
+    /// version of a photo already loaded is requested here.
+    fn request_newer_avatars(&mut self) {
+        let newer: Vec<_> = self
+            .snapshot
+            .chats
+            .iter()
+            .filter(|c| {
+                self.avatar_versions
+                    .get(&c.jid)
+                    .is_some_and(|v| c.photo_version > *v)
+            })
+            .map(|c| (c.jid.clone(), c.photo_version))
+            .collect();
+        for (jid, version) in newer {
+            self.request_avatar(&jid, version);
+        }
     }
 
     fn request_avatar(&mut self, jid: &str, version: i64) {

@@ -98,16 +98,24 @@ impl Request {
 impl Archive {
     pub(crate) async fn history_boundary(&self, chat: String) -> Result<Option<MessageCursor>> {
         let account = self.account as i64;
-        let chat = self.identities().await?.aliases_json(&chat);
-        let row:Option<Boundary>=self.sql().read(move|conn| {
-            diesel::sql_query("SELECT timestamp,id,sender FROM brazap_messages WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND timestamp>0 AND id!='' AND json_extract(payload,'$.kind')!='protocol' ORDER BY timestamp,id,sender LIMIT 1")
-                .bind::<BigInt,_>(account).bind::<Text,_>(chat).get_result(conn).optional().map_err(db_error)
+        let sources = self.identities().await?.aliases(&chat);
+        // One address at a time, so SQLite walks the chat's own timeline index
+        // instead of the account-wide search index.
+        let rows:Vec<Boundary>=self.sql().read(move|conn| {
+            let mut rows=Vec::new();
+            for source in sources {
+            rows.extend(diesel::sql_query("SELECT timestamp,id,sender FROM brazap_messages INDEXED BY brazap_messages_timeline WHERE account=? AND chat=? AND timestamp>0 AND id!='' AND json_extract(payload,'$.kind')!='protocol' ORDER BY timestamp,id,sender LIMIT 1")
+                .bind::<BigInt,_>(account).bind::<Text,_>(source).load::<Boundary>(conn).map_err(db_error)?);
+            } Ok(rows)
         }).await?;
-        Ok(row.map(|r| MessageCursor {
-            timestamp: r.timestamp,
-            id: r.id,
-            sender: r.sender,
-        }))
+        Ok(rows
+            .into_iter()
+            .map(|r| MessageCursor {
+                timestamp: r.timestamp,
+                id: r.id,
+                sender: r.sender,
+            })
+            .min_by(|a, b| (a.timestamp, &a.id, &a.sender).cmp(&(b.timestamp, &b.id, &b.sender))))
     }
     async fn has_older_history(&self, chat: &str, cursor: &MessageCursor) -> Result<bool> {
         Ok(self

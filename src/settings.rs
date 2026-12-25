@@ -326,7 +326,9 @@ impl Archive {
 }
 
 impl Service {
-    pub async fn settings_view(&self) -> Result<Value> {
+    /// `usage` adds the storage taken by each kind of data, which is slow on a
+    /// large profile. Desktops up to 0.1.37 always expect it.
+    pub async fn settings_view(&self, usage: bool) -> Result<Value> {
         let revision = self.revision();
         let settings = self.settings.read().await.clone();
         let updates = self
@@ -335,8 +337,13 @@ impl Service {
             .await
             .clone()
             .for_desktop(self.config.server);
+        let storage = if usage {
+            self.archive.storage_usage(&self.config).await?
+        } else {
+            self.archive.storage_summary(&self.config).await
+        };
         Ok(
-            json!({"settings": settings, "revision": revision, "storage": self.archive.storage_usage(&self.config).await?, "updates": updates, "mcp": self.mcp_status().await}),
+            json!({"settings": settings, "revision": revision, "storage": storage, "updates": updates, "mcp": self.mcp_status().await}),
         )
     }
     /// Whether MCP clients may use this service, checked on every request so

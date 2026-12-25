@@ -249,6 +249,8 @@ impl Archive {
                 conn.batch_execute(include_str!("../migrations/032_hidden_stickers.sql"))
                     .map_err(db_error)?;
                 conn.batch_execute(include_str!("../migrations/033_delivery.sql")).map_err(db_error)?;
+                conn.batch_execute(include_str!("../migrations/034_pending_sends.sql"))
+                    .map_err(db_error)?;
                 crate::transcription::upgrade_schema(conn)
             })
             .await?;
@@ -299,8 +301,10 @@ impl Archive {
                     crate::stickers::index(conn, account as i64, &m, &row.encoded)?;
                     store_deletion(conn, account as i64, &m.chat, m.timestamp, &row.encoded)?;
                     let payload = message_payload(&m).map_err(|error| diesel::result::Error::SerializationError(Box::new(error)))?;
-                    let existed:CountRow=diesel::sql_query("SELECT COUNT(*) AS count FROM brazap_messages WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND (? NOT LIKE '%@g.us' OR sender IN (SELECT value FROM json_each(?))) AND id=? AND json_extract(payload,'$.from_me')=?")
-                        .bind::<BigInt,_>(account as i64).bind::<Text,_>(&aliases).bind::<Text,_>(&m.chat).bind::<Text,_>(&senders).bind::<Text,_>(&m.id).bind::<BigInt,_>(i64::from(m.from_me)).get_result(conn)?;
+                    // Only live incoming messages are announced or counted as unread.
+                    let incoming = live && !m.from_me;
+                    let existed = incoming && diesel::sql_query("SELECT COUNT(*) AS count FROM brazap_messages WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND (? NOT LIKE '%@g.us' OR sender IN (SELECT value FROM json_each(?))) AND id=? AND json_extract(payload,'$.from_me')=?")
+                        .bind::<BigInt,_>(account as i64).bind::<Text,_>(&aliases).bind::<Text,_>(&m.chat).bind::<Text,_>(&senders).bind::<Text,_>(&m.id).bind::<BigInt,_>(i64::from(m.from_me)).get_result::<CountRow>(conn)?.count > 0;
                     diesel::sql_query(
                         "INSERT INTO brazap_messages(account, chat, sender, id, timestamp, status, payload, encoded, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(account,chat,sender,id) DO UPDATE SET status=CASE WHEN (CASE excluded.status WHEN 'read' THEN 4 WHEN 'delivered' THEN 3 WHEN 'sent' THEN 2 ELSE 0 END)>(CASE brazap_messages.status WHEN 'read' THEN 4 WHEN 'delivered' THEN 3 WHEN 'sent' THEN 2 ELSE 0 END) THEN excluded.status ELSE brazap_messages.status END"
                     ).bind::<BigInt,_>(account as i64).bind::<Text,_>(&m.chat)
@@ -316,21 +320,20 @@ impl Archive {
                         forget_view_once_media(conn, account as i64, &aliases, &senders, &m.id)?;
                     }
                     if !m.visible() {continue;}
-                    if row.publish_incoming && existed.count == 0 && live && !m.from_me {
+                    if row.publish_incoming && incoming && !existed {
                         crate::mcp_events::record(conn, account as i64, &m)?;
                         published = true;
                     }
                     // Search and the chat preview use the latest edit, if one arrived first.
                     crate::edits::overlay(conn, account as i64, &mut m, &aliases, &senders)?;
                     index_message(conn, account as i64, &m)?;
-                    let read:CountRow=diesel::sql_query("SELECT (EXISTS(SELECT 1 FROM brazap_chat_reads WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND through_timestamp>?) OR EXISTS(SELECT 1 FROM brazap_read_messages WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND id=? AND (sender='' OR sender IN (SELECT value FROM json_each(?))))) AS count")
-                        .bind::<BigInt,_>(account as i64).bind::<Text,_>(&aliases).bind::<BigInt,_>(m.timestamp).bind::<BigInt,_>(account as i64).bind::<Text,_>(&aliases).bind::<Text,_>(&m.id).bind::<Text,_>(&senders).get_result(conn)?;
-                    let unread = i64::from(existed.count == 0 && live && !m.from_me && read.count==0);
+                    let unread = incoming && !existed && diesel::sql_query("SELECT (EXISTS(SELECT 1 FROM brazap_chat_reads WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND through_timestamp>?) OR EXISTS(SELECT 1 FROM brazap_read_messages WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND id=? AND (sender='' OR sender IN (SELECT value FROM json_each(?))))) AS count")
+                        .bind::<BigInt,_>(account as i64).bind::<Text,_>(&aliases).bind::<BigInt,_>(m.timestamp).bind::<BigInt,_>(account as i64).bind::<Text,_>(&aliases).bind::<Text,_>(&m.id).bind::<Text,_>(&senders).get_result::<CountRow>(conn)?.count == 0;
                     let preview = m.preview();
                     diesel::sql_query(
                         "INSERT INTO brazap_chats(account,jid,name,preview,updated_at,unread) VALUES(?,?,?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE brazap_chats.name END, preview=CASE WHEN excluded.updated_at>=brazap_chats.updated_at THEN excluded.preview ELSE brazap_chats.preview END, updated_at=MAX(brazap_chats.updated_at,excluded.updated_at), unread=brazap_chats.unread+excluded.unread"
                     ).bind::<BigInt,_>(account as i64).bind::<Text,_>(&m.chat).bind::<Text,_>(row.name)
-                        .bind::<Text,_>(preview).bind::<BigInt,_>(m.timestamp).bind::<BigInt,_>(unread).execute(conn)?;
+                        .bind::<Text,_>(preview).bind::<BigInt,_>(m.timestamp).bind::<BigInt,_>(i64::from(unread)).execute(conn)?;
                 }
                 if published {
                     crate::mcp_events::prune(conn)?;
@@ -547,20 +550,21 @@ impl Archive {
         .map(|_| ())
     }
 
-    pub async fn receipt(&self, chat: String, ids: Vec<String>, status: String) -> Result<()> {
+    /// Returns whether the status of any archived message rose.
+    pub async fn receipt(&self, chat: String, ids: Vec<String>, status: String) -> Result<bool> {
         let account = self.account as i64;
         let aliases = self.identities().await?.aliases_json(&chat);
-        self.sql().run(move |conn| {
+        Ok(self.sql().run(move |conn| {
             conn.transaction::<_,diesel::result::Error,_>(|conn| {
+                let mut changed = false;
                 for id in ids {
                     diesel::sql_query("INSERT INTO brazap_receipts(account,chat,id,status) VALUES(?,?,?,?) ON CONFLICT(account,chat,id) DO UPDATE SET status=CASE WHEN (CASE excluded.status WHEN 'read' THEN 4 WHEN 'delivered' THEN 3 WHEN 'sent' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END) >= (CASE brazap_receipts.status WHEN 'read' THEN 4 WHEN 'delivered' THEN 3 WHEN 'sent' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END) THEN excluded.status ELSE brazap_receipts.status END")
                         .bind::<BigInt,_>(account).bind::<Text,_>(&chat).bind::<Text,_>(&id).bind::<Text,_>(&status).execute(conn)?;
-                    apply_receipts(conn, account, &aliases, &id)?;
+                    changed |= apply_receipts(conn, account, &aliases, &id)? > 0;
                 }
-                Ok(())
+                Ok(changed)
             }).map_err(db_error)
-        }).await?;
-        Ok(())
+        }).await?)
     }
 
     pub async fn put_media(&self, message: &Message, bytes: Vec<u8>) -> Result<()> {
