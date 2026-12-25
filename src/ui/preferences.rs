@@ -93,7 +93,11 @@ pub(super) struct Panel {
     device: Option<DesktopSettings>,
     legacy_defaults: Option<DesktopSettings>,
     pub settings_revision: u64,
-    pub report: Value,
+    /// Storage sizes. `items` is null until the itemized sizes arrive.
+    report: Value,
+    usage_pending: bool,
+    /// The sizes being read may predate a later refresh.
+    usage_stale: bool,
     pub privacy: BTreeMap<String, String>,
     pub privacy_pending: bool,
     pub error: Option<String>,
@@ -136,12 +140,43 @@ impl State {
         self.details = false;
         self.contact = None;
         self.stop_voice();
-        self.request_preference("get", json!({}));
+        self.request_settings();
         if self.preferences.page == Page::Connection {
             self.connection = ConnectionPanel::new(&self.config);
         }
         if self.preferences.page == Page::Devices {
             self.preferences_page(Page::Devices);
+        }
+    }
+    fn request_settings(&self) {
+        self.request_preference("get", json!({"usage": false}));
+    }
+    /// Itemized sizes, shown on the Debug page. Read them once in advance, then
+    /// only while that page is open. One request at a time: it can take seconds
+    /// and holds one of a remote desktop's few channels.
+    fn request_usage(&mut self) {
+        let shown = self.preferences.open && self.preferences.page == Page::Debug;
+        if !shown && listed_items(&self.preferences.report).is_some() {
+            return;
+        }
+        if self.preferences.usage_pending {
+            self.preferences.usage_stale = true;
+            return;
+        }
+        self.preferences.usage_pending = true;
+        self.preferences.usage_stale = false;
+        self.request_preference("usage", json!({"usage": true}));
+    }
+    fn receive_report(&mut self, mut report: Value) {
+        // Keep the listed sizes on screen until the new ones arrive. Servers up
+        // to 0.1.37 send them with every reply.
+        let itemized = report["items"].is_array();
+        if !itemized && let Some(items) = listed_items(&self.preferences.report) {
+            report["items"] = json!(items);
+        }
+        self.preferences.report = report;
+        if !itemized {
+            self.request_usage();
         }
     }
     fn request_preference(&self, action: &'static str, args: Value) {
@@ -320,7 +355,7 @@ impl State {
             self.mcp.refresh_status();
         }
         if matches!(page, Page::Debug | Page::Storage) {
-            self.request_preference("get", json!({}));
+            self.request_settings();
         }
     }
     pub(super) fn receive_preferences(&mut self, action: &str, result: Result<Value, String>) {
@@ -417,16 +452,29 @@ impl State {
         }
         match action {
             "get" => self.preferences.loading = false,
+            "usage" => self.preferences.usage_pending = false,
             "privacy" | "privacy_set" => self.preferences.privacy_pending = false,
             _ => {}
         }
         match result {
             Err(e) => {
                 self.preferences.error = Some(e);
+                if matches!(action, "get" | "usage")
+                    && listed_items(&self.preferences.report).is_none()
+                {
+                    // An empty list ends the loading state.
+                    self.preferences.report["items"] = json!([]);
+                }
             }
             Ok(value) => match action {
+                "usage" => {
+                    self.receive_report(value["storage"].clone());
+                    if self.preferences.usage_stale {
+                        self.request_usage();
+                    }
+                }
                 "get" => {
-                    self.preferences.report = value["storage"].clone();
+                    self.receive_report(value["storage"].clone());
                     self.preferences.mcp_override = value["mcp"]["override"].as_bool();
                     // Remote preferences arrive on the revisioned snapshot stream.
                     if self.config.connect.is_none()
@@ -460,12 +508,16 @@ impl State {
                         "Cache cleared. Saved messages and original attachments were kept.".into(),
                         None,
                     ));
-                    self.request_preference("get", json!({}));
+                    self.request_settings();
                 }
                 _ => {}
             },
         }
     }
+}
+
+fn listed_items(report: &Value) -> Option<&Vec<Value>> {
+    report["items"].as_array().filter(|items| !items.is_empty())
 }
 
 /// Show progress and failures without a separate model manager.
@@ -1045,26 +1097,27 @@ fn page_body(s: &State, mut body: El, content_width: f32, layer: &mut Vec<El>) -
                 .wrap(),
             );
             let report = &s.preferences.report;
-            body = body.child(
-                label(
-                    super::locale::format(
-                        "Database {size} · {free} can be released",
-                        &[
-                            (
-                                "size",
-                                bytes(report["database_bytes"].as_u64().unwrap_or(0)),
-                            ),
-                            (
-                                "free",
-                                bytes(report["reclaimable_bytes"].as_u64().unwrap_or(0)),
-                            ),
-                        ],
-                    ),
-                    11.0,
-                    MUTED,
-                )
-                .wrap(),
-            );
+            if let Some(size) = report["database_bytes"].as_u64() {
+                body = body.child(
+                    label(
+                        super::locale::format(
+                            "Database {size} · {free} can be released",
+                            &[
+                                ("size", bytes(size)),
+                                (
+                                    "free",
+                                    bytes(report["reclaimable_bytes"].as_u64().unwrap_or(0)),
+                                ),
+                            ],
+                        ),
+                        11.0,
+                        MUTED,
+                    )
+                    .wrap(),
+                );
+            } else if report["items"].is_null() {
+                body = body.child(label(locale::tr("Loading…"), 11.0, MUTED));
+            }
         }
         Page::Shortcuts => {
             body = shortcuts::view(s, body);
@@ -1089,7 +1142,7 @@ fn page_body(s: &State, mut body: El, content_width: f32, layer: &mut Vec<El>) -
                     }),
                 ));
             let report = &s.preferences.report;
-            if let Some(items) = report["items"].as_array().filter(|items| !items.is_empty()) {
+            if let Some(items) = listed_items(report) {
                 body = body.child(
                     group(items.iter().map(|item| {
                         let kind = item["kind"].as_str().unwrap_or("Other");
@@ -1112,16 +1165,20 @@ fn page_body(s: &State, mut body: El, content_width: f32, layer: &mut Vec<El>) -
                     }))
                     .key("diagnostics-storage"),
                 );
+            } else if report["items"].is_null() {
+                body = body.child(label(locale::tr("Loading…"), 12.0, MUTED));
             }
-            body = body.child(label(
-                format!(
-                    "SQLite {} · WAL {}",
-                    bytes(report["database_bytes"].as_u64().unwrap_or(0)),
-                    bytes(report["wal_bytes"].as_u64().unwrap_or(0))
-                ),
-                12.0,
-                MUTED,
-            ));
+            if let Some(size) = report["database_bytes"].as_u64() {
+                body = body.child(label(
+                    format!(
+                        "SQLite {} · WAL {}",
+                        bytes(size),
+                        bytes(report["wal_bytes"].as_u64().unwrap_or(0))
+                    ),
+                    12.0,
+                    MUTED,
+                ));
+            }
             let mut folders = row().flex_wrap().gap(8.0);
             for (key, name) in [
                 ("data_dir", "Open data folder"),
@@ -1143,7 +1200,7 @@ fn page_body(s: &State, mut body: El, content_width: f32, layer: &mut Vec<El>) -
                 ));
             }
             body = body.child(folders)
-                .child(target(s,"Refresh storage",secondary("Refresh storage", |s| s.request_preference("get", json!({})))))
+                .child(target(s,"Refresh storage",secondary("Refresh storage", |s| s.request_settings())))
                 .child(el().w_full().h(1.0).fill(BORDER))
                 .child(label(locale::tr("Clears thumbnails and avatars. Saved messages and original media stay in SQLite."), 12.0, MUTED).wrap())
                 .child(target(s,"Clear cache",secondary("Clear cache", |s| s.preferences.confirm_cache = true).color(DANGER)));

@@ -164,7 +164,12 @@ pub(super) async fn serve(
             copy_exact(&mut file, &mut output, length).await?;
         } else if method == "brazap/sync" {
             baseline
-                .send(&mut output, header["params"]["chat"].clone(), result)
+                .send(
+                    &mut output,
+                    header["params"]["chat"].clone(),
+                    header["params"]["runs"] == true,
+                    result,
+                )
                 .await?;
         } else {
             // Base64 images shrink little and take tens of milliseconds to encode.

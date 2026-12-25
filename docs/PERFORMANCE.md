@@ -121,8 +121,11 @@ e as leituras de `Archive::cached_asset` de `586fe54` com
 A seleção anterior retornou 58.982.400 B de BLOBs ao cliente SQLite. A atual
 retornou zero bytes de imagens. As medianas foram 33,07 e 17,92 ms, com duas
 rodadas de aquecimento e 11 cronometradas. O recorte termina antes do download.
-A expiração é avaliada no começo da seleção. Uma entrada que expira enquanto
-a lista é processada pode aguardar o próximo ciclo.
+Depois dessa medição, a consulta deixou de escolher fotos guardadas que apenas
+expiraram: elas aparecem na hora e são atualizadas quando pedidas na tela. Seguem
+na seleção as fotos ausentes, as invalidadas (`expires_at=0`) e as entradas
+"sem foto" expiradas. A expiração é avaliada no começo da seleção. Uma entrada
+"sem foto" que expira enquanto a lista é processada pode aguardar o próximo ciclo.
 
 ## Reprodução manual
 
