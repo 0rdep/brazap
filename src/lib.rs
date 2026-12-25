@@ -28,6 +28,7 @@ pub(crate) mod mcp_events;
 pub mod mcp_http;
 #[cfg(feature = "media")]
 pub mod media_convert;
+pub(crate) mod media_locks;
 pub(crate) mod media_recovery;
 pub(crate) mod media_retry;
 pub(crate) mod members;
