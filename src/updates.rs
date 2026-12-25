@@ -5,8 +5,10 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -102,7 +104,7 @@ impl Default for UpdateState {
         }
     }
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Release {
     tag_name: String,
     html_url: String,
@@ -111,12 +113,47 @@ struct Release {
     prerelease: bool,
     assets: Vec<Asset>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Asset {
     state: String,
     name: String,
     browser_download_url: String,
 }
+/// Parsed GitHub answers and their ETags, keyed by full URL. Memory only.
+#[derive(Default)]
+pub(crate) struct ReleaseCache(HashMap<String, (Option<String>, Vec<Release>)>);
+
+impl ReleaseCache {
+    /// The releases at `url`, or `None` when GitHub answers 404.
+    fn fetch(
+        &mut self,
+        a: &ureq::Agent,
+        url: &str,
+        parse: impl FnOnce(&str) -> serde_json::Result<Vec<Release>>,
+    ) -> Result<Option<&[Release]>> {
+        let mut request = a.get(url).header("User-Agent", "Brazap-updater");
+        if let Some((Some(etag), _)) = self.0.get(url) {
+            request = request.header("If-None-Match", etag);
+        }
+        let mut response = match request.call() {
+            Err(ureq::Error::StatusCode(404)) => return Ok(None),
+            response => response?,
+        };
+        // ureq returns 304 as a success with an empty body.
+        if response.status() != 304 {
+            let etag = response
+                .headers()
+                .get("ETag")
+                .and_then(|etag| etag.to_str().ok())
+                .map(str::to_owned);
+            let releases = parse(&response.body_mut().read_to_string()?)?;
+            self.0.insert(url.to_owned(), (etag, releases));
+        }
+        let (_, releases) = self.0.get(url).context("Unexpected release answer")?;
+        Ok(Some(releases))
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Staged {
     version: String,
@@ -400,32 +437,30 @@ pub(crate) fn restored(config: &Config, channel: UpdateChannel) -> UpdateState {
 }
 
 fn latest_release(
+    cache: &mut ReleaseCache,
     a: &ureq::Agent,
     channel: UpdateChannel,
     platform: &str,
     asset: &str,
 ) -> Result<Option<(semver::Version, Release)>> {
     let url = format!("https://api.github.com/repos/{REPO}/releases");
-    let eligible = |release: Release| {
+    let eligible = |release: &Release| {
         let version = semver::Version::parse(release.tag_name.strip_prefix('v')?).ok()?;
         (!release.draft
             && release.prerelease == (channel == UpdateChannel::Dev)
             && channel.accepts(&version)
             && release.uploaded(asset).is_some()
             && release.manifest(platform).is_some())
-        .then_some((version, release))
+        .then(|| (version, release.clone()))
     };
     if channel == UpdateChannel::Main {
-        let response = a
-            .get(&format!("{url}/latest"))
-            .header("User-Agent", "Brazap-updater")
-            .call();
-        let mut response = match response {
-            Err(ureq::Error::StatusCode(404)) => return Ok(None),
-            response => response?,
+        let latest = cache.fetch(a, &format!("{url}/latest"), |body| {
+            serde_json::from_str(body).map(|release| vec![release])
+        })?;
+        let Some(latest) = latest else {
+            return Ok(None);
         };
-        let release = serde_json::from_str(&response.body_mut().read_to_string()?)?;
-        if let Some(ready) = eligible(release) {
+        if let Some(ready) = latest.iter().find_map(eligible) {
             return Ok(Some(ready));
         }
         // Another platform may have shipped first. Look for the previous
@@ -434,19 +469,12 @@ fn latest_release(
     // GitHub sorts the list by creation date, which can differ from SemVer order.
     let mut latest = None;
     for page in 1.. {
-        let response = a
-            .get(&url)
-            .query("per_page", "100")
-            .query("page", page.to_string())
-            .header("User-Agent", "Brazap-updater")
-            .call();
-        let mut response = match response {
-            Err(ureq::Error::StatusCode(404)) => break,
-            response => response?,
+        let url = format!("{url}?per_page=100&page={page}");
+        let Some(releases) = cache.fetch(a, &url, |body| serde_json::from_str(body))? else {
+            break;
         };
-        let releases: Vec<Release> = serde_json::from_str(&response.body_mut().read_to_string()?)?;
         let last = releases.len() < 100;
-        for (version, release) in releases.into_iter().filter_map(eligible) {
+        for (version, release) in releases.iter().filter_map(eligible) {
             if latest
                 .as_ref()
                 .is_none_or(|(current, _)| &version > current)
@@ -463,6 +491,7 @@ fn latest_release(
 
 fn check(
     config: &Config,
+    cache: &Mutex<ReleaseCache>,
     channel: UpdateChannel,
     download: bool,
     mut progress: impl FnMut(UpdateState),
@@ -485,7 +514,14 @@ fn check(
         };
         format!("brazap-{platform}{suffix}")
     });
-    let Some((version, release)) = latest_release(&a, channel, platform, &asset)? else {
+    let latest = latest_release(
+        &mut cache.lock().unwrap_or_else(|e| e.into_inner()),
+        &a,
+        channel,
+        platform,
+        &asset,
+    )?;
+    let Some((version, release)) = latest else {
         return Ok(UpdateState {
             status: "unpublished".into(),
             ..UpdateState::idle(channel)
@@ -633,7 +669,7 @@ impl Service {
                     let state = service.updates.read().await;
                     state.status == "ready" && state.downloaded
                 };
-                if !staged && let Err(error) = service.check_updates(true).await {
+                if !staged && let Err(error) = service.check_updates(true, true).await {
                     log::debug!("Background update check: {error:#}");
                 }
                 drop(service);
@@ -645,7 +681,7 @@ impl Service {
         });
     }
 
-    pub async fn check_updates(&self, download: bool) -> Result<UpdateState> {
+    pub async fn check_updates(&self, download: bool, background: bool) -> Result<UpdateState> {
         if self.config.demo && std::env::var("BRAZAP_DEMO_UPDATE").as_deref() != Ok("check") {
             return Ok(self.updates.read().await.clone());
         }
@@ -658,14 +694,17 @@ impl Service {
             {
                 return Ok(state.clone());
             }
-            state.status = "checking".into();
+            if !background {
+                state.status = "checking".into();
+                self.changed();
+            }
             settings.update_channel
         };
-        self.changed();
         let config = self.config.clone();
+        let cache = self.release_cache.clone();
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         let mut job = tokio::task::spawn_blocking(move || {
-            check(&config, channel, download, |state| {
+            check(&config, &cache, channel, download, |state| {
                 let _ = send.send(state);
             })
         });
@@ -687,21 +726,23 @@ impl Service {
             // belong in the new channel's sidebar.
             return Ok(self.updates.read().await.clone());
         }
-        match result {
-            Ok(state) => {
-                *self.updates.write().await = state.clone();
-                self.changed();
-                Ok(state)
-            }
-            Err(e) => {
-                let mut state = self.updates.write().await;
-                state.status = "error".into();
-                state.downloaded = false;
-                state.error = Some(e.to_string());
-                self.changed();
-                Err(e)
-            }
+        let mut published = self.updates.write().await;
+        let state = match &result {
+            Ok(state) => state.clone(),
+            Err(e) => UpdateState {
+                status: "error".into(),
+                downloaded: false,
+                error: Some(e.to_string()),
+                ..published.clone()
+            },
+        };
+        // A final state always differs from "checking" and "downloading", so
+        // only a check that found nothing new stays silent.
+        if *published != state {
+            *published = state;
+            self.changed();
         }
+        result
     }
 }
 
