@@ -22,6 +22,10 @@ pub(crate) struct Identities {
     saved_names: HashMap<String, String>,
     known_names: HashMap<String, String>,
     chat_locks: HashMap<String, bool>,
+    /// Conversations joined only by a history chunk's word, and which of their
+    /// addresses are locked themselves. See `skips_archive`.
+    unconfirmed: HashSet<String>,
+    locked_addresses: HashSet<String>,
     own: HashSet<String>,
 }
 #[derive(QueryableByName)]
@@ -30,6 +34,8 @@ struct Mapping {
     lid: String,
     #[diesel(sql_type=Text)]
     phone_number: String,
+    #[diesel(sql_type=BigInt)]
+    unconfirmed: i64,
 }
 #[derive(QueryableByName)]
 struct Lock {
@@ -95,6 +101,9 @@ fn address(value: &str, server: &str) -> Option<String> {
     (!user.is_empty() && host == server && user.bytes().all(|b| b.is_ascii_digit())).then_some(jid)
 }
 
+/// `updated_at` of a pair only a history chunk mentioned. The library's are 0 or later.
+const UNCONFIRMED: i64 = -1;
+
 /// The phone/LID pairs (as bare numbers) a history chunk teaches, one per phone.
 /// The library learns the same ones, but only after the chunk was stored. Its
 /// explicit table outranks what each conversation says about itself.
@@ -126,19 +135,34 @@ pub(crate) fn history_links(history: &wa::HistorySync) -> Vec<(String, String)> 
         .collect()
 }
 
-/// Adds a pair for a LID nobody has linked yet. Dated 0, so it never outranks
-/// what the library has learned or will learn about the phone.
+/// Adds a pair for a LID the library has not learned. Dated `UNCONFIRMED`, so it
+/// never outranks what the library knows or will learn about either address.
+/// Returns whether the library has yet to learn the LID.
 pub(crate) fn store_history_link(
     conn: &mut SqliteConnection,
     account: i64,
     lid: &str,
     phone: &str,
-) -> QueryResult<usize> {
-    diesel::sql_query("INSERT OR IGNORE INTO brazap_identity_links(account,lid,phone_number,updated_at) SELECT ?1,?2,?3,0 WHERE NOT EXISTS(SELECT 1 FROM lid_pn_mapping WHERE device_id=?1 AND lid=?2)")
+) -> QueryResult<bool> {
+    let learned = diesel::select(
+        diesel::dsl::sql::<diesel::sql_types::Bool>(
+            "EXISTS(SELECT 1 FROM lid_pn_mapping WHERE device_id=",
+        )
         .bind::<BigInt, _>(account)
+        .sql(" AND lid=")
         .bind::<Text, _>(lid)
-        .bind::<Text, _>(phone)
-        .execute(conn)
+        .sql(")"),
+    )
+    .get_result::<bool>(conn)?;
+    if !learned {
+        diesel::sql_query("INSERT OR IGNORE INTO brazap_identity_links(account,lid,phone_number,updated_at) VALUES(?,?,?,?)")
+            .bind::<BigInt, _>(account)
+            .bind::<Text, _>(lid)
+            .bind::<Text, _>(phone)
+            .bind::<BigInt, _>(UNCONFIRMED)
+            .execute(conn)?;
+    }
+    Ok(!learned)
 }
 
 impl Identities {
@@ -147,6 +171,23 @@ impl Identities {
     }
     pub(crate) fn chat_lock(&self, jid: &str) -> Option<bool> {
         self.chat_locks.get(&self.canonical(jid)).copied()
+    }
+    /// Whether new messages of a chat are left out of the archive. A locked
+    /// chat's are, but while only a history chunk links the locked address to
+    /// `jid`, they are kept, hidden like the rest of the locked chat.
+    pub(crate) fn skips_archive(&self, jid: &str) -> bool {
+        if self.unconfirmed.contains(&self.canonical(jid)) {
+            self.locked_addresses.contains(&normalize(jid))
+        } else {
+            self.is_locked(jid)
+        }
+    }
+    /// Whether a pair of bare numbers is in use, or can never be.
+    pub(crate) fn follows_link(&self, lid: &str, phone: &str) -> bool {
+        match (address(lid, "lid"), address(phone, "s.whatsapp.net")) {
+            (Some(lid), Some(phone)) => self.canonical(&phone) == lid,
+            _ => true,
+        }
     }
     pub(crate) fn canonical(&self, jid: &str) -> String {
         let jid = normalize(jid);
@@ -385,7 +426,7 @@ impl Identities {
         account: i64,
         stamp: &crate::identity_cache::Stamp,
     ) -> QueryResult<Self> {
-        let rows=diesel::sql_query("SELECT lid,phone_number FROM (SELECT lid,phone_number,updated_at FROM lid_pn_mapping WHERE device_id=? UNION ALL SELECT lid,phone_number,updated_at FROM brazap_identity_links WHERE account=?) ORDER BY updated_at DESC,lid")
+        let rows=diesel::sql_query("SELECT lid,phone_number,updated_at<0 AS unconfirmed FROM (SELECT lid,phone_number,updated_at FROM lid_pn_mapping WHERE device_id=? UNION ALL SELECT lid,phone_number,updated_at FROM brazap_identity_links WHERE account=?) ORDER BY updated_at DESC,lid")
             .bind::<BigInt,_>(account).bind::<BigInt,_>(account).load::<Mapping>(conn)?;
         let sources = diesel::sql_query("SELECT jid FROM brazap_chats WHERE account=?")
             .bind::<BigInt, _>(account)
@@ -416,6 +457,9 @@ impl Identities {
             used.insert(pn.clone());
             identities.canonical.insert(pn.clone(), lid.clone());
             identities.canonical.insert(lid.clone(), lid.clone());
+            if row.unconfirmed != 0 {
+                identities.unconfirmed.insert(lid.clone());
+            }
             identities.peers.insert(lid.clone(), vec![lid, pn]);
         }
         // WhatsApp shows a list's messages in the chat with its owner.
@@ -439,6 +483,9 @@ impl Identities {
         }
         for lock in locks {
             let jid = identities.canonical(&lock.jid);
+            if lock.locked != 0 && identities.unconfirmed.contains(&jid) {
+                identities.locked_addresses.insert(normalize(&lock.jid));
+            }
             identities.chat_locks.insert(jid, lock.locked != 0);
         }
         if let Some(own) = &stamp.own {

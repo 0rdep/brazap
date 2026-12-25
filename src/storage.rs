@@ -278,8 +278,10 @@ impl Archive {
         let identities = self.identities().await?;
         let rows: Vec<_> = rows
             .into_iter()
-            .filter(|row| !identities.is_locked(&row.view.chat))
-            .map(|row| {
+            .filter(|row| !identities.skips_archive(&row.view.chat))
+            .map(|mut row| {
+                // Kept, but nothing may tell that it arrived.
+                row.publish_incoming &= !identities.is_locked(&row.view.chat);
                 let aliases = identities.aliases_json(&row.view.chat);
                 let senders = identities.aliases_json(&row.view.sender);
                 (row, aliases, senders)

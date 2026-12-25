@@ -117,7 +117,7 @@ impl Archive {
                 .filter(|jid| !jid.is_empty())
                 .or(info.participant.as_deref())
                 .unwrap_or_default();
-            if !from_me && (sender.is_empty() || identities.is_locked(sender)) {
+            if !from_me && (sender.is_empty() || identities.skips_archive(sender)) {
                 continue;
             }
             let mut row = project_message(

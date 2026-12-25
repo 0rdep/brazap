@@ -58,7 +58,11 @@ impl Archive {
     /// Commits which chats of a history chunk are locked, and the phone/LID
     /// pairs a lock may apply through. Nothing else of the chunk may be stored
     /// before this, so no message of a chat it locks is ever readable.
-    pub(crate) async fn store_history_visibility(&self, history: &wa::HistorySync) -> Result<()> {
+    /// Returns the pairs the library has yet to learn.
+    pub(crate) async fn store_history_visibility(
+        &self,
+        history: &wa::HistorySync,
+    ) -> Result<Vec<(String, String)>> {
         let account = self.account as i64;
         let links = crate::identity::history_links(history);
         let chats: Vec<_> = history
@@ -67,13 +71,17 @@ impl Archive {
             .map(|chat| (chat.id.clone(), chat.locked))
             .collect();
         if links.is_empty() && chats.is_empty() {
-            return Ok(());
+            return Ok(Vec::new());
         }
-        self.sql()
+        Ok(self
+            .sql()
             .run(move |conn| {
                 conn.transaction(|conn| {
-                    for (lid, phone) in &links {
-                        crate::identity::store_history_link(conn, account, lid, phone)?;
+                    let mut unlearned = Vec::new();
+                    for (lid, phone) in links {
+                        if crate::identity::store_history_link(conn, account, &lid, &phone)? {
+                            unlearned.push((lid, phone));
+                        }
                     }
                     for (jid, locked) in chats {
                         match locked {
@@ -89,12 +97,11 @@ impl Archive {
                             None => note_visibility(conn, account, &jid)?,
                         };
                     }
-                    Ok(())
+                    Ok(unlearned)
                 })
                 .map_err(db_error)
             })
-            .await?;
-        Ok(())
+            .await?)
     }
 
     pub(crate) async fn set_chat_locked(&self, jid: String, locked: bool, at: i64) -> Result<()> {
