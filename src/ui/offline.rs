@@ -466,6 +466,15 @@ impl Queue {
         self.report()
     }
 
+    /// Failed attempts postponed these jobs while the server was away. The
+    /// operation identity still prevents a second send.
+    pub fn resume(&mut self) -> Result<()> {
+        if self.pending {
+            diesel::sql_query("UPDATE jobs SET due=0 WHERE attempts>0").execute(&mut self.db)?;
+        }
+        Ok(())
+    }
+
     pub fn start(
         &mut self,
         remote: &ipc::Remote,

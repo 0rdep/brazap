@@ -1,6 +1,7 @@
 use super::*;
 use std::{process::Stdio, time::Duration};
 use tokio::{
+    io::AsyncBufReadExt,
     process::{Child, Command},
     sync::{Mutex, Semaphore},
 };
@@ -64,6 +65,14 @@ impl Client {
             // Proxies often drop unused RPC sockets after one minute. Retire
             // them before the next mutation rather than replaying a failed send.
             if self.key.is_some() && !sync && channel.last_used.elapsed() > Duration::from_secs(45)
+            {
+                continue;
+            }
+            // Nothing is due on an idle channel: a readable one was closed.
+            // Skip it instead of spending a request to discover each of them.
+            if tokio::time::timeout(Duration::ZERO, channel.input.fill_buf())
+                .await
+                .is_ok()
             {
                 continue;
             }
@@ -182,14 +191,20 @@ impl Client {
             } else {
                 write_message(&mut channel.output, &header).await?;
             }
-            let mut reply = read_message(&mut channel.input)
-                .await?
-                .context("Brazap connection closed")?;
+            let answer = read_message(&mut channel.input);
+            let mut reply = if sync {
+                tokio::time::timeout(delta::STALL, answer).await?
+            } else {
+                answer.await
+            }?
+            .context("Brazap connection closed")?;
             if let Some(error) = reply["error"].as_str() {
                 return Err(crate::ipc::RemoteRejection(error.into()).into());
             }
             if let Some(length) = reply["zlib"].as_u64() {
-                reply["result"] = delta::inflate(&mut channel.input, length).await?;
+                // Other replies may wait behind a slow list; their own limit applies.
+                let stall = if sync { delta::STALL } else { Duration::MAX };
+                reply["result"] = delta::inflate(&mut channel.input, length, stall).await?;
             }
             if sync {
                 let change = reply["result"]["snapshot"].take();

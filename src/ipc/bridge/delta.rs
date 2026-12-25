@@ -166,12 +166,23 @@ pub(super) async fn send_result(
     Ok(())
 }
 
+/// The longest silence during a sync. A slow link keeps delivering bytes,
+/// so only a connection that stopped is given up.
 #[cfg(feature = "desktop")]
-pub(super) async fn inflate(input: &mut (impl AsyncRead + Unpin), length: u64) -> Result<Value> {
+pub(super) const STALL: std::time::Duration = std::time::Duration::from_secs(18);
+
+#[cfg(feature = "desktop")]
+pub(super) async fn inflate(
+    input: &mut (impl AsyncRead + Unpin),
+    length: u64,
+    stall: std::time::Duration,
+) -> Result<Value> {
     let limit = crate::ipc::MAX_FRAME;
     ensure!(length <= limit, "Oversized compressed reply");
     let mut compressed = vec![0; length as usize];
-    input.read_exact(&mut compressed).await?;
+    for part in compressed.chunks_mut(16 * 1024) {
+        tokio::time::timeout(stall, input.read_exact(part)).await??;
+    }
     let mut bytes = Vec::new();
     ZlibDecoder::new(&compressed[..])
         .take(limit + 1)
