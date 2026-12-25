@@ -117,8 +117,9 @@ impl Archive {
     ) -> Result<()> {
         let account = self.account as i64;
         let time = now();
+        // updated_at is the photo version desktops key avatars by, so it rises only with new content.
         self.sql().run(move |conn| {
-            diesel::sql_query("INSERT INTO brazap_assets(account,key,mime,data,updated_at,expires_at) VALUES(?,?,?,?,?,?) ON CONFLICT(account,key) DO UPDATE SET mime=excluded.mime,data=excluded.data,updated_at=MAX(brazap_assets.updated_at+1,excluded.updated_at),expires_at=excluded.expires_at")
+            diesel::sql_query("INSERT INTO brazap_assets(account,key,mime,data,updated_at,expires_at) VALUES(?,?,?,?,?,?) ON CONFLICT(account,key) DO UPDATE SET mime=excluded.mime,data=excluded.data,updated_at=CASE WHEN brazap_assets.data IS excluded.data AND brazap_assets.mime=excluded.mime THEN brazap_assets.updated_at ELSE MAX(brazap_assets.updated_at+1,excluded.updated_at) END,expires_at=excluded.expires_at")
                 .bind::<BigInt,_>(account).bind::<Text,_>(key).bind::<Text,_>(mime).bind::<Nullable<Binary>,_>(data)
                 .bind::<BigInt,_>(time).bind::<BigInt,_>(time.saturating_add(ttl)).execute(conn)
                 .map_err(|e|whatsapp_rust::store::error::StoreError::Database(Box::new(e)))?;
