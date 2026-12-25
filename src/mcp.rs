@@ -1191,7 +1191,11 @@ pub async fn handle(
             activation["revision"] = json!(service.revision());
             Ok(activation)
         }
-        "brazap/settings" => service.settings_view().await,
+        "brazap/settings" => {
+            service
+                .settings_view(params["usage"].as_bool().unwrap_or(true))
+                .await
+        }
         "brazap/settings/patch" if service.config.server => {
             match service
                 .change_settings(|current| current.patched(&params))
@@ -1235,7 +1239,7 @@ pub async fn handle(
             Err(error) => Err(error),
         },
         "brazap/updates" => service
-            .check_updates(params["download"].as_bool().unwrap_or(false))
+            .check_updates(params["download"].as_bool().unwrap_or(false), false)
             .await
             .map(|v| json!(v.for_desktop(service.config.server))),
         "brazap/logout" => service
