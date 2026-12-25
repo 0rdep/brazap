@@ -5,7 +5,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -132,6 +132,7 @@ pub struct Service {
     pub(crate) desktop: Mutex<crate::notifications::Desktop>,
     pub(crate) presence: std::sync::Mutex<crate::presence::Watch>,
     media_jobs: std::sync::Mutex<std::collections::HashSet<String>>,
+    media_retry: crate::media_retry::MediaRetry,
     /// Groups whose name was looked up this session, so each is asked for once.
     group_names: std::sync::Mutex<std::collections::HashSet<String>>,
     /// The region of the account's own number, once known.
@@ -243,6 +244,7 @@ impl Service {
             desktop: Mutex::new(crate::notifications::Desktop::default()),
             presence: Default::default(),
             media_jobs: std::sync::Mutex::new(std::collections::HashSet::new()),
+            media_retry: Default::default(),
             group_names: std::sync::Mutex::new(std::collections::HashSet::new()),
             region: std::sync::Mutex::new(None),
             transcriber: Default::default(),
@@ -730,6 +732,7 @@ impl Service {
             .set_preference("session_reset_pending".into(), "0".into())
             .await?;
         self.reset_session.store(false, Ordering::Release);
+        self.media_retry.clear();
         *self.phone.lock().await = None;
         *self.connection.write().await = Connection {
             phase: Phase::LoggedOut,
@@ -1145,7 +1148,8 @@ impl Service {
                     // never kept, so a download here would be discarded and repeated on save.
                     if row.view.attachment() && !matches!(row.view.kind.as_str(), "video" | "file")
                     {
-                        self.queue_media(row.view.clone(), inbound.message.as_ref().clone());
+                        self.queue_media(row.view.clone(), inbound.message.as_ref().clone())
+                            .await;
                     }
                     if fresh {
                         self.queue_fresh_voice(&row.view);
@@ -2366,7 +2370,31 @@ impl Service {
         });
     }
 
-    fn queue_media(self: &Arc<Self>, message: Message, proto: wa::Message) {
+    /// The key of a message in `media_retry`, or `None` when nothing is recorded for it.
+    async fn media_retry_key(&self, message: &Message) -> Option<crate::media_retry::Key> {
+        if !self.media_retry.tracks(&message.id) {
+            return None;
+        }
+        let source = self
+            .archive
+            .message_source(&message.chat, &message.sender, &message.id)
+            .await
+            .ok()?;
+        Some((source.chat, source.sender, message.id.clone()))
+    }
+
+    /// Whether automatic downloads should leave this message alone for now, because its
+    /// expired media could not be recovered recently.
+    pub(crate) async fn media_retry_waits(&self, message: &Message) -> bool {
+        self.media_retry_key(message)
+            .await
+            .is_some_and(|key| self.media_retry.waits(&key, Instant::now()))
+    }
+
+    async fn queue_media(self: &Arc<Self>, message: Message, proto: wa::Message) {
+        if self.media_retry_waits(&message).await {
+            return;
+        }
         let key = format!("{}:{}:{}", message.chat, message.sender, message.id);
         if !self
             .media_jobs
@@ -2379,7 +2407,10 @@ impl Service {
         let service = self.clone();
         tokio::spawn(async move {
             let _permit = service.media_slots.acquire().await;
-            if let Err(error) = service.download_media(&message, proto).await {
+            // A preview may have tried the same media while this waited for its slot.
+            if !service.media_retry_waits(&message).await
+                && let Err(error) = service.download_media(&message, proto).await
+            {
                 log::debug!("Attachment download deferred: {error}");
             }
             service
@@ -2411,7 +2442,7 @@ impl Service {
                     );
                     // Videos are large; they download when played, not when a chat opens.
                     if matches!(row.view.kind.as_str(), "image" | "sticker") {
-                        service.queue_media(row.view, proto);
+                        service.queue_media(row.view, proto).await;
                     }
                 }
             }
@@ -2437,11 +2468,31 @@ impl Service {
         {
             return Ok(bytes);
         }
+        let epoch = self.connection_epoch.load(Ordering::Acquire);
         let client = self.connected().await?;
         let base = crate::content::media_message(&proto);
         let downloadable = crate::content::downloadable(&base)
             .context("Message has no downloadable attachment")?;
-        let bytes = crate::media_recovery::download(&client, message, downloadable).await?;
+        let bytes = match crate::media_recovery::download(&client, message, downloadable).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                // A connection lost meanwhile also times out, and is not the media's fault.
+                if let Some(reason) = error.downcast_ref::<crate::media_retry::RecoveryError>()
+                    && self.connection_epoch.load(Ordering::Acquire) == epoch
+                    && let Ok(source) = self
+                        .archive
+                        .message_source(&message.chat, &message.sender, &message.id)
+                        .await
+                {
+                    let key = (source.chat, source.sender, message.id.clone());
+                    self.media_retry.failed(key, *reason, Instant::now());
+                }
+                return Err(error);
+            }
+        };
+        if let Some(key) = self.media_retry_key(message).await {
+            self.media_retry.recovered(&key);
+        }
         // Documents are saved where the user chooses, never kept.
         if base.document_message.is_set() {
             return Ok(bytes);
