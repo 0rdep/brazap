@@ -76,13 +76,8 @@ impl Archive {
     pub(crate) async fn recover_pending_sends(&self) -> Result<()> {
         let account = self.account as i64;
         self.sql().run(move |conn| {
-            conn.transaction::<_,diesel::result::Error,_>(|conn| {
-                diesel::sql_query("UPDATE brazap_messages SET status='failed' WHERE account=? AND status='sending' AND json_extract(payload,'$.from_me')=1")
-                    .bind::<BigInt,_>(account).execute(conn)?;
-                diesel::sql_query("UPDATE brazap_receipts SET status='failed' WHERE account=? AND status='sending'")
-                    .bind::<BigInt,_>(account).execute(conn)?;
-                Ok(())
-            }).map_err(db_error)
+            diesel::sql_query("UPDATE brazap_messages SET status='failed' WHERE account=? AND status='sending' AND json_extract(payload,'$.from_me')=1")
+                .bind::<BigInt,_>(account).execute(conn).map_err(db_error)
         }).await?;
         Ok(())
     }

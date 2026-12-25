@@ -27,6 +27,8 @@ pub(crate) struct Desktop {
     activation: Option<Option<String>>,
     /// The connection (by its start time) and presence last announced to WhatsApp.
     presence: Option<(u64, bool)>,
+    /// The visible chat last found with nothing unread, at which revision, and when.
+    read_checked: Option<(String, u64, Instant)>,
 }
 
 #[derive(Clone)]
@@ -37,6 +39,8 @@ struct Notice {
 }
 
 const NOTICE_TTL: Duration = Duration::from_secs(15);
+/// Limits how long a change that did not advance the revision can go unseen.
+const READ_RECHECK: Duration = Duration::from_secs(15);
 
 /// What a desktop activation opens: a chat from a notification link, or a WhatsApp
 /// `whatsapp://send?phone=…` link, which is passed on whole to be checked and opened.
@@ -134,6 +138,8 @@ impl Service {
         session: Option<&str>,
         notices: &Value,
     ) -> Value {
+        // Read before the queries: a commit during them must cause another check.
+        let revision = self.revision();
         let mut desktop = self.desktop.lock().await;
         desktop.seen = Some(Instant::now());
         desktop.pid = pid;
@@ -155,6 +161,13 @@ impl Service {
                 desktop.active.remove(id);
             }
             active = !desktop.active.is_empty();
+        } else {
+            desktop.read_checked.take_if(|(checked, at, when)| {
+                visible.as_ref() != Some(checked)
+                    || *at != revision
+                    || when.elapsed() >= READ_RECHECK
+            });
+            check_read &= desktop.read_checked.is_none();
         }
         desktop.chat = visible.clone();
         let activation = desktop.activation.take();
@@ -173,22 +186,28 @@ impl Service {
         }
         if check_read && let Some(chat) = chat {
             // Both checks resolve the chat's aliases; load them once per poll.
-            let unread_on_screen = self
+            let unread = self
                 .archive
                 .with_identities(async {
-                    self.desktop_viewing(&chat).await
-                        && self
-                            .archive
-                            .chat_unread(&chat)
-                            .await
-                            .is_ok_and(|unread| unread > 0)
+                    if self.desktop_viewing(&chat).await {
+                        self.archive.chat_unread(&chat).await.ok()
+                    } else {
+                        None
+                    }
                 })
                 .await
-                .unwrap_or(false);
-            if unread_on_screen {
-                if let Err(error) = self.mark_chat_read(chat).await {
-                    log::warn!("Could not persist the visible chat read: {error}");
+                .ok()
+                .flatten();
+            match unread {
+                Some(0) if !self.config.server => {
+                    self.desktop.lock().await.read_checked = Some((chat, revision, Instant::now()));
                 }
+                Some(1..) => {
+                    if let Err(error) = self.mark_chat_read(chat).await {
+                        log::warn!("Could not persist the visible chat read: {error}");
+                    }
+                }
+                _ => {}
             }
         }
         let mut reply = match activation {
