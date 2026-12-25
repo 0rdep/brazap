@@ -1,5 +1,5 @@
 use crate::{
-    model::{Message, MessageCursor, SearchHit, SearchResults},
+    model::{Chat, Message, MessageCursor, SearchHit, SearchResults},
     storage::{Archive, MESSAGE_SELECT, MessageRow, db_error, display_identity},
 };
 use anyhow::Result;
@@ -53,7 +53,46 @@ pub(crate) fn decode(row: MessageRow) -> Result<Message> {
     Ok(message)
 }
 
+/// Lower case without accents, so "fam" finds "Família".
+pub(crate) fn fold(text: &str) -> String {
+    text.to_lowercase()
+        .chars()
+        .map(|c| match c {
+            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'í' | 'ì' | 'î' | 'ï' => 'i',
+            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
+            'ú' | 'ù' | 'û' | 'ü' => 'u',
+            'ç' => 'c',
+            'ñ' => 'n',
+            c => c,
+        })
+        .collect()
+}
+
 impl Archive {
+    /// The chat list in its usual order, kept to one kind of conversation and to names
+    /// or phone numbers that match. Filters what [`Archive::chats`] returns, so locked
+    /// chats are already gone and aliases merged.
+    pub async fn matching_chats(
+        &self,
+        query: Option<&str>,
+        kind: Option<crate::model::ChatKind>,
+    ) -> Result<Vec<Chat>> {
+        let mut chats = self.chats().await?;
+        if let Some(kind) = kind {
+            chats.retain(|c| kind.includes(c));
+        }
+        if let Some(query) = query {
+            let query = fold(query.trim());
+            let digits: String = query.chars().filter(char::is_ascii_digit).collect();
+            chats.retain(|c| {
+                fold(&c.name).contains(&query) || (digits.len() >= 3 && c.phone.contains(&digits))
+            });
+        }
+        Ok(chats)
+    }
+
     pub async fn search(
         &self,
         query: String,

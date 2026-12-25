@@ -1,5 +1,6 @@
 use super::{Command, State, locale, view::*};
 use crate::model::{Chat, ChatKind, MessageCursor, SearchHit, SearchResults};
+pub(super) use crate::search::fold;
 use rune::{Color, El, ScrollSpec, TextEdit, Tx, col, el, icon, row};
 use rune_kit::{TextInput, glyphs};
 use std::time::Duration;
@@ -197,23 +198,6 @@ pub(super) fn chat_for_number<'a>(
 ) -> Option<&'a Chat> {
     let jid = format!("{}@s.whatsapp.net", target.digits);
     s.snapshot.chats.iter().find(|chat| chat.matches_jid(&jid))
-}
-
-/// Lower case without accents, so "fam" finds "Família".
-pub(super) fn fold(text: &str) -> String {
-    text.to_lowercase()
-        .chars()
-        .map(|c| match c {
-            'á' | 'à' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'é' | 'è' | 'ê' | 'ë' => 'e',
-            'í' | 'ì' | 'î' | 'ï' => 'i',
-            'ó' | 'ò' | 'ô' | 'õ' | 'ö' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' => 'u',
-            'ç' => 'c',
-            'ñ' => 'n',
-            c => c,
-        })
-        .collect()
 }
 
 /// Chats whose names match the search, best first: a name that starts with it, then a
