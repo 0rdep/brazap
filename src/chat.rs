@@ -1,7 +1,8 @@
 use crate::{
+    history::timeline_select,
     model::{MediaPage, MessageCursor, now},
     search::decode,
-    storage::{Archive, MESSAGE_SELECT, MessageRow, db_error},
+    storage::{Archive, MessageRow, db_error},
 };
 use anyhow::{Result, ensure};
 use diesel::{
@@ -148,6 +149,7 @@ impl Archive {
         let aliases = identities.aliases_json(&chat);
         let sources = identities.aliases(&chat);
         let scope = identities.timeline_scope(&chat);
+        let select = timeline_select();
         let cursor = cursor.unwrap_or(MessageCursor {
             timestamp: i64::MAX,
             id: String::new(),
@@ -156,7 +158,7 @@ impl Archive {
         let rows:Vec<MessageRow>=self.sql().read(move |conn|{
             let mut rows=Vec::new();
             for source in sources {
-            rows.extend(diesel::sql_query(format!("{MESSAGE_SELECT} WHERE m.account=? AND {scope} AND CASE ? WHEN 'media' THEN json_extract(m.payload,'$.kind') IN ('image','video') WHEN 'links' THEN json_extract(m.payload,'$.kind') IN ('text','image','video','file') AND (json_extract(m.payload,'$.link_preview') IS NOT NULL OR json_extract(m.payload,'$.text') LIKE '%http://%' OR json_extract(m.payload,'$.text') LIKE '%https://%' OR json_extract(m.payload,'$.text') LIKE '%www.%') WHEN 'files' THEN json_extract(m.payload,'$.kind')='file' ELSE json_extract(m.payload,'$.kind')='audio' END AND (m.timestamp,m.id,m.sender)<(?,?,?) ORDER BY m.timestamp DESC,m.id DESC,m.sender DESC LIMIT 37"))
+            rows.extend(diesel::sql_query(format!("{select} WHERE m.account=? AND {scope} AND CASE ? WHEN 'media' THEN json_extract(m.payload,'$.kind') IN ('image','video') WHEN 'links' THEN json_extract(m.payload,'$.kind') IN ('text','image','video','file') AND (json_extract(m.payload,'$.link_preview') IS NOT NULL OR json_extract(m.payload,'$.text') LIKE '%http://%' OR json_extract(m.payload,'$.text') LIKE '%https://%' OR json_extract(m.payload,'$.text') LIKE '%www.%') WHEN 'files' THEN json_extract(m.payload,'$.kind')='file' ELSE json_extract(m.payload,'$.kind')='audio' END AND (m.timestamp,m.id,m.sender)<(?,?,?) ORDER BY m.timestamp DESC,m.id DESC,m.sender DESC LIMIT 37"))
                 .bind::<BigInt,_>(account).bind::<Text,_>(source).bind::<Text,_>(&aliases).bind::<Text,_>(&kind).bind::<BigInt,_>(cursor.timestamp).bind::<Text,_>(&cursor.id).bind::<Text,_>(&cursor.sender).load::<MessageRow>(conn).map_err(db_error)?);
             } Ok(rows)
         }).await?;
