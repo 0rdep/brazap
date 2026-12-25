@@ -1611,22 +1611,33 @@ impl Service {
             }
             _ => {}
         }
-        if matches!(
-            &*event,
-            Event::GroupUpdate(_)
-                | Event::ContactUpdate(_)
-                | Event::ContactRemoved(_)
-                | Event::LockChatUpdate(_)
-                | Event::Receipt(_)
-                | Event::PinUpdate(_)
-                | Event::MuteUpdate(_)
-                | Event::ArchiveUpdate(_)
-                | Event::StarUpdate(_)
-                | Event::MarkChatAsReadUpdate(_)
-                | Event::DeleteChatUpdate(_)
-                | Event::ClearChatUpdate(_)
-                | Event::DeleteMessageForMeUpdate(_)
-        ) {
+        // Each start replays these from a snapshot that keeps the current state, so logging
+        // them again only grows the table. Mutes are not replayed on start, and
+        // `restore_chat_settings` may need logged mutes and locks again, so those always stay.
+        let replayed = match &*event {
+            Event::MarkChatAsReadUpdate(update) => update.from_full_sync,
+            Event::PinUpdate(update) => update.from_full_sync,
+            Event::ArchiveUpdate(update) => update.from_full_sync,
+            _ => false,
+        };
+        if !replayed
+            && matches!(
+                &*event,
+                Event::GroupUpdate(_)
+                    | Event::ContactUpdate(_)
+                    | Event::ContactRemoved(_)
+                    | Event::LockChatUpdate(_)
+                    | Event::Receipt(_)
+                    | Event::PinUpdate(_)
+                    | Event::MuteUpdate(_)
+                    | Event::ArchiveUpdate(_)
+                    | Event::StarUpdate(_)
+                    | Event::MarkChatAsReadUpdate(_)
+                    | Event::DeleteChatUpdate(_)
+                    | Event::ClearChatUpdate(_)
+                    | Event::DeleteMessageForMeUpdate(_)
+            )
+        {
             self.archive
                 .event(
                     format!("{:?}", event.kind()),
