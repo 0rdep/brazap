@@ -948,7 +948,8 @@ async fn worker(
                 let watch = watcher.request("brazap/watch", cursor.clone());
                 match tokio::time::timeout(Duration::from_secs(40), watch).await {
                     Ok(Ok(next)) => {
-                        let recovered = cursor.is_null();
+                        // The first connection of a launch is not a recovery.
+                        let recovered = cursor.is_null() && failures > 0;
                         connected.get_or_insert_with(Instant::now);
                         if next != cursor {
                             cursor = next;
