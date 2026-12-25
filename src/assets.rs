@@ -143,7 +143,44 @@ impl Archive {
 }
 
 impl Service {
+    /// The kept bytes of a picture, after the same lock and view-once checks as any request.
+    async fn stored_picture(&self, chat: &str, sender: &str, id: &str) -> Result<Option<Vec<u8>>> {
+        let raw = self
+            .archive
+            .raw_message(chat.into(), sender.into(), id.into())
+            .await?;
+        ensure!(
+            !whatsapp_rust::prelude::MessageExt::is_view_once(&raw),
+            crate::content::VIEW_ONCE_LOCKED
+        );
+        // Checks the sender's lock too when the picture is a status.
+        self.archive
+            .media(chat.into(), sender.into(), id.into())
+            .await
+    }
+
     pub async fn asset(&self, request: AssetRequest) -> Result<Option<Asset>> {
+        let key = request.key();
+        let mut cached = self.archive.cached_asset(key.clone()).await?;
+        // Most photos open from the bytes already kept. Only these local reads share one
+        // identity lookup: a chat locked during a download must not be shown.
+        let mut stored = None;
+        if let AssetRequest::Image { chat, sender, id } = &request
+            && cached.as_ref().is_none_or(|c| c.expires_at <= now())
+        {
+            stored = self
+                .archive
+                .with_identities(self.stored_picture(chat, sender, id))
+                .await??;
+            if let Some(bytes) = &stored
+                && let Some(mime) = viewer_original(bytes)
+            {
+                return Ok(Some(Asset {
+                    mime: mime.into(),
+                    data: STANDARD.encode(bytes),
+                }));
+            }
+        }
         if let AssetRequest::Sticker { hash } = &request {
             self.archive.allow_sticker(hash).await?;
         }
@@ -192,8 +229,6 @@ impl Service {
             }
             _ => false,
         };
-        let key = request.key();
-        let mut cached = self.archive.cached_asset(key.clone()).await?;
         if cached.as_ref().is_none_or(|c| c.data.is_none()) {
             if let AssetRequest::Avatar { jid, .. } | AssetRequest::Profile { jid } = &request {
                 let prefix = if matches!(&request, AssetRequest::Profile { .. }) {
@@ -544,30 +579,40 @@ impl Service {
                 }
             }
             AssetRequest::Image { chat, sender, id } => {
-                let proto = self
-                    .archive
-                    .raw_message(chat.clone(), sender.clone(), id.clone())
-                    .await?;
-                let message = Message {
-                    id: id.clone(),
-                    chat: chat.clone(),
-                    sender: sender.clone(),
-                    from_me: sender == "self",
-                    timestamp: 0,
-                    text: String::new(),
-                    kind: "image".into(),
-                    file_name: None,
-                    mime: None,
-                    status: String::new(),
-                    has_media: false,
-                    ..Default::default()
-                };
-                let bytes = self.download_media(&message, proto).await?;
-                Some(if animated_sticker && animated_webp(&bytes) {
+                let bytes = if let Some(bytes) = stored {
                     bytes
                 } else {
-                    resize(bytes, 1800).await?
-                })
+                    let proto = self
+                        .archive
+                        .raw_message(chat.clone(), sender.clone(), id.clone())
+                        .await?;
+                    let message = Message {
+                        id: id.clone(),
+                        chat: chat.clone(),
+                        sender: sender.clone(),
+                        from_me: sender == "self",
+                        timestamp: 0,
+                        text: String::new(),
+                        kind: "image".into(),
+                        file_name: None,
+                        mime: None,
+                        status: String::new(),
+                        has_media: false,
+                        ..Default::default()
+                    };
+                    self.download_media(&message, proto).await?
+                };
+                if animated_sticker && animated_webp(&bytes) {
+                    Some(bytes)
+                } else if let Some(mime) = viewer_original(&bytes) {
+                    // The media archive already holds these bytes; keep no second copy.
+                    return Ok(Some(Asset {
+                        mime: mime.into(),
+                        data: STANDARD.encode(bytes),
+                    }));
+                } else {
+                    Some(viewer_copy(bytes).await?)
+                }
             }
         };
         let ttl = if matches!(
@@ -582,6 +627,8 @@ impl Service {
         };
         let mime = if data.as_deref().is_some_and(animated_webp) {
             "image/webp"
+        } else if data.as_deref().is_some_and(|b| b.starts_with(JPEG)) {
+            "image/jpeg"
         } else {
             "image/png"
         };
@@ -720,23 +767,92 @@ pub(crate) fn animated_webp(bytes: &[u8]) -> bool {
         && bytes[20] & 2 != 0
 }
 
+/// How a JPEG file starts.
+const JPEG: &[u8] = &[0xff, 0xd8, 0xff];
+/// The longest side of a picture sent to the viewer.
+const VIEWER_SIDE: u32 = 1800;
+/// Larger files, such as photos padded with metadata or an attached clip, are encoded again.
+const VIEWER_ORIGINAL_LIMIT: usize = 4 * 1024 * 1024;
+
+fn image_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(16384);
+    limits.max_image_height = Some(16384);
+    limits
+}
+
+/// The MIME type of a still picture the viewer can show as it was received. Reads only the
+/// header. Pictures with an EXIF rotation are left out: thumbnails ignore it and Rune's decoder
+/// applies it, so the picture would turn when it opened.
+fn viewer_original(bytes: &[u8]) -> Option<&'static str> {
+    use image::{
+        ImageDecoder, ImageFormat,
+        codecs::{jpeg::JpegDecoder, png::PngDecoder, webp::WebPDecoder},
+        metadata::Orientation,
+    };
+    if bytes.len() > VIEWER_ORIGINAL_LIMIT {
+        return None;
+    }
+    let input = Cursor::new(bytes);
+    let format = image::guess_format(bytes).ok()?;
+    let (animated, mut decoder): (bool, Box<dyn ImageDecoder + '_>) = match format {
+        ImageFormat::Jpeg => (false, Box::new(JpegDecoder::new(input).ok()?)),
+        ImageFormat::Png => {
+            // A compressed color profile can unpack to hundreds of megabytes in the UI.
+            let header = bytes.windows(4).position(|name| name == b"IDAT")?;
+            if bytes[..header].windows(4).any(|name| name == b"iCCP") {
+                return None;
+            }
+            let decoder = PngDecoder::with_limits(input, image_limits()).ok()?;
+            (decoder.is_apng().ok()?, Box::new(decoder))
+        }
+        ImageFormat::WebP => {
+            let decoder = WebPDecoder::new(input).ok()?;
+            (decoder.has_animation(), Box::new(decoder))
+        }
+        _ => return None,
+    };
+    let (width, height) = decoder.dimensions();
+    let fits = (1..=VIEWER_SIDE).contains(&width) && (1..=VIEWER_SIDE).contains(&height);
+    (!animated && fits && decoder.orientation().ok()? == Orientation::NoTransforms)
+        .then(|| format.to_mime_type())
+}
+
+fn decode(bytes: Vec<u8>) -> Result<image::DynamicImage> {
+    ensure!(
+        bytes.len() <= 64 * 1024 * 1024,
+        "Image is too large to preview"
+    );
+    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+    reader.limits(image_limits());
+    reader.decode().context("Unsupported image format")
+}
+
+/// A picture for the viewer, never enlarged. Only transparency needs a PNG.
+async fn viewer_copy(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        procwatch::alloc::tag_thread("image transforms");
+        let mut image = decode(bytes)?;
+        if image.width().max(image.height()) > VIEWER_SIDE {
+            image = image.thumbnail(VIEWER_SIDE, VIEWER_SIDE);
+        }
+        let mut output = Cursor::new(Vec::new());
+        if image.color().has_alpha() {
+            image.write_to(&mut output, image::ImageFormat::Png)?;
+        } else {
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 90)
+                .encode_image(&image.into_rgb8())?;
+        }
+        Ok(output.into_inner())
+    })
+    .await?
+}
+
 async fn resize(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         procwatch::alloc::tag_thread("image transforms");
-        ensure!(
-            bytes.len() <= 64 * 1024 * 1024,
-            "Image is too large to preview"
-        );
-        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-        let mut limits = image::Limits::default();
-        limits.max_alloc = Some(256 * 1024 * 1024);
-        limits.max_image_width = Some(16384);
-        limits.max_image_height = Some(16384);
-        reader.limits(limits);
-        let image = reader
-            .decode()
-            .context("Unsupported image format")?
-            .thumbnail(side, side);
+        let image = decode(bytes)?.thumbnail(side, side);
         let mut output = Cursor::new(Vec::new());
         image.write_to(&mut output, image::ImageFormat::Png)?;
         Ok(output.into_inner())
