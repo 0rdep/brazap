@@ -1,6 +1,7 @@
 //! A phone JID and its current WhatsApp LID address the same conversation.
 //! Keep original archive keys intact; combine aliases only in application views.
 use crate::{
+    identity_cache::Mapping,
     model::{Chat, Message},
     storage::{Archive, db_error, display_identity, meaningful_name},
 };
@@ -10,6 +11,7 @@ use diesel::{
     sql_types::{BigInt, Text},
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
@@ -27,15 +29,6 @@ pub(crate) struct Identities {
     unconfirmed: HashSet<String>,
     locked_addresses: HashSet<String>,
     own: HashSet<String>,
-}
-#[derive(QueryableByName)]
-struct Mapping {
-    #[diesel(sql_type=Text)]
-    lid: String,
-    #[diesel(sql_type=Text)]
-    phone_number: String,
-    #[diesel(sql_type=BigInt)]
-    unconfirmed: i64,
 }
 #[derive(QueryableByName)]
 struct Lock {
@@ -83,17 +76,23 @@ pub(crate) struct MessageSource {
     pub sender: String,
 }
 
-fn normalize(jid: &str) -> String {
-    if jid == "self" {
+fn normalize(jid: &str) -> Cow<'_, str> {
+    // Most addresses are a bare number at one of these, which parsing keeps.
+    let plain = jid.split_once('@').is_some_and(|(user, server)| {
+        !user.is_empty()
+            && user.bytes().all(|b| b.is_ascii_digit())
+            && matches!(server, "lid" | "s.whatsapp.net" | "g.us")
+    });
+    if plain || jid == "self" {
         return jid.into();
     }
     jid.parse::<whatsapp_rust::Jid>()
-        .map(|j| j.to_non_ad().to_string())
+        .map(|j| j.to_non_ad().to_string().into())
         .unwrap_or_else(|_| jid.into())
 }
 fn address(value: &str, server: &str) -> Option<String> {
     let jid = if value.contains('@') {
-        normalize(value)
+        normalize(value).into_owned()
     } else {
         format!("{value}@{server}")
     };
@@ -177,7 +176,7 @@ impl Identities {
     /// `jid`, they are kept, hidden like the rest of the locked chat.
     pub(crate) fn skips_archive(&self, jid: &str) -> bool {
         if self.unconfirmed.contains(&self.canonical(jid)) {
-            self.locked_addresses.contains(&normalize(jid))
+            self.locked_addresses.contains(normalize(jid).as_ref())
         } else {
             self.is_locked(jid)
         }
@@ -191,7 +190,10 @@ impl Identities {
     }
     pub(crate) fn canonical(&self, jid: &str) -> String {
         let jid = normalize(jid);
-        self.canonical.get(&jid).cloned().unwrap_or(jid)
+        self.canonical
+            .get(jid.as_ref())
+            .cloned()
+            .unwrap_or_else(|| jid.into_owned())
     }
     pub(crate) fn aliases(&self, jid: &str) -> Vec<String> {
         let canonical = self.canonical(jid);
@@ -420,14 +422,24 @@ impl Identities {
         result
     }
 
-    /// Reads the whole view in the caller's snapshot. `stamp` is from the same one.
+    /// Builds the view in the caller's snapshot. Besides `stamp` and `mappings`,
+    /// it may read only what `identity_cache::COUNTED` lists; SQLite checks that.
     pub(crate) fn load(
         conn: &mut SqliteConnection,
         account: i64,
         stamp: &crate::identity_cache::Stamp,
+        mappings: Vec<Mapping>,
     ) -> QueryResult<Self> {
-        let rows=diesel::sql_query("SELECT lid,phone_number,updated_at<0 AS unconfirmed FROM (SELECT lid,phone_number,updated_at FROM lid_pn_mapping WHERE device_id=? UNION ALL SELECT lid,phone_number,updated_at FROM brazap_identity_links WHERE account=?) ORDER BY updated_at DESC,lid")
-            .bind::<BigInt,_>(account).bind::<BigInt,_>(account).load::<Mapping>(conn)?;
+        let mut rows = mappings;
+        rows.extend(
+            diesel::sql_query(
+                "SELECT lid,phone_number,updated_at FROM brazap_identity_links WHERE account=?",
+            )
+            .bind::<BigInt, _>(account)
+            .load::<Mapping>(conn)?,
+        );
+        // Newest first; at a tie the library's comes before Brazap's own.
+        rows.sort_by(|a, b| (b.updated_at, &a.lid).cmp(&(a.updated_at, &b.lid)));
         let sources = diesel::sql_query("SELECT jid FROM brazap_chats WHERE account=?")
             .bind::<BigInt, _>(account)
             .load::<SourceChat>(conn)?;
@@ -457,7 +469,7 @@ impl Identities {
             used.insert(pn.clone());
             identities.canonical.insert(pn.clone(), lid.clone());
             identities.canonical.insert(lid.clone(), lid.clone());
-            if row.unconfirmed != 0 {
+            if row.updated_at <= UNCONFIRMED {
                 identities.unconfirmed.insert(lid.clone());
             }
             identities.peers.insert(lid.clone(), vec![lid, pn]);
@@ -484,7 +496,9 @@ impl Identities {
         for lock in locks {
             let jid = identities.canonical(&lock.jid);
             if lock.locked != 0 && identities.unconfirmed.contains(&jid) {
-                identities.locked_addresses.insert(normalize(&lock.jid));
+                identities
+                    .locked_addresses
+                    .insert(normalize(&lock.jid).into_owned());
             }
             identities.chat_locks.insert(jid, lock.locked != 0);
         }
