@@ -174,16 +174,12 @@ impl Queue {
         Ok(Some(s))
     }
 
-    /// The rows of the saved list, without opening it: the server decides what is shown.
-    pub fn saved_chats(&mut self) -> Result<Vec<Value>> {
-        let Some(row) = diesel::sql_query("SELECT data FROM cache WHERE chat=''")
+    /// The saved list as stored, without opening it: the server decides what is shown.
+    pub fn saved_list(&mut self) -> Result<Option<String>> {
+        let row = diesel::sql_query("SELECT data FROM cache WHERE chat=''")
             .get_result::<Body>(&mut self.db)
-            .optional()?
-        else {
-            return Ok(Vec::new());
-        };
-        let mut saved: Value = serde_json::from_str(&row.data)?;
-        Ok(serde_json::from_value(saved["chats"].take())?)
+            .optional()?;
+        Ok(row.map(|row| row.data))
     }
 
     pub fn observe(&mut self, s: &Snapshot) -> Result<()> {

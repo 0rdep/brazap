@@ -2,8 +2,10 @@ use super::*;
 use std::{process::Stdio, time::Duration};
 use tokio::{
     process::{Child, Command},
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Semaphore, oneshot},
 };
+
+type Request<'a> = crate::ipc::socket::Request<'a>;
 
 pub(crate) struct Client {
     host: String,
@@ -12,8 +14,8 @@ pub(crate) struct Client {
     slots: Semaphore,
     idle: Mutex<Vec<Channel>>,
     sync: Mutex<Option<Channel>>,
-    /// Chats the desktop saved, until the first sync uses them.
-    saved: std::sync::Mutex<Vec<Value>>,
+    /// What the desktop saved, until the first sync uses it.
+    saved: std::sync::Mutex<Option<oneshot::Receiver<delta::Saved>>>,
 }
 
 struct Channel {
@@ -26,7 +28,7 @@ struct Channel {
 
 impl Client {
     pub(crate) async fn call_channel(&self) -> Result<tokio::io::DuplexStream> {
-        let mut channel = self.connect(false, &mut None).await?;
+        let mut channel = self.connect(false, None).await?;
         write_message(
             &mut channel.output,
             &json!({"method":"brazap/direct-call/1"}),
@@ -58,14 +60,22 @@ impl Client {
         })
     }
 
-    pub(crate) fn resume(&self, chats: Vec<Value>) {
-        if let Ok(mut saved) = self.saved.lock() {
-            *saved = chats;
+    /// Prepare the saved list while the first sync is connecting.
+    pub(crate) fn resume(&self, list: Option<String>) {
+        let (ready, saved) = oneshot::channel();
+        if let Some(list) = list {
+            tokio::task::spawn_blocking(move || match delta::Saved::read(&list) {
+                Ok(list) => drop(ready.send(list)),
+                Err(error) => log::warn!("Could not read the saved chat list: {error:#}"),
+            });
+        }
+        if let Ok(mut slot) = self.saved.lock() {
+            *slot = Some(saved);
         }
     }
 
-    /// A new WSS link carries `first` with the credentials and takes it.
-    async fn connect(&self, sync: bool, first: &mut Option<Vec<u8>>) -> Result<Channel> {
+    /// A new WSS link carries `request` along with the credentials.
+    async fn connect(&self, sync: bool, request: Option<Request<'_>>) -> Result<Channel> {
         while let Some(mut channel) = if sync {
             self.sync.lock().await.take()
         } else {
@@ -89,8 +99,8 @@ impl Client {
             }
         }
         let mut channel = if let Some(key) = &self.key {
-            let stream = if let Some(request) = first.take() {
-                crate::ipc::socket::connect_with(&self.host, self.demo, key, &request).await?
+            let stream = if let Some(request) = request {
+                crate::ipc::socket::connect_with(&self.host, self.demo, key, request).await?
             } else {
                 crate::ipc::socket::connect(&self.host, self.demo, key, None).await?
             };
@@ -181,33 +191,45 @@ impl Client {
             Some(self.slots.acquire().await?)
         };
         // Only the first sync tries this. Any later attempt is a plain, full one.
-        let saved = match self.saved.lock() {
-            Ok(mut saved) if sync => std::mem::take(&mut *saved),
-            _ => Vec::new(),
+        let mut saved = match self.saved.lock() {
+            Ok(mut saved) if sync => saved.take(),
+            _ => None,
         };
-        let mut first = None;
-        if !saved.is_empty() {
-            header["params"]["known"] = json!(delta::known(&saved));
-            let mut bytes = serde_json::to_vec(&header)?;
+        let first = saved.is_some();
+        let (mut sent, mut rows) = (false, None);
+        let mut compose = || {
+            sent = true;
+            let mut header = header.clone();
+            // Hashes that are not ready yet would cost more than they save.
+            if let Some(Ok(list)) = saved.as_mut().map(|saved| saved.try_recv()) {
+                header["params"]["known"] = json!(list.known);
+                rows = Some(list.rows);
+            }
+            let mut bytes = serde_json::to_vec(&header).unwrap_or_default();
             bytes.push(b'\n');
-            first = Some(bytes);
-        }
-        let mut resumed = first.is_some();
+            bytes
+        };
+        let mut refused = false;
         let mut channel = tokio::time::timeout(Duration::from_secs(12), async {
-            match self.connect(sync, &mut first).await {
+            let request: Option<Request> = if first { Some(&mut compose) } else { None };
+            match self.connect(sync, request).await {
                 Err(error) if error.is::<crate::ipc::socket::NoVerdict>() => {
-                    resumed = false;
-                    self.connect(sync, &mut None).await
+                    refused = true;
+                    self.connect(sync, None).await
                 }
                 result => result,
             }
         })
         .await??;
-        let sent = resumed && first.is_none();
-        if resumed {
-            channel.baseline = json!({"chats":saved});
-        } else if sync && let Some(params) = header["params"].as_object_mut() {
-            params.remove("known");
+        if first && self.key.is_none() {
+            channel.output.write_all(&compose()).await?;
+            channel.output.flush().await?;
+        }
+        if refused {
+            (sent, rows) = (false, None);
+        }
+        if let Some(rows) = rows {
+            channel.baseline = json!({"chats":rows});
         }
         let exchange = async {
             if let Some(path) = &path

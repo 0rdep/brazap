@@ -887,8 +887,8 @@ async fn worker(
         && let Some(q) = queue.as_mut()
     {
         // Never shown here: it only spares the first sync the rows that did not change.
-        match tokio::task::block_in_place(|| q.saved_chats()) {
-            Ok(chats) => remote.resume(chats),
+        match tokio::task::block_in_place(|| q.saved_list()) {
+            Ok(saved) => remote.resume(saved),
             Err(error) => log::warn!("Could not read the saved chat list: {error:#}"),
         }
     }

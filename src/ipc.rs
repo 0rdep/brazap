@@ -286,11 +286,11 @@ impl Local {
 }
 
 impl Remote {
-    /// Chats kept by this desktop, so its first sync transfers only the ones that changed.
+    /// The list saved by this desktop, so its first sync transfers only the chats that changed.
     #[cfg(feature = "desktop")]
-    pub(crate) fn resume(&self, chats: Vec<Value>) {
+    pub(crate) fn resume(&self, saved: Option<String>) {
         if let Transport::Network(client) = &self.0 {
-            client.resume(chats);
+            client.resume(saved);
         }
     }
 

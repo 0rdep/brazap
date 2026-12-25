@@ -32,9 +32,21 @@ fn row_hash(row: &Value) -> [u8; ROW_HASH] {
     hash
 }
 
+/// The chats of a saved list and their hashes.
 #[cfg(feature = "desktop")]
-pub(super) fn known(rows: &[Value]) -> String {
-    STANDARD.encode(rows.iter().flat_map(row_hash).collect::<Vec<_>>())
+pub(super) struct Saved {
+    pub rows: Vec<Value>,
+    pub known: String,
+}
+
+#[cfg(feature = "desktop")]
+impl Saved {
+    pub fn read(list: &str) -> Result<Self> {
+        let mut list: Value = serde_json::from_str(list)?;
+        let rows: Vec<Value> = serde_json::from_value(list["chats"].take())?;
+        let known = STANDARD.encode(rows.iter().flat_map(row_hash).collect::<Vec<_>>());
+        Ok(Self { rows, known })
+    }
 }
 
 // Keep unchanged top-level fields. For chat/message lists refer to rows by
