@@ -943,23 +943,26 @@ async fn worker(
         assets.spawn(async move {
             let mut cursor = Value::Null;
             let mut failures = 0u32;
+            let mut connected: Option<Instant> = None;
             loop {
                 let watch = watcher.request("brazap/watch", cursor.clone());
                 match tokio::time::timeout(Duration::from_secs(40), watch).await {
                     Ok(Ok(next)) => {
-                        // The first answer only proves that the server is back.
-                        // Keep backing off until a connection survives longer.
                         let recovered = cursor.is_null();
-                        if !recovered {
-                            failures = 0;
-                        }
+                        connected.get_or_insert_with(Instant::now);
                         if next != cursor {
                             cursor = next;
                             let _ = dirty.send(recovered).await;
                         }
                     }
                     _ => {
-                        failures = failures.saturating_add(1);
+                        // Every return costs a full list. A link that dropped
+                        // again within seconds starts at the longest delay.
+                        failures = match connected.take() {
+                            Some(at) if at.elapsed() >= retry_delay(u32::MAX) => 1,
+                            Some(_) => 3,
+                            None => failures.saturating_add(1),
+                        };
                         tokio::time::sleep(watch_delay(failures)).await;
                         cursor = Value::Null;
                     }
@@ -989,6 +992,8 @@ async fn worker(
     // The pending request started before the server came back.
     let mut snapshot_outdated = false;
     let mut last_recovery: Option<Instant> = None;
+    // A slow first list keeps loading behind the saved one.
+    let mut saved_list_at = network.then(|| tokio::time::Instant::now() + Duration::from_secs(18));
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
     call_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut preview_call: Option<crate::calling::LiveCall> = None;
@@ -1020,6 +1025,14 @@ async fn worker(
                     denied=false;force_refresh=true;snapshot_retry_at=None;interval.reset_immediately();
                 }else if !result.is_err_and(|e|e.is_cancelled()){
                     emit(&events,&wake,Event::LinkFailed);
+                }
+            }
+            _=tokio::time::sleep_until(saved_list_at.unwrap_or_else(tokio::time::Instant::now)),if saved_list_at.is_some() && !snapshot_loaded && !denied=>{
+                saved_list_at=None;
+                if let Some(q)=queue.as_mut() && !q.opened() && let Ok(Some(snapshot))=q.cached(selected.as_deref()) {
+                    snapshot_loaded=true;
+                    emit(&events,&wake,Event::Snapshot(snapshot,Instant::now()));
+                    let _=q.report();
                 }
             }
             Some(recovered)=changes.recv(),if network && !denied=>{

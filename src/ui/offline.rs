@@ -147,6 +147,12 @@ impl Queue {
         self.emit(Event::Queued(Vec::new()));
         Ok(())
     }
+
+    /// Whether a saved or fresh list was already shown.
+    pub fn opened(&self) -> bool {
+        self.scope.is_some()
+    }
+
     pub fn cached(&mut self, chat: Option<&str>) -> Result<Option<Snapshot>> {
         let Some(row) = diesel::sql_query("SELECT data FROM cache WHERE chat=''")
             .get_result::<Body>(&mut self.db)
