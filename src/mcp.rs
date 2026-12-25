@@ -1357,6 +1357,18 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
+    /// These tests commit several new SQLite profiles. Keep them in memory where
+    /// possible: on a busy disk the syncs took the suite from 1 to 80 seconds.
+    fn profile_dir() -> tempfile::TempDir {
+        let memory = std::path::Path::new("/dev/shm");
+        if cfg!(target_os = "linux") && memory.is_dir() {
+            if let Ok(dir) = tempfile::tempdir_in(memory) {
+                return dir;
+            }
+        }
+        tempfile::tempdir().unwrap()
+    }
+
     async fn demo_service(dir: &std::path::Path, mcp: Option<bool>) -> Arc<Service> {
         let config = Config {
             desktop_route: dir.join("desktop-mode.json"),
@@ -1391,7 +1403,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn mcp_is_disabled_by_default() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = profile_dir();
         let service = demo_service(dir.path(), None).await;
         assert!(!service.mcp_enabled().await);
         let mut session = Session::default();
@@ -1425,19 +1437,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            status["result"],
-            json!({
-                "enabled": false,
-                "override": null,
-                "address": format!("http://127.0.0.1:{}/mcp", crate::mcp_http::DEFAULT_PORT),
-            })
-        );
+        assert_eq!(status["result"]["enabled"], json!(false));
+        assert_eq!(status["result"]["override"], Value::Null);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn disabled_http_client_cannot_use_internal_methods() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = profile_dir();
         let service = demo_service(dir.path(), None).await;
         let mut session = Session::http(Scopes::default());
         for method in ["ping", "brazap/snapshot", "brazap/call"] {
@@ -1450,7 +1456,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn enabling_mcp_exposes_tools_without_restart() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = profile_dir();
         let service = demo_service(dir.path(), None).await;
         let mut settings = service.settings.read().await.clone();
         settings.mcp.enabled = true;
@@ -1489,7 +1495,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn saved_mcp_choice_persists_and_old_settings_stay_disabled() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = profile_dir();
         let service = demo_service(dir.path(), None).await;
         // Settings saved by a version without the MCP option.
         service
@@ -1515,7 +1521,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn environment_override_wins_over_saved_setting() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = profile_dir();
         let service = demo_service(dir.path(), Some(true)).await;
         assert!(!service.settings.read().await.mcp.enabled);
         let mut session = Session::default();

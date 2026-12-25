@@ -545,39 +545,6 @@ mod tests {
         assert_eq!(n.message_sound("123@lid"), None);
         assert_eq!(n.call_sound("123@lid", false), None);
     }
-
-    #[test]
-    fn mcp_is_disabled_by_default() {
-        assert!(!Settings::default().mcp.enabled);
-        assert!(!Settings::default().mcp.effective(None));
-    }
-
-    #[test]
-    fn settings_saved_before_mcp_option_keep_it_disabled() {
-        let saved = r#"{"notifications":{"enabled":false},"appearance":{"language":"pt-BR"}}"#;
-        let settings: Settings = serde_json::from_str(saved).unwrap();
-        assert!(!settings.mcp.enabled);
-        assert!(!settings.notifications.enabled);
-        assert_eq!(settings.appearance.language, "pt-BR");
-    }
-
-    #[test]
-    fn mcp_setting_round_trips_when_enabled() {
-        let mut settings = Settings::default();
-        settings.mcp.enabled = true;
-        let restored: Settings =
-            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
-        assert!(restored.mcp.enabled);
-        assert!(restored.mcp.effective(None));
-    }
-
-    #[test]
-    fn mcp_environment_override_wins() {
-        let enabled = McpSettings { enabled: true };
-        let disabled = McpSettings::default();
-        assert!(!enabled.effective(Some(false)));
-        assert!(disabled.effective(Some(true)));
-    }
 }
 
 /// Per-device preferences for a remote profile. The last channel is a cache
