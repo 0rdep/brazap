@@ -95,6 +95,12 @@ pub(crate) struct CachedAsset {
     pub(crate) expires_at: i64,
 }
 
+struct LocalAsset {
+    cached: Option<CachedAsset>,
+    animated_sticker: bool,
+    stored: Option<Vec<u8>>,
+}
+
 impl Archive {
     pub(crate) async fn cached_asset(&self, key: String) -> Result<Option<CachedAsset>> {
         let account = self.account as i64;
@@ -221,56 +227,20 @@ impl Service {
         });
     }
 
-    /// The kept bytes of a picture, after the same lock and view-once checks as any request.
-    async fn stored_picture(&self, chat: &str, sender: &str, id: &str) -> Result<Option<Vec<u8>>> {
-        let raw = self
-            .archive
-            .raw_message(chat.into(), sender.into(), id.into())
-            .await?;
-        ensure!(
-            !whatsapp_rust::prelude::MessageExt::is_view_once(&raw),
-            crate::content::VIEW_ONCE_LOCKED
-        );
-        // Checks the sender's lock too when the picture is a status.
-        self.archive
-            .media(chat.into(), sender.into(), id.into())
-            .await
-    }
-
-    /// Reads a cached asset, or fetches and stores it when it is missing or expired.
-    async fn load_asset(&self, request: AssetRequest) -> Result<Option<Asset>> {
-        let key = request.key();
-        let mut cached = self.archive.cached_asset(key.clone()).await?;
-        // Most photos open from the bytes already kept. Only these local reads share one
-        // identity lookup: a chat locked during a download must not be shown.
-        let mut stored = None;
-        if let AssetRequest::Image { chat, sender, id } = &request
-            && cached.as_ref().is_none_or(|c| c.expires_at <= now())
-        {
-            stored = self
-                .archive
-                .with_identities(self.stored_picture(chat, sender, id))
-                .await??;
-            if let Some(bytes) = &stored
-                && let Some(photo) = viewer_original(bytes)
-            {
-                return Ok(Some(Asset {
-                    mime: "image/jpeg".into(),
-                    data: STANDARD.encode(photo),
-                }));
-            }
-        }
-        if let AssetRequest::Sticker { hash } = &request {
+    /// Check access before reading any cached or original bytes. Only these local
+    /// reads may share an identity lookup, never the wait for a download.
+    async fn local_asset(&self, request: &AssetRequest, key: String) -> Result<LocalAsset> {
+        if let AssetRequest::Sticker { hash } = request {
             self.archive.allow_sticker(hash).await?;
         }
         if let AssetRequest::Thumbnail { chat, sender, .. }
         | AssetRequest::Image { chat, sender, .. }
-        | AssetRequest::LinkPreview { chat, sender, .. } = &request
+        | AssetRequest::LinkPreview { chat, sender, .. } = request
             && chat == crate::stories::CHAT
         {
             self.archive.allow_chat(sender).await?;
         }
-        let jid = match &request {
+        let jid = match request {
             AssetRequest::Avatar { jid, .. } | AssetRequest::Profile { jid } => Some(jid.as_str()),
             AssetRequest::Thumbnail { chat, .. }
             | AssetRequest::Image { chat, .. }
@@ -281,7 +251,7 @@ impl Service {
         if let Some(jid) = jid {
             self.archive.allow_chat(jid).await?;
         }
-        let animated_sticker = match &request {
+        let animated_sticker = match request {
             AssetRequest::Thumbnail { chat, sender, id }
             | AssetRequest::Image { chat, sender, id } => {
                 let raw = self
@@ -307,6 +277,37 @@ impl Service {
                 }
             }
             _ => false,
+        };
+        let cached = self.archive.cached_asset(key).await?;
+        let stored = if let AssetRequest::Image { chat, sender, id } = request
+            && cached.as_ref().is_none_or(|c| c.expires_at <= now())
+        {
+            // Opening the original also restarts the media retention clock.
+            self.archive
+                .media(chat.clone(), sender.clone(), id.clone())
+                .await?
+        } else {
+            None
+        };
+        Ok(LocalAsset {
+            cached,
+            animated_sticker,
+            stored,
+        })
+    }
+
+    /// Reads a cached asset, or fetches and stores it when it is missing or expired.
+    async fn load_asset(&self, request: AssetRequest) -> Result<Option<Asset>> {
+        let key = request.key();
+        let lookup = self.local_asset(&request, key.clone());
+        let LocalAsset {
+            mut cached,
+            animated_sticker,
+            stored,
+        } = if matches!(request, AssetRequest::Image { .. }) {
+            self.archive.with_identities(lookup).await??
+        } else {
+            lookup.await?
         };
         if cached.as_ref().is_none_or(|c| c.data.is_none()) {
             if let AssetRequest::Avatar { jid, .. } | AssetRequest::Profile { jid } = &request {
@@ -690,7 +691,7 @@ impl Service {
                         data: STANDARD.encode(photo),
                     }));
                 } else {
-                    Some(viewer_copy(bytes).await?)
+                    Some(resize(bytes, VIEWER_SIDE).await?)
                 }
             }
         };
@@ -852,94 +853,23 @@ pub(crate) fn animated_webp(bytes: &[u8]) -> bool {
         && bytes[20] & 2 != 0
 }
 
-/// How a JPEG file starts.
-const JPEG: &[u8] = &[0xff, 0xd8, 0xff];
-/// The longest side of a picture sent to the viewer.
 const VIEWER_SIDE: u32 = 1800;
-/// Larger files, such as photos padded with metadata or an attached clip, are encoded again.
-const VIEWER_ORIGINAL_LIMIT: usize = 4 * 1024 * 1024;
 
-fn image_limits() -> image::Limits {
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(256 * 1024 * 1024);
-    limits.max_image_width = Some(16384);
-    limits.max_image_height = Some(16384);
-    limits
-}
-
-/// A JPEG the viewer can show with its picture data as received, or `None` when it must be encoded
-/// again. Reads only the header. Rune applies EXIF rotations and color profiles, which thumbnails
-/// ignore, so rotated photos are left out and profiles are removed: a photo must not turn or change
-/// color when it opens.
-fn viewer_original(bytes: &[u8]) -> Option<Vec<u8>> {
-    use image::{ImageDecoder, codecs::jpeg::JpegDecoder, metadata::Orientation};
-    if bytes.len() > VIEWER_ORIGINAL_LIMIT || !bytes.starts_with(JPEG) {
+/// Pass ordinary JPEGs to Rune without changing their pixels. Rune applies
+/// orientation and color profiles, unlike the thumbnail encoder. Keep using the
+/// normal conversion for tagged photos, large files and every other format.
+fn viewer_original(bytes: &[u8]) -> Option<&[u8]> {
+    use image::{ImageDecoder, codecs::jpeg::JpegDecoder};
+    if bytes.len() > 4 * 1024 * 1024 || !bytes.starts_with(b"\xff\xd8\xff") {
         return None;
     }
-    let photo = without_color_profile(bytes);
-    let mut decoder = JpegDecoder::new(Cursor::new(&photo)).ok()?;
+    let mut decoder = JpegDecoder::new(Cursor::new(bytes)).ok()?;
     let (width, height) = decoder.dimensions();
-    let fits = (1..=VIEWER_SIDE).contains(&width) && (1..=VIEWER_SIDE).contains(&height);
-    (fits
-        && decoder.icc_profile().ok()?.is_none()
-        && decoder.orientation().ok()? == Orientation::NoTransforms)
-        .then_some(photo)
-}
-
-/// Copies a JPEG without the color profile segments of its header.
-fn without_color_profile(jpeg: &[u8]) -> Vec<u8> {
-    const START_OF_SCAN: u8 = 0xda;
-    const APP2: u8 = 0xe2;
-    let mut output = Vec::with_capacity(jpeg.len());
-    let (start, mut rest) = jpeg.split_at(2);
-    output.extend_from_slice(start);
-    while let [0xff, marker, high, low, ..] = *rest
-        && marker != START_OF_SCAN
-        && let Some((segment, after)) =
-            rest.split_at_checked(2 + usize::from(u16::from_be_bytes([high, low])))
-    {
-        if marker != APP2
-            || !segment
-                .get(4..)
-                .is_some_and(|data| data.starts_with(b"ICC_PROFILE\0"))
-        {
-            output.extend_from_slice(segment);
-        }
-        rest = after;
-    }
-    output.extend_from_slice(rest);
-    output
-}
-
-fn decode(bytes: Vec<u8>) -> Result<image::DynamicImage> {
-    ensure!(
-        bytes.len() <= 64 * 1024 * 1024,
-        "Image is too large to preview"
-    );
-    let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
-    reader.limits(image_limits());
-    reader.decode().context("Unsupported image format")
-}
-
-/// A picture for the viewer, never enlarged. Photos stay JPEG; anything else keeps every pixel.
-async fn viewer_copy(bytes: Vec<u8>) -> Result<Vec<u8>> {
-    tokio::task::spawn_blocking(move || {
-        procwatch::alloc::tag_thread("image transforms");
-        let photo = bytes.starts_with(JPEG);
-        let mut image = decode(bytes)?;
-        if image.width().max(image.height()) > VIEWER_SIDE {
-            image = image.thumbnail(VIEWER_SIDE, VIEWER_SIDE);
-        }
-        let mut output = Cursor::new(Vec::new());
-        if photo {
-            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 90)
-                .encode_image(&image.into_rgb8())?;
-        } else {
-            image.write_to(&mut output, image::ImageFormat::Png)?;
-        }
-        Ok(output.into_inner())
-    })
-    .await?
+    ((1..=VIEWER_SIDE).contains(&width)
+        && (1..=VIEWER_SIDE).contains(&height)
+        && decoder.exif_metadata().ok()?.is_none()
+        && decoder.icc_profile().ok()?.is_none())
+    .then_some(bytes)
 }
 
 async fn resize(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>> {
@@ -954,7 +884,20 @@ async fn resize_preview(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>> {
 async fn resize_as(bytes: Vec<u8>, side: u32, jpeg: bool) -> Result<Vec<u8>> {
     tokio::task::spawn_blocking(move || {
         procwatch::alloc::tag_thread("image transforms");
-        let image = decode(bytes)?.thumbnail(side, side);
+        ensure!(
+            bytes.len() <= 64 * 1024 * 1024,
+            "Image is too large to preview"
+        );
+        let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_alloc = Some(256 * 1024 * 1024);
+        limits.max_image_width = Some(16384);
+        limits.max_image_height = Some(16384);
+        reader.limits(limits);
+        let image = reader
+            .decode()
+            .context("Unsupported image format")?
+            .thumbnail(side, side);
         let mut output = Cursor::new(Vec::new());
         // Many opaque images still carry an alpha channel, so look at the pixels.
         if jpeg && image.pixels().all(|(_, _, pixel)| pixel.0[3] == u8::MAX) {
