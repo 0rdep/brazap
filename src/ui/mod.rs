@@ -1379,7 +1379,7 @@ async fn worker(
                         }
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let method=match action {"devices"|"device_decide"|"revoke"|"invite"=>"brazap/devices","get"=>"brazap/settings","save"=>"brazap/settings/save","patch"=>"brazap/settings/patch","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing",_=>"brazap/updates"};
+                            let method=match action {"devices"|"device_decide"|"revoke"|"invite"=>"brazap/devices","get"|"usage"=>"brazap/settings","save"=>"brazap/settings/save","patch"=>"brazap/settings/patch","privacy"=>"brazap/privacy","privacy_set"=>"brazap/privacy/set","clear"=>"brazap/cache/clear","logout"=>"brazap/logout","typing"=>"brazap/typing",_=>"brazap/updates"};
                             let mut result=remote.request(method,args).await.map_err(|e|format!("{e:#}"));
                             if action=="privacy_set" && result.is_ok(){result=remote.request("brazap/privacy",json!({})).await.map_err(|e|format!("{e:#}"));}
                             if action!="typing" {emit(&events,&wake,Event::Preferences(action,result));}
