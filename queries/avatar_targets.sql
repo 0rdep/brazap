@@ -1,5 +1,7 @@
--- Only fetch expired or missing avatars. A fresh negative cache entry also
--- suppresses a lookup. Leave the BLOBs in SQLite until an image is requested.
+-- Only fetch missing avatars, invalidated ones (expires_at=0) and expired "no
+-- photo" entries. An expired photo refreshes when it is requested. A fresh
+-- negative cache entry also suppresses a lookup. Leave the BLOBs in SQLite until
+-- an image is requested.
 WITH targets AS (
     SELECT jid,MAX(common_group) AS common_group
     FROM (
@@ -16,5 +18,6 @@ WITH targets AS (
 SELECT jid,common_group FROM targets t
 WHERE NOT EXISTS (
     SELECT 1 FROM brazap_assets a
-    WHERE a.account=?1 AND a.key='avatar:' || t.jid AND a.expires_at>?2
+    WHERE a.account=?1 AND a.key='avatar:' || t.jid
+        AND (a.expires_at>?2 OR (a.data IS NOT NULL AND a.expires_at>0))
 )

@@ -249,6 +249,8 @@ impl Archive {
                 conn.batch_execute(include_str!("../migrations/032_hidden_stickers.sql"))
                     .map_err(db_error)?;
                 conn.batch_execute(include_str!("../migrations/033_delivery.sql")).map_err(db_error)?;
+                conn.batch_execute(include_str!("../migrations/034_pending_sends.sql"))
+                    .map_err(db_error)?;
                 crate::transcription::upgrade_schema(conn)
             })
             .await?;
