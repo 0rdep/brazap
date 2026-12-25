@@ -854,7 +854,9 @@ struct AvatarTarget {
     common_group: Option<String>,
 }
 impl Service {
-    /// Populate the durable small-avatar cache gradually; decoded UI images stay lazy.
+    /// Gradually looks up avatars that are missing or invalidated, and people whose "no
+    /// photo" entry expired. An expired photo waits for `asset` to show and refresh it.
+    /// Decoded UI images stay lazy.
     pub(crate) async fn warm_avatars(self: std::sync::Arc<Self>) -> Result<()> {
         use std::sync::atomic::AtomicBool;
         struct Guard<'a>(&'a AtomicBool);
