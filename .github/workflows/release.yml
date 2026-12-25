@@ -69,6 +69,7 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJSON(needs.platforms.outputs.matrix) }}
     permissions:
+      actions: write # Prune superseded caches.
       contents: write
     uses: ./.github/workflows/release-platform.yml
     secrets: inherit

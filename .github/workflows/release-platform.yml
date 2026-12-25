@@ -15,7 +15,6 @@ permissions:
 
 env:
   DEV_BUILD: ${{ github.ref == 'refs/heads/dev' }}
-  CARGO_BUILD_JOBS: 2
   CARGO_TERM_COLOR: always
   SCCACHE_VERSION: v0.21.0
 
@@ -164,7 +163,7 @@ jobs:
           if [[ "$DEV_BUILD" == true ]]; then
             # rust-cache sets this to 0. Only the application needs incremental state.
             # Cargo 1.99 also suppresses incremental compilation when CI is set.
-            unset CI CARGO_INCREMENTAL CARGO_BUILD_JOBS
+            unset CI CARGO_INCREMENTAL
             export SCCACHE_ALLOW_INCREMENTAL=1
             export CARGO_PROFILE_RELEASE_LTO=off
             # Include Cargo's reason when a cached crate becomes dirty.
@@ -271,6 +270,27 @@ jobs:
           overwrite: true
           if-no-files-found: error
           retention-days: 14
+
+  prune-caches:
+    if: github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    # A cleanup failure must not mark a finished build as failed.
+    continue-on-error: true
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Delete superseded caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUNNER_IMAGE: ${{ inputs.os }}
+        run: python3 scripts/prune-caches.py
 
   publish:
     if: github.ref_type == 'tag' || (github.ref == 'refs/heads/dev' && inputs.dev_tag != '')

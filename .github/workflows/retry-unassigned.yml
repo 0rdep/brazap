@@ -1,0 +1,36 @@
+name: Retry unassigned runners
+
+# GitHub cancels a job that no hosted runner picks up within 15 minutes, which
+# happens to macOS jobs when that pool is full. Nothing ran, so try again.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      - name: Re-run when every failed job was never assigned a runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          jobs=$(gh api --paginate "repos/$GH_REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | .id')
+          [[ -n "$jobs" ]] || { echo 'No failed jobs'; exit 0; }
+          for job in $jobs; do
+            unassigned=$(gh api "repos/$GH_REPO/check-runs/$job/annotations" \
+              --jq 'any(.[]; .message | contains("was not acquired by Runner"))')
+            [[ "$unassigned" == true ]] || { echo "Job $job failed for another reason"; exit 0; }
+          done
+          gh run rerun "$RUN_ID" --failed
