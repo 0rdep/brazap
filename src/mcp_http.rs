@@ -114,8 +114,8 @@ pub async fn serve(service: Arc<Service>, data_dir: PathBuf) -> Result<()> {
     result
 }
 
-/// Wake the supervisor after Settings → MCP changed. The supervisor also
-/// polls, but this makes turning MCP off close the listener immediately.
+/// Wake the supervisor after Settings → MCP changed, so turning MCP off closes
+/// the listener immediately. Call this after every change to that setting.
 pub async fn settings_changed() {
     if let Some(manager) = MANAGER.get() {
         manager.changed.notify_waiters();
@@ -578,12 +578,15 @@ impl Manager {
 
     async fn wait_until(&self, enabled: bool) {
         loop {
+            // Register before reading the setting: `notify_waiters` keeps no
+            // permit, so a change in between would otherwise be missed.
+            let changed = self.changed.notified();
             if self.service.mcp_enabled().await == enabled {
                 return;
             }
             tokio::select! {
-                _ = self.changed.notified() => {}
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                _ = changed => {}
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
             }
         }
     }
