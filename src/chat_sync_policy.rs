@@ -58,7 +58,7 @@ impl Archive {
     /// Commits which chats of a history chunk are locked, and the phone/LID
     /// pairs a lock may apply through. Nothing else of the chunk may be stored
     /// before this, so no message of a chat it locks is ever readable.
-    /// Returns the pairs the library has yet to learn.
+    /// Returns the pairs to check against the effective identity snapshot.
     pub(crate) async fn store_history_visibility(
         &self,
         history: &wa::HistorySync,
@@ -77,11 +77,8 @@ impl Archive {
             .sql()
             .run(move |conn| {
                 conn.transaction(|conn| {
-                    let mut unlearned = Vec::new();
-                    for (lid, phone) in links {
-                        if crate::identity::store_history_link(conn, account, &lid, &phone)? {
-                            unlearned.push((lid, phone));
-                        }
+                    for (lid, phone) in &links {
+                        crate::identity::store_history_link(conn, account, lid, phone)?;
                     }
                     for (jid, locked) in chats {
                         match locked {
@@ -97,7 +94,7 @@ impl Archive {
                             None => note_visibility(conn, account, &jid)?,
                         };
                     }
-                    Ok(unlearned)
+                    Ok(links)
                 })
                 .map_err(db_error)
             })

@@ -2965,13 +2965,13 @@ const HISTORY_BATCH: usize = 50;
 
 /// Store a history chunk. Every step commits on its own and repeating any of
 /// them changes nothing, so an interrupted chunk is simply stored again.
-/// Returns false if a pair in it will only count once the library has learned
-/// it, such as a known phone's new LID: storing the chunk again then lets its
-/// edits and receipts find messages kept under the phone's earlier addresses.
+/// If a pair conflicts with the current aliases, let the event retry edits
+/// and receipts. The library persists mappings asynchronously, so even that
+/// retry may still see the old addresses.
 pub(crate) async fn ingest_history(archive: &Archive, history: &wa::HistorySync) -> Result<bool> {
-    let unlearned = archive.store_history_visibility(history).await?;
+    let links = archive.store_history_visibility(history).await?;
     let identities = archive.identities().await?;
-    let settled = unlearned
+    let settled = links
         .iter()
         .all(|(lid, phone)| identities.follows_link(lid, phone));
     let chats: Vec<_> = history

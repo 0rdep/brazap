@@ -103,8 +103,8 @@ fn address(value: &str, server: &str) -> Option<String> {
 /// `updated_at` of a pair only a history chunk mentioned. The library's are 0 or later.
 const UNCONFIRMED: i64 = -1;
 
-/// The phone/LID pairs (as bare numbers) a history chunk teaches, one per phone.
-/// The library learns the same ones, but only after the chunk was stored. Its
+/// The phone/LID pairs (as bare numbers) a history chunk teaches, one per address.
+/// The library processes them after the hook, with a background write. Its
 /// explicit table outranks what each conversation says about itself.
 pub(crate) fn history_links(history: &wa::HistorySync) -> Vec<(String, String)> {
     let pair = |phone: &str, lid: &str| {
@@ -128,40 +128,40 @@ pub(crate) fn history_links(history: &wa::HistorySync) -> Vec<(String, String)> 
         )
     });
     let mut phones = HashSet::new();
+    let mut lids = HashSet::new();
     table
         .chain(chats)
-        .filter(|(_, phone)| phones.insert(phone.clone()))
+        // Reject a conflict without reserving its other address.
+        .filter(|(lid, phone)| {
+            if lids.contains(lid) || phones.contains(phone) {
+                return false;
+            }
+            lids.insert(lid.clone());
+            phones.insert(phone.clone());
+            true
+        })
         .collect()
 }
 
 /// Adds a pair for a LID the library has not learned. Dated `UNCONFIRMED`, so it
 /// never outranks what the library knows or will learn about either address.
-/// Returns whether the library has yet to learn the LID.
 pub(crate) fn store_history_link(
     conn: &mut SqliteConnection,
     account: i64,
     lid: &str,
     phone: &str,
-) -> QueryResult<bool> {
-    let learned = diesel::select(
-        diesel::dsl::sql::<diesel::sql_types::Bool>(
-            "EXISTS(SELECT 1 FROM lid_pn_mapping WHERE device_id=",
-        )
-        .bind::<BigInt, _>(account)
-        .sql(" AND lid=")
-        .bind::<Text, _>(lid)
-        .sql(")"),
+) -> QueryResult<usize> {
+    diesel::sql_query(
+        "INSERT OR IGNORE INTO brazap_identity_links(account,lid,phone_number,updated_at)
+        SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM lid_pn_mapping WHERE device_id=? AND lid=?)",
     )
-    .get_result::<bool>(conn)?;
-    if !learned {
-        diesel::sql_query("INSERT OR IGNORE INTO brazap_identity_links(account,lid,phone_number,updated_at) VALUES(?,?,?,?)")
-            .bind::<BigInt, _>(account)
-            .bind::<Text, _>(lid)
-            .bind::<Text, _>(phone)
-            .bind::<BigInt, _>(UNCONFIRMED)
-            .execute(conn)?;
-    }
-    Ok(!learned)
+    .bind::<BigInt, _>(account)
+    .bind::<Text, _>(lid)
+    .bind::<Text, _>(phone)
+    .bind::<BigInt, _>(UNCONFIRMED)
+    .bind::<BigInt, _>(account)
+    .bind::<Text, _>(lid)
+    .execute(conn)
 }
 
 impl Identities {
@@ -175,11 +175,10 @@ impl Identities {
     /// chat's are, but while only a history chunk links the locked address to
     /// `jid`, they are kept, hidden like the rest of the locked chat.
     pub(crate) fn skips_archive(&self, jid: &str) -> bool {
-        if self.unconfirmed.contains(&self.canonical(jid)) {
-            self.locked_addresses.contains(normalize(jid).as_ref())
-        } else {
-            self.is_locked(jid)
-        }
+        let chat = self.canonical(jid);
+        self.chat_locks.get(&chat) == Some(&true)
+            && (!self.unconfirmed.contains(&chat)
+                || self.locked_addresses.contains(normalize(jid).as_ref()))
     }
     /// Whether a pair of bare numbers is in use, or can never be.
     pub(crate) fn follows_link(&self, lid: &str, phone: &str) -> bool {
