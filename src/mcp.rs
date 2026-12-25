@@ -1191,7 +1191,11 @@ pub async fn handle(
             activation["revision"] = json!(service.revision());
             Ok(activation)
         }
-        "brazap/settings" => service.settings_view().await,
+        "brazap/settings" => {
+            service
+                .settings_view(params["usage"].as_bool().unwrap_or(true))
+                .await
+        }
         "brazap/settings/patch" if service.config.server => {
             match service
                 .change_settings(|current| current.patched(&params))
