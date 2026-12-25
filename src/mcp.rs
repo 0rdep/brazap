@@ -150,7 +150,33 @@ pub async fn call(service: &Arc<Service>, name: &str, args: Value) -> Result<Val
             service.typing(text_arg(&args, "chat")?, active).await?;
             Ok(json!({}))
         }
-        "list_chats" => Ok(json!({"chats":service.archive.chats().await?})),
+        "list_chats" => {
+            let given = |key: &str| args.get(key).filter(|v| !v.is_null());
+            let query = given("query")
+                .map(|_| text_arg(&args, "query"))
+                .transpose()?;
+            let kind = given("kind")
+                .map(|v| serde_json::from_value(v.clone()))
+                .transpose()
+                .context("Invalid kind")?;
+            let limit = given("limit")
+                .map(|v| {
+                    v.as_u64()
+                        .filter(|limit| *limit > 0)
+                        .context("limit must be a positive integer")
+                })
+                .transpose()?;
+            let mut chats = service.archive.matching_chats(query, kind).await?;
+            let total = chats.len();
+            if let Some(limit) = limit {
+                chats.truncate(usize::try_from(limit).unwrap_or(usize::MAX));
+            }
+            let mut result = json!({"chats":chats});
+            if chats.len() < total {
+                result["total"] = json!(total);
+            }
+            Ok(result)
+        }
         "delete_chat" => service
             .delete_chat(text_arg(&args, "chat")?.into())
             .await
@@ -725,8 +751,8 @@ pub(crate) fn tools() -> Value {
         ),
         (
             "list_chats",
-            "List locally stored WhatsApp chats, most recent first.",
-            json!({}),
+            "List locally stored WhatsApp chats: pinned chats first, then the rest, each most recent first. Without arguments this returns every chat, which can be very large: pass limit for the first ones, or query to find chats by name or phone number, ignoring case and accents. Pass kind to list one kind of conversation. When limit leaves chats out, total is the number of matches.",
+            json!({"limit":{"type":"integer","minimum":1},"query":{"type":"string"},"kind":{"type":"string","enum":["chats","groups","communities","channels","lists"]}}),
             vec![],
             true,
         ),
