@@ -547,20 +547,21 @@ impl Archive {
         .map(|_| ())
     }
 
-    pub async fn receipt(&self, chat: String, ids: Vec<String>, status: String) -> Result<()> {
+    /// Returns whether the status of any archived message rose.
+    pub async fn receipt(&self, chat: String, ids: Vec<String>, status: String) -> Result<bool> {
         let account = self.account as i64;
         let aliases = self.identities().await?.aliases_json(&chat);
-        self.sql().run(move |conn| {
+        Ok(self.sql().run(move |conn| {
             conn.transaction::<_,diesel::result::Error,_>(|conn| {
+                let mut changed = false;
                 for id in ids {
                     diesel::sql_query("INSERT INTO brazap_receipts(account,chat,id,status) VALUES(?,?,?,?) ON CONFLICT(account,chat,id) DO UPDATE SET status=CASE WHEN (CASE excluded.status WHEN 'read' THEN 4 WHEN 'delivered' THEN 3 WHEN 'sent' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END) >= (CASE brazap_receipts.status WHEN 'read' THEN 4 WHEN 'delivered' THEN 3 WHEN 'sent' THEN 2 WHEN 'failed' THEN 1 ELSE 0 END) THEN excluded.status ELSE brazap_receipts.status END")
                         .bind::<BigInt,_>(account).bind::<Text,_>(&chat).bind::<Text,_>(&id).bind::<Text,_>(&status).execute(conn)?;
-                    apply_receipts(conn, account, &aliases, &id)?;
+                    changed |= apply_receipts(conn, account, &aliases, &id)? > 0;
                 }
-                Ok(())
+                Ok(changed)
             }).map_err(db_error)
-        }).await?;
-        Ok(())
+        }).await?)
     }
 
     pub async fn put_media(&self, message: &Message, bytes: Vec<u8>) -> Result<()> {

@@ -770,13 +770,14 @@ impl Service {
         }
         let _guard = Guard(&self.avatar_warming);
         let account = self.archive.account as i64;
+        let started = now();
         let targets = self
             .archive
             .sql()
             .read(move |conn| {
                 diesel::sql_query(include_str!("../queries/avatar_targets.sql"))
                     .bind::<BigInt, _>(account)
-                    .bind::<BigInt, _>(now())
+                    .bind::<BigInt, _>(started)
                     .load::<AvatarTarget>(conn)
                     .map_err(crate::storage::db_error)
             })
@@ -794,6 +795,22 @@ impl Service {
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
         WARMED.store(true, Ordering::Relaxed);
+        // updated_at rises only with new content (see cache_asset).
+        let stored = self
+            .archive
+            .sql()
+            .read(move |conn| {
+                diesel::sql_query("SELECT key AS jid,NULL AS common_group FROM brazap_assets WHERE account=? AND key>='avatar:' AND key<'avatar;' AND updated_at>=? LIMIT 1")
+                    .bind::<BigInt, _>(account)
+                    .bind::<BigInt, _>(started)
+                    .get_result::<AvatarTarget>(conn)
+                    .optional()
+                    .map_err(crate::storage::db_error)
+            })
+            .await?;
+        if stored.is_some() {
+            self.changed();
+        }
         Ok(())
     }
 }
