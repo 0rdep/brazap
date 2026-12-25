@@ -2132,6 +2132,17 @@ fn poll(state: &mut State, elapsed: f64, tx: &mut Tx) -> bool {
                         }
                     }
                     Ok(None) => {
+                        // The photo was removed or hidden: stop showing the one loaded before.
+                        if let Some((jid, version)) =
+                            key.strip_prefix("avatar:").and_then(|k| k.rsplit_once(':'))
+                            && state
+                                .avatar_versions
+                                .get(jid)
+                                .is_some_and(|v| *v <= version.parse().unwrap_or(0))
+                        {
+                            state.avatars.remove(jid);
+                            state.avatar_versions.remove(jid);
+                        }
                         state
                             .image_failures
                             .insert(key, (crate::model::now(), None));
@@ -2865,6 +2876,7 @@ fn receive_snapshot(
         if refreshed {
             state.refresh_open_stickers();
         }
+        state.request_newer_avatars();
         state.request_chat_media();
         if initial_messages {
             // Message rows already lay out instantly. Keep the startup logo's
@@ -3950,7 +3962,7 @@ impl State {
             .is_some_and(|(jid, version)| {
                 self.avatar_versions
                     .get(jid)
-                    .is_some_and(|v| version.parse::<i64>().ok() == Some(*v))
+                    .is_some_and(|v| version.parse::<i64>().is_ok_and(|version| version <= *v))
             });
         if avatar_loaded
             || self.images.contains_key(&key)
@@ -3990,6 +4002,25 @@ impl State {
             sender_photo_version: version,
             ..Default::default()
         });
+    }
+
+    /// The chat list asks for photos only when its visible rows change, so a new
+    /// version of a photo already loaded is requested here.
+    fn request_newer_avatars(&mut self) {
+        let newer: Vec<_> = self
+            .snapshot
+            .chats
+            .iter()
+            .filter(|c| {
+                self.avatar_versions
+                    .get(&c.jid)
+                    .is_some_and(|v| c.photo_version > *v)
+            })
+            .map(|c| (c.jid.clone(), c.photo_version))
+            .collect();
+        for (jid, version) in newer {
+            self.request_avatar(&jid, version);
+        }
     }
 
     fn request_avatar(&mut self, jid: &str, version: i64) {
