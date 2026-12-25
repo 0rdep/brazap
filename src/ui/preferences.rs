@@ -276,7 +276,8 @@ impl State {
                 self.notice = Some(("Settings saved".into(), None));
                 return;
             }
-            if self.snapshot.updates.server_ready.is_some() {
+            // The saved list has only part of the settings; never write them back whole.
+            if self.offline || self.snapshot.updates.server_ready.is_some() {
                 ("patch", patch)
             } else {
                 if let Some(defaults) = &self.preferences.legacy_defaults {
