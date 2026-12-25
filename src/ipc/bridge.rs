@@ -167,7 +167,9 @@ pub(super) async fn serve(
                 .send(&mut output, header["params"]["chat"].clone(), result)
                 .await?;
         } else {
-            write_message(&mut output, &json!({"result":result})).await?;
+            // Base64 images shrink little and take tens of milliseconds to encode.
+            let zlib = header["zlib"] == true && method != "brazap/asset";
+            delta::send_result(&mut output, &result, zlib).await?;
         }
     }
     Ok(())

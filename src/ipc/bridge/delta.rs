@@ -124,40 +124,58 @@ impl Baseline {
     ) -> Result<()> {
         let next = result["snapshot"].take();
         if next.is_null() {
-            return write_message(output, &json!({"result":result})).await;
+            return send_result(output, &result, true).await;
         }
         result["snapshot"] = patch(&self.snapshot, &next);
         self.snapshot = next;
         self.chat = chat;
         self.refreshed = Some(std::time::Instant::now());
-        let bytes = serde_json::to_vec(&result)?;
-        ensure!(
-            bytes.len() as u64 <= crate::ipc::MAX_FRAME,
-            "Sync frame too large"
-        );
-        if bytes.len() < 1024 {
-            return write_message(output, &json!({"result":result})).await;
-        }
+        send_result(output, &result, true).await
+    }
+}
+
+/// `zlib` says the client inflates this reply. Desktops that predate the
+/// request key only do so for sync.
+pub(super) async fn send_result(
+    output: &mut (impl AsyncWrite + Unpin),
+    result: &Value,
+    zlib: bool,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(result)?;
+    ensure!(
+        bytes.len() as u64 <= crate::ipc::MAX_FRAME,
+        "Bridge reply too large"
+    );
+    if !zlib || bytes.len() < 1024 {
+        return write_message(output, &json!({"result":result})).await;
+    }
+    // Large replies would stall the other work on this thread.
+    let compressed = tokio::task::spawn_blocking(move || {
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(&bytes)?;
         let compressed = encoder.finish()?;
-        write_message(output, &json!({"zlib":compressed.len()})).await?;
-        output.write_all(&compressed).await?;
-        output.flush().await?;
-        Ok(())
-    }
+        std::io::Result::Ok((compressed.len() < bytes.len()).then_some(compressed))
+    })
+    .await??;
+    let Some(compressed) = compressed else {
+        return write_message(output, &json!({"result":result})).await;
+    };
+    write_message(output, &json!({"zlib":compressed.len()})).await?;
+    output.write_all(&compressed).await?;
+    output.flush().await?;
+    Ok(())
 }
 
 #[cfg(feature = "desktop")]
 pub(super) async fn inflate(input: &mut (impl AsyncRead + Unpin), length: u64) -> Result<Value> {
     let limit = crate::ipc::MAX_FRAME;
-    ensure!(length <= limit, "Oversized compressed snapshot");
+    ensure!(length <= limit, "Oversized compressed reply");
     let mut compressed = vec![0; length as usize];
     input.read_exact(&mut compressed).await?;
     let mut bytes = Vec::new();
     ZlibDecoder::new(&compressed[..])
         .take(limit + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= limit, "Oversized snapshot");
+    ensure!(bytes.len() as u64 <= limit, "Oversized reply");
     Ok(serde_json::from_slice(&bytes)?)
 }

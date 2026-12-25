@@ -155,7 +155,7 @@ impl Client {
         } else {
             None
         };
-        let mut header = json!({"method":method,"params":params});
+        let mut header = json!({"method":method,"params":params,"zlib":true});
         let sync = method == "brazap/sync";
         let _slot = if sync {
             None
@@ -188,10 +188,10 @@ impl Client {
             if let Some(error) = reply["error"].as_str() {
                 return Err(crate::ipc::RemoteRejection(error.into()).into());
             }
+            if let Some(length) = reply["zlib"].as_u64() {
+                reply["result"] = delta::inflate(&mut channel.input, length).await?;
+            }
             if sync {
-                if let Some(length) = reply["zlib"].as_u64() {
-                    reply["result"] = delta::inflate(&mut channel.input, length).await?;
-                }
                 let change = reply["result"]["snapshot"].take();
                 if !change.is_null() {
                     delta::apply(&mut channel.baseline, change)?;

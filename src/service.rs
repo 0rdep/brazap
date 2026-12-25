@@ -789,6 +789,9 @@ impl Service {
         {
             return Ok(());
         }
+        // Most receipts and acks repeat what the archive already shows; a new
+        // revision would make every desktop rebuild its snapshot for nothing.
+        let mut visible = true;
         match &*event {
             Event::Connected(_) => {
                 self.notifications_ready.store(false, Ordering::Release);
@@ -1242,11 +1245,11 @@ impl Service {
             }
             Event::Receipt(receipt) => {
                 use whatsapp_rust::wacore::types::presence::ReceiptType;
-                if matches!(
+                visible = matches!(
                     receipt.r#type,
                     ReceiptType::ReadSelf | ReceiptType::PlayedSelf
-                ) && receipt.source.is_from_me
-                {
+                );
+                if visible && receipt.source.is_from_me {
                     if receipt.source.chat.to_string() == crate::stories::CHAT {
                         let author = receipt.source.recipient.as_ref().map(ToString::to_string);
                         let ids: Vec<_> = receipt
@@ -1277,7 +1280,8 @@ impl Service {
                     _ => None,
                 };
                 if let Some(status) = status {
-                    self.archive
+                    visible |= self
+                        .archive
                         .receipt(
                             receipt.source.chat.to_string(),
                             receipt
@@ -1290,9 +1294,13 @@ impl Service {
                         .await?;
                 }
             }
-            Event::ServerAck(ack) if ack.class.as_deref() == Some("message") => {
-                if let Some(chat) = &ack.from {
-                    self.archive
+            Event::ServerAck(ack) => {
+                visible = false;
+                if ack.class.as_deref() == Some("message")
+                    && let Some(chat) = &ack.from
+                {
+                    visible = self
+                        .archive
                         .receipt(
                             chat.to_string(),
                             vec![ack.id.clone()],
@@ -1617,22 +1625,33 @@ impl Service {
             }
             _ => {}
         }
-        if matches!(
-            &*event,
-            Event::GroupUpdate(_)
-                | Event::ContactUpdate(_)
-                | Event::ContactRemoved(_)
-                | Event::LockChatUpdate(_)
-                | Event::Receipt(_)
-                | Event::PinUpdate(_)
-                | Event::MuteUpdate(_)
-                | Event::ArchiveUpdate(_)
-                | Event::StarUpdate(_)
-                | Event::MarkChatAsReadUpdate(_)
-                | Event::DeleteChatUpdate(_)
-                | Event::ClearChatUpdate(_)
-                | Event::DeleteMessageForMeUpdate(_)
-        ) {
+        // Each start replays these from a snapshot that keeps the current state, so logging
+        // them again only grows the table. Mutes are not replayed on start, and
+        // `restore_chat_settings` may need logged mutes and locks again, so those always stay.
+        let replayed = match &*event {
+            Event::MarkChatAsReadUpdate(update) => update.from_full_sync,
+            Event::PinUpdate(update) => update.from_full_sync,
+            Event::ArchiveUpdate(update) => update.from_full_sync,
+            _ => false,
+        };
+        if !replayed
+            && matches!(
+                &*event,
+                Event::GroupUpdate(_)
+                    | Event::ContactUpdate(_)
+                    | Event::ContactRemoved(_)
+                    | Event::LockChatUpdate(_)
+                    | Event::Receipt(_)
+                    | Event::PinUpdate(_)
+                    | Event::MuteUpdate(_)
+                    | Event::ArchiveUpdate(_)
+                    | Event::StarUpdate(_)
+                    | Event::MarkChatAsReadUpdate(_)
+                    | Event::DeleteChatUpdate(_)
+                    | Event::ClearChatUpdate(_)
+                    | Event::DeleteMessageForMeUpdate(_)
+            )
+        {
             self.archive
                 .event(
                     format!("{:?}", event.kind()),
@@ -1640,7 +1659,9 @@ impl Service {
                 )
                 .await?;
         }
-        self.changed();
+        if visible {
+            self.changed();
+        }
         Ok(())
     }
 
