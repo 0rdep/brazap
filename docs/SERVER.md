@@ -389,10 +389,11 @@ tailnet. Leave the existing device key in place. A temporary outage needs
 no new invitation. If the connection drops while using the app, the current
 conversation stays visible while Brazap reconnects.
 
-The desktop syncs as soon as the server answers again, without waiting out the
-retry delay. A slow sync continues while data arrives, for up to five minutes,
-and stops after 18 seconds of silence. If the first sync takes longer than
-18 seconds, the saved chat list opens while it continues.
+When the server answers again, the desktop can retry the sync and queued
+messages immediately, at most once every 15 seconds. A slow sync can take up to
+five minutes. The desktop waits up to 18 seconds for a reply, then allows 18
+seconds between reads of a compressed list. It opens the saved list offline
+only if the initial sync fails. That list can be out of date.
 
 ## Operations and migration
 

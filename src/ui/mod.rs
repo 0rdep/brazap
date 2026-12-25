@@ -993,8 +993,6 @@ async fn worker(
     // The pending request started before the server came back.
     let mut snapshot_outdated = false;
     let mut last_recovery: Option<Instant> = None;
-    // A slow first list keeps loading behind the saved one.
-    let mut saved_list_at = network.then(|| tokio::time::Instant::now() + Duration::from_secs(18));
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
     call_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut preview_call: Option<crate::calling::LiveCall> = None;
@@ -1028,19 +1026,12 @@ async fn worker(
                     emit(&events,&wake,Event::LinkFailed);
                 }
             }
-            _=tokio::time::sleep_until(saved_list_at.unwrap_or_else(tokio::time::Instant::now)),if saved_list_at.is_some() && !snapshot_loaded && !denied=>{
-                saved_list_at=None;
-                if let Some(q)=queue.as_mut() && !q.opened() && let Ok(Some(snapshot))=q.cached(selected.as_deref()) {
-                    snapshot_loaded=true;
-                    emit(&events,&wake,Event::Snapshot(snapshot,Instant::now()));
-                    let _=q.report();
-                }
-            }
             Some(recovered)=changes.recv(),if network && !denied=>{
                 // The server is back: skip the wait. An unstable link gets this
                 // only once per longest delay and otherwise keeps backing off.
                 if recovered && last_recovery.is_none_or(|at| at.elapsed()>=retry_delay(u32::MAX)) {
-                    if snapshot_pending || snapshot_retry_at.take().is_some() { last_recovery=Some(Instant::now()); }
+                    last_recovery=Some(Instant::now());
+                    snapshot_retry_at=None;
                     snapshot_outdated=snapshot_pending;
                     if let Some(q)=queue.as_mut() && let Err(e)=q.resume() {log::warn!("Offline queue: {e:#}");}
                 }
@@ -1680,7 +1671,9 @@ async fn worker(
                     if network {
                         let started=Instant::now();
                         let fetch=async {
-                            let mut value=remote.request("brazap/sync",json!({"pid":std::process::id(),"viewing":viewing,"chat":requested,"focused":focused,"force":force,"notices":notices})).await?;
+                            // This exchange has a progress deadline and its own overall
+                            // bound below. The ordinary RPC timeout can cut off an active transfer.
+                            let mut value=remote.request_wait("brazap/sync",json!({"pid":std::process::id(),"viewing":viewing,"chat":requested,"focused":focused,"force":force,"notices":notices}),None).await?;
                             activation=value["activation"].take();
                             if activation["activate"]==true{
                                 emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));

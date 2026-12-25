@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 use std::{process::Stdio, time::Duration};
 use tokio::{
     io::AsyncBufReadExt,
@@ -70,10 +71,7 @@ impl Client {
             }
             // Nothing is due on an idle channel: a readable one was closed.
             // Skip it instead of spending a request to discover each of them.
-            if tokio::time::timeout(Duration::ZERO, channel.input.fill_buf())
-                .await
-                .is_ok()
-            {
+            if channel.input.fill_buf().now_or_never().is_some() {
                 continue;
             }
             if channel
@@ -206,9 +204,7 @@ impl Client {
                 return Err(crate::ipc::RemoteRejection(error.into()).into());
             }
             if let Some(length) = reply["zlib"].as_u64() {
-                // Other replies may wait behind a slow list; their own limit applies.
-                let stall = if sync { delta::STALL } else { Duration::MAX };
-                reply["result"] = delta::inflate(&mut channel.input, length, stall).await?;
+                reply["result"] = delta::inflate(&mut channel.input, length, sync).await?;
             }
             if sync {
                 let change = reply["result"]["snapshot"].take();
