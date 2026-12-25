@@ -149,10 +149,9 @@ pub(super) async fn send_result(
     if !zlib || bytes.len() < 1024 {
         return write_message(output, &json!({"result":result})).await;
     }
-    // Photos take long enough to stall the other work on this thread.
+    // Large replies would stall the other work on this thread.
     let compressed = tokio::task::spawn_blocking(move || {
-        // Level 1 uses fixed codes, which barely shrink Base64 images.
-        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::new(2));
+        let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
         encoder.write_all(&bytes)?;
         let compressed = encoder.finish()?;
         std::io::Result::Ok((compressed.len() < bytes.len()).then_some(compressed))
