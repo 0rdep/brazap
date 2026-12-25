@@ -64,6 +64,19 @@ lockfile before cutting a preview and report that preparation time separately.
 Compare the Build step, cache restore/save durations and total elapsed time
 between runs. The first run populates the cache and eviction can cause misses.
 
+GitHub evicts the least recently used caches above 10 GB per repository. After
+each dev build, `scripts/prune-dev-caches.py` deletes that platform's superseded
+dev caches so they do not push out the compiler cache that stable builds restore
+from `main`. List what it would delete with:
+
+```sh
+GH_REPO=0rdep/brazap RUNNER_IMAGE=ubuntu-24.04 python3 scripts/prune-dev-caches.py --dry-run
+```
+
+GitHub also cancels jobs that no runner accepts within 15 minutes, mostly on
+macOS. `retry-unassigned.yml` re-runs those, up to three times, and leaves every
+other failure alone. It only takes effect once it is on `main`.
+
 ### Optional Cloudflare R2 compiler cache
 
 For a private bucket dedicated to trusted builds, set repository variables
