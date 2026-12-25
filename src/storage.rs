@@ -253,6 +253,7 @@ impl Archive {
                 conn.batch_execute(include_str!("../migrations/033_delivery.sql")).map_err(db_error)?;
                 conn.batch_execute(include_str!("../migrations/035_identity_generation.sql"))
                     .map_err(db_error)?;
+                crate::identity_cache::install(conn).map_err(db_error)?;
                 crate::transcription::upgrade_schema(conn)
             })
             .await?;

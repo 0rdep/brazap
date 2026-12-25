@@ -1,6 +1,7 @@
 //! A phone JID and its current WhatsApp LID address the same conversation.
 //! Keep original archive keys intact; combine aliases only in application views.
 use crate::{
+    identity_cache::Mapping,
     model::{Chat, Message},
     storage::{Archive, db_error, display_identity, meaningful_name},
 };
@@ -22,13 +23,6 @@ pub(crate) struct Identities {
     known_names: HashMap<String, String>,
     chat_locks: HashMap<String, bool>,
     own: HashSet<String>,
-}
-#[derive(QueryableByName)]
-struct Mapping {
-    #[diesel(sql_type=Text)]
-    lid: String,
-    #[diesel(sql_type=Text)]
-    phone_number: String,
 }
 #[derive(QueryableByName)]
 struct Lock {
@@ -332,14 +326,24 @@ impl Identities {
         result
     }
 
-    /// Reads the whole view in the caller's snapshot. `stamp` is from the same one.
+    /// Builds the view in the caller's snapshot. Besides `stamp` and `mappings`,
+    /// it may read only what `identity_cache::COUNTED` lists; SQLite checks that.
     pub(crate) fn load(
         conn: &mut SqliteConnection,
         account: i64,
         stamp: &crate::identity_cache::Stamp,
+        mappings: Vec<Mapping>,
     ) -> QueryResult<Self> {
-        let rows=diesel::sql_query("SELECT lid,phone_number FROM (SELECT lid,phone_number,updated_at FROM lid_pn_mapping WHERE device_id=? UNION ALL SELECT lid,phone_number,updated_at FROM brazap_identity_links WHERE account=?) ORDER BY updated_at DESC,lid")
-            .bind::<BigInt,_>(account).bind::<BigInt,_>(account).load::<Mapping>(conn)?;
+        let mut rows = mappings;
+        rows.extend(
+            diesel::sql_query(
+                "SELECT lid,phone_number,updated_at FROM brazap_identity_links WHERE account=?",
+            )
+            .bind::<BigInt, _>(account)
+            .load::<Mapping>(conn)?,
+        );
+        // Newest first; at a tie the library's comes before Brazap's own.
+        rows.sort_by(|a, b| (b.updated_at, &a.lid).cmp(&(a.updated_at, &b.lid)));
         let sources = diesel::sql_query("SELECT jid FROM brazap_chats WHERE account=?")
             .bind::<BigInt, _>(account)
             .load::<SourceChat>(conn)?;
