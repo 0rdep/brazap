@@ -70,6 +70,18 @@ pub(crate) fn fold(text: &str) -> String {
         .collect()
 }
 
+/// Messages that may contain the two-character query ?1, as rowids: a run of three
+/// characters in the text index starts with it, or the text ends with it. See
+/// migration 036. Callers still check the text itself.
+fn pair_hits(union: &str) -> String {
+    format!(
+        "SELECT doc AS rowid FROM brazap_message_terms WHERE term>=?1 AND term<=?1||char(0x10ffff)
+         {union} SELECT rowid FROM brazap_message_search INDEXED BY brazap_message_search_ends
+         WHERE (substr(text,-1)!=' ' OR instr(text,char(0))>0)
+           AND CASE WHEN instr(text,char(0))>0 THEN '' ELSE substr(text,-2) END IN (?1,'')"
+    )
+}
+
 impl Archive {
     /// The chat list in its usual order, kept to one kind of conversation and to names
     /// or phone numbers that match. Filters what [`Archive::chats`] returns, so locked
@@ -168,8 +180,14 @@ impl Archive {
             id: String::new(),
             sender: String::new(),
         });
-        let indexed = query.chars().count() >= 3 && !query.contains('\0');
-        let phrase = format!("\"{}\"", query.replace('"', "\"\""));
+        // The text index has no NUL, and stores U+FFFE and U+FFFF as U+FFFD.
+        let pair = query.chars().count() == 2 && !query.contains(['\0', '\u{fffe}', '\u{ffff}']);
+        let indexed = pair || query.chars().count() >= 3 && !query.contains('\0');
+        let term = if pair {
+            query.clone()
+        } else {
+            format!("\"{}\"", query.replace('"', "\"\""))
+        };
         let scoped = chat.is_some();
         let rows: Vec<MessageRow> = self.sql().read(move |conn| {
             const CANDIDATES: i64 = 401;
@@ -180,12 +198,16 @@ impl Archive {
             // CANDIDATES/hits of all messages, or every one when hits are rare or
             // in other chats, and one hit costs about two steps of the walk.
             let sparse = if indexed {
+                let hits = if pair {
+                    format!("({})", pair_hits("UNION ALL"))
+                } else {
+                    "brazap_message_fts WHERE brazap_message_fts MATCH ?1".into()
+                };
                 let hits = diesel::sql_query(format!(
-                    "SELECT count(*) AS count FROM (SELECT 1 FROM brazap_message_fts
-                     WHERE brazap_message_fts MATCH ? LIMIT {})",
+                    "SELECT count(*) AS count FROM (SELECT 1 FROM {hits} LIMIT {})",
                     MAX_HITS + 1
                 ))
-                .bind::<Text, _>(&phrase)
+                .bind::<Text, _>(&term)
                 .get_result::<CountRow>(conn)
                 .map_err(db_error)?
                 .count;
@@ -214,7 +236,13 @@ impl Archive {
             };
             // In one chat, stop as soon as its page fills.
             let timeline = scoped && !sparse;
-            let (from, predicate) = if sparse {
+            let pairs;
+            let (from, predicate) = if sparse && pair {
+                pairs = format!("({}) hit CROSS JOIN brazap_message_search s ON s.rowid=hit.rowid
+                  CROSS JOIN brazap_messages candidate ON candidate.account=s.account AND candidate.chat=s.chat
+                      AND candidate.sender=s.sender AND candidate.id=s.id", pair_hits("UNION"));
+                (pairs.as_str(), "?1 != ''")
+            } else if sparse {
                 ("brazap_message_fts CROSS JOIN brazap_message_search s ON s.rowid=brazap_message_fts.rowid
                   CROSS JOIN brazap_messages candidate ON candidate.account=s.account AND candidate.chat=s.chat
                       AND candidate.sender=s.sender AND candidate.id=s.id", "brazap_message_fts MATCH ?1")
@@ -255,7 +283,7 @@ impl Archive {
                  WHERE m.rowid IN (SELECT message_rowid FROM hits)
                  ORDER BY m.timestamp DESC,m.id DESC,m.sender DESC"
             ))
-            .bind::<Text, _>(phrase)
+            .bind::<Text, _>(term)
             .bind::<BigInt, _>(account)
             .bind::<Text, _>(allowed)
             .bind::<Text, _>(query)
