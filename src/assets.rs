@@ -170,7 +170,8 @@ impl Service {
     }
 
     /// Replaces an expired avatar and waits for it, once per photo at a time.
-    async fn refresh_avatar(self: &Arc<Self>, request: AssetRequest) {
+    /// Announces a replaced photo, and returns whether it found a first one instead.
+    async fn refresh_avatar(self: &Arc<Self>, request: AssetRequest) -> bool {
         let key = request.key();
         if !self
             .avatar_refreshes
@@ -178,7 +179,7 @@ impl Service {
             .unwrap_or_else(|e| e.into_inner())
             .insert(key.clone())
         {
-            return;
+            return false;
         }
         let result = async {
             let _permit = self.avatar_slots.acquire().await?;
@@ -186,21 +187,23 @@ impl Service {
             let current = self.load_asset(request).await?;
             // Desktops may hold the old photo under the version they know, so they need
             // the new version to ask again.
-            if let Some(previous) = previous.and_then(|c| c.data)
-                && current.is_none_or(|asset| asset.data != STANDARD.encode(previous))
-            {
+            let Some(previous) = previous.and_then(|c| c.data) else {
+                return Ok(current.is_some());
+            };
+            if current.is_none_or(|asset| asset.data != STANDARD.encode(previous)) {
                 self.avatars_changed();
             }
-            anyhow::Ok(())
+            anyhow::Ok(false)
         }
         .await;
-        if let Err(error) = result {
-            log::debug!("Avatar refresh: {error:#}");
-        }
         self.avatar_refreshes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&key);
+        result.unwrap_or_else(|error| {
+            log::debug!("Avatar refresh: {error:#}");
+            false
+        })
     }
 
     /// Announces refreshed avatars at most once every two seconds, as each
@@ -845,45 +848,33 @@ impl Service {
         }
         let _guard = Guard(&self.avatar_warming);
         let account = self.archive.account as i64;
-        let started = now();
         let targets = self
             .archive
             .sql()
             .read(move |conn| {
                 diesel::sql_query(include_str!("../queries/avatar_targets.sql"))
                     .bind::<BigInt, _>(account)
-                    .bind::<BigInt, _>(started)
+                    .bind::<BigInt, _>(now())
                     .load::<AvatarTarget>(conn)
                     .map_err(crate::storage::db_error)
             })
             .await?;
+        let mut found = false;
         for target in targets {
             if self.connected().await.is_err() {
                 return Ok(());
             }
-            self.refresh_avatar(AssetRequest::Avatar {
-                jid: target.jid,
-                common_group: target.common_group,
-            })
-            .await;
+            found |= self
+                .refresh_avatar(AssetRequest::Avatar {
+                    jid: target.jid,
+                    common_group: target.common_group,
+                })
+                .await;
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
         WARMED.store(true, Ordering::Relaxed);
-        // updated_at rises only with new content (see cache_asset).
-        let stored = self
-            .archive
-            .sql()
-            .read(move |conn| {
-                diesel::sql_query("SELECT key AS jid,NULL AS common_group FROM brazap_assets WHERE account=? AND key>='avatar:' AND key<'avatar;' AND updated_at>=? LIMIT 1")
-                    .bind::<BigInt, _>(account)
-                    .bind::<BigInt, _>(started)
-                    .get_result::<AvatarTarget>(conn)
-                    .optional()
-                    .map_err(crate::storage::db_error)
-            })
-            .await?;
-        if stored.is_some() {
-            self.changed();
+        if found {
+            self.avatars_changed();
         }
         Ok(())
     }
