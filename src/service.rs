@@ -1141,8 +1141,10 @@ impl Service {
                     }
                     let fresh =
                         !inbound.info.is_offline && inbound.info.unavailable_request_id.is_none();
-                    // Videos are large; they download when played (AGENTS.md).
-                    if row.view.attachment() && row.view.kind != "video" {
+                    // Videos are large; they download when played (AGENTS.md). Documents are
+                    // never kept, so a download here would be discarded and repeated on save.
+                    if row.view.attachment() && !matches!(row.view.kind.as_str(), "video" | "file")
+                    {
                         self.queue_media(row.view.clone(), inbound.message.as_ref().clone());
                     }
                     if fresh {
