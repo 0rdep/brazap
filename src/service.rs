@@ -2959,9 +2959,9 @@ impl HistorySyncDurabilityHook for Persistence {
     }
 }
 
-/// Messages stored per transaction. Larger batches store a chunk only slightly
-/// faster, but keep a live message waiting for longer.
-const HISTORY_BATCH: usize = 50;
+/// Amortize SQLite syncs on slow disks while letting live messages use the
+/// writer between batches, even when one conversation fills the chunk.
+const HISTORY_BATCH: usize = 128;
 
 /// Store a history chunk. Every step commits on its own and repeating any of
 /// them changes nothing, so an interrupted chunk is simply stored again.
