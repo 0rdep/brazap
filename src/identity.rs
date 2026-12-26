@@ -1,6 +1,7 @@
 //! A phone JID and its current WhatsApp LID address the same conversation.
 //! Keep original archive keys intact; combine aliases only in application views.
 use crate::{
+    identity_cache::Mapping,
     model::{Chat, Message},
     storage::{Archive, db_error, display_identity, meaningful_name},
 };
@@ -10,9 +11,11 @@ use diesel::{
     sql_types::{BigInt, Text},
 };
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+use whatsapp_rust::prelude::wa;
 
 #[derive(Default)]
 pub(crate) struct Identities {
@@ -21,14 +24,11 @@ pub(crate) struct Identities {
     saved_names: HashMap<String, String>,
     known_names: HashMap<String, String>,
     chat_locks: HashMap<String, bool>,
+    /// Conversations joined only by a history chunk's word, and which of their
+    /// addresses are locked themselves. See `skips_archive`.
+    unconfirmed: HashSet<String>,
+    locked_addresses: HashSet<String>,
     own: HashSet<String>,
-}
-#[derive(QueryableByName)]
-struct Mapping {
-    #[diesel(sql_type=Text)]
-    lid: String,
-    #[diesel(sql_type=Text)]
-    phone_number: String,
 }
 #[derive(QueryableByName)]
 struct Lock {
@@ -48,13 +48,6 @@ struct SavedContact {
 struct SourceChat {
     #[diesel(sql_type=Text)]
     jid: String,
-}
-#[derive(QueryableByName)]
-struct BroadcastOwner {
-    #[diesel(sql_type=Text)]
-    jid: String,
-    #[diesel(sql_type=diesel::sql_types::Nullable<Text>)]
-    owner: Option<String>,
 }
 #[derive(QueryableByName)]
 pub(crate) struct ChatSettings {
@@ -83,22 +76,92 @@ pub(crate) struct MessageSource {
     pub sender: String,
 }
 
-fn normalize(jid: &str) -> String {
-    if jid == "self" {
+fn normalize(jid: &str) -> Cow<'_, str> {
+    // Most addresses are a bare number at one of these, which parsing keeps.
+    let plain = jid.split_once('@').is_some_and(|(user, server)| {
+        !user.is_empty()
+            && user.bytes().all(|b| b.is_ascii_digit())
+            && matches!(server, "lid" | "s.whatsapp.net" | "g.us")
+    });
+    if plain || jid == "self" {
         return jid.into();
     }
     jid.parse::<whatsapp_rust::Jid>()
-        .map(|j| j.to_non_ad().to_string())
+        .map(|j| j.to_non_ad().to_string().into())
         .unwrap_or_else(|_| jid.into())
 }
 fn address(value: &str, server: &str) -> Option<String> {
     let jid = if value.contains('@') {
-        normalize(value)
+        normalize(value).into_owned()
     } else {
         format!("{value}@{server}")
     };
     let (user, host) = jid.split_once('@')?;
     (!user.is_empty() && host == server && user.bytes().all(|b| b.is_ascii_digit())).then_some(jid)
+}
+
+/// `updated_at` of a pair only a history chunk mentioned. The library's are 0 or later.
+const UNCONFIRMED: i64 = -1;
+
+/// The phone/LID pairs (as bare numbers) a history chunk teaches, one per address.
+/// The library processes them after the hook, with a background write. Its
+/// explicit table outranks what each conversation says about itself.
+pub(crate) fn history_links(history: &wa::HistorySync) -> Vec<(String, String)> {
+    let pair = |phone: &str, lid: &str| {
+        let phone: whatsapp_rust::Jid = phone.parse().ok()?;
+        let lid: whatsapp_rust::Jid = lid.parse().ok()?;
+        (phone.server.is_pn_family()
+            && lid.server.is_lid_family()
+            && !phone.user_base().is_empty()
+            && !lid.user_base().is_empty())
+        .then(|| (lid.user_base().to_owned(), phone.user_base().to_owned()))
+    };
+    let table = history
+        .phone_number_to_lid_mappings
+        .iter()
+        .filter_map(|link| pair(link.pn_jid.as_deref()?, link.lid_jid.as_deref()?));
+    // A conversation is addressed by one of the two itself.
+    let chats = history.conversations.iter().filter_map(|chat| {
+        pair(
+            chat.pn_jid.as_deref().unwrap_or(&chat.id),
+            chat.lid_jid.as_deref().unwrap_or(&chat.id),
+        )
+    });
+    let mut phones = HashSet::new();
+    let mut lids = HashSet::new();
+    table
+        .chain(chats)
+        // Reject a conflict without reserving its other address.
+        .filter(|(lid, phone)| {
+            if lids.contains(lid) || phones.contains(phone) {
+                return false;
+            }
+            lids.insert(lid.clone());
+            phones.insert(phone.clone());
+            true
+        })
+        .collect()
+}
+
+/// Adds a pair for a LID the library has not learned. Dated `UNCONFIRMED`, so it
+/// never outranks what the library knows or will learn about either address.
+pub(crate) fn store_history_link(
+    conn: &mut SqliteConnection,
+    account: i64,
+    lid: &str,
+    phone: &str,
+) -> QueryResult<usize> {
+    diesel::sql_query(
+        "INSERT OR IGNORE INTO brazap_identity_links(account,lid,phone_number,updated_at)
+        SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM lid_pn_mapping WHERE device_id=? AND lid=?)",
+    )
+    .bind::<BigInt, _>(account)
+    .bind::<Text, _>(lid)
+    .bind::<Text, _>(phone)
+    .bind::<BigInt, _>(UNCONFIRMED)
+    .bind::<BigInt, _>(account)
+    .bind::<Text, _>(lid)
+    .execute(conn)
 }
 
 impl Identities {
@@ -108,9 +171,28 @@ impl Identities {
     pub(crate) fn chat_lock(&self, jid: &str) -> Option<bool> {
         self.chat_locks.get(&self.canonical(jid)).copied()
     }
+    /// Whether new messages of a chat are left out of the archive. A locked
+    /// chat's are, but while only a history chunk links the locked address to
+    /// `jid`, they are kept, hidden like the rest of the locked chat.
+    pub(crate) fn skips_archive(&self, jid: &str) -> bool {
+        let chat = self.canonical(jid);
+        self.chat_locks.get(&chat) == Some(&true)
+            && (!self.unconfirmed.contains(&chat)
+                || self.locked_addresses.contains(normalize(jid).as_ref()))
+    }
+    /// Whether a pair of bare numbers is in use, or can never be.
+    pub(crate) fn follows_link(&self, lid: &str, phone: &str) -> bool {
+        match (address(lid, "lid"), address(phone, "s.whatsapp.net")) {
+            (Some(lid), Some(phone)) => self.canonical(&phone) == lid,
+            _ => true,
+        }
+    }
     pub(crate) fn canonical(&self, jid: &str) -> String {
         let jid = normalize(jid);
-        self.canonical.get(&jid).cloned().unwrap_or(jid)
+        self.canonical
+            .get(jid.as_ref())
+            .cloned()
+            .unwrap_or_else(|| jid.into_owned())
     }
     pub(crate) fn aliases(&self, jid: &str) -> Vec<String> {
         let canonical = self.canonical(jid);
@@ -270,7 +352,13 @@ impl Identities {
                 .push(setting);
         }
         let mut result = Vec::with_capacity(groups.len());
-        for (canonical, rows) in groups {
+        for (canonical, mut rows) in groups {
+            // Preserve alias precedence for the first usable name and the last
+            // preview at equal timestamps, without sorting the entire SQL result.
+            // Duplicate joins for the same JID have already been discarded.
+            if rows.len() > 1 {
+                rows.sort_unstable_by(Chat::list_order);
+            }
             let mut chat = rows
                 .iter()
                 .find(|c| c.jid == canonical)
@@ -338,55 +426,37 @@ impl Identities {
         result.sort_unstable_by(Chat::list_order);
         result
     }
-}
 
-tokio::task_local! {
-    /// One identity view shared by everything a scoped task reads (see
-    /// [`Archive::with_identities`]), instead of six full-table loads apiece.
-    static SHARED: Arc<Identities>;
-}
-
-impl Archive {
-    /// Runs `work` with one freshly loaded identity view: every
-    /// [`Archive::identities`] call inside returns it. For read-only
-    /// projections such as the sidebar snapshot, which would otherwise rebuild
-    /// it for the chat list, the page, statuses and calls separately.
-    pub(crate) async fn with_identities<T>(
-        &self,
-        work: impl std::future::Future<Output = T>,
-    ) -> Result<T> {
-        if SHARED.try_with(|_| ()).is_ok() {
-            return Ok(work.await);
-        }
-        let identities = Arc::new(self.load_identities().await?);
-        Ok(SHARED.scope(identities, work).await)
-    }
-
-    pub(crate) async fn identities(&self) -> Result<Arc<Identities>> {
-        if let Ok(shared) = SHARED.try_with(Arc::clone) {
-            return Ok(shared);
-        }
-        Ok(Arc::new(self.load_identities().await?))
-    }
-
-    async fn load_identities(&self) -> Result<Identities> {
-        let account = self.account as i64;
-        let (rows,sources,saved,locks,names,lists)=self.sql().read(move|conn| {
-            let rows=diesel::sql_query("SELECT lid,phone_number FROM (SELECT lid,phone_number,updated_at FROM lid_pn_mapping WHERE device_id=? UNION ALL SELECT lid,phone_number,updated_at FROM brazap_identity_links WHERE account=?) ORDER BY updated_at DESC,lid")
-                .bind::<BigInt,_>(account).bind::<BigInt,_>(account).load::<Mapping>(conn).map_err(db_error)?;
-            let sources=diesel::sql_query("SELECT jid FROM brazap_chats WHERE account=?")
-                .bind::<BigInt,_>(account).load::<SourceChat>(conn).map_err(db_error)?;
-            let saved=diesel::sql_query("SELECT jid,name FROM brazap_saved_contacts WHERE account=? AND trim(name)!='' ORDER BY rowid")
-                .bind::<BigInt,_>(account).load::<SavedContact>(conn).map_err(db_error)?;
-            let locks=diesel::sql_query("SELECT jid,locked FROM brazap_chat_locks WHERE account=? ORDER BY changed_at,locked")
-                .bind::<BigInt,_>(account).load::<Lock>(conn).map_err(db_error)?;
-            let names=diesel::sql_query("SELECT jid,name FROM brazap_chats WHERE account=? UNION ALL SELECT jid,name FROM brazap_contacts WHERE account=?")
-                .bind::<BigInt,_>(account).bind::<BigInt,_>(account).load::<SavedContact>(conn).map_err(db_error)?;
-            // Earlier versions stored received broadcast-list messages under the list.
-            let lists=diesel::sql_query("SELECT c.jid,(SELECT m.sender FROM brazap_messages m WHERE m.account=c.account AND m.chat=c.jid AND m.sender!='self' LIMIT 1) AS owner FROM brazap_chats c WHERE c.account=? AND c.jid LIKE '%@broadcast' AND c.jid!='status@broadcast'")
-                .bind::<BigInt,_>(account).load::<BroadcastOwner>(conn).map_err(db_error)?;
-            Ok((rows,sources,saved,locks,names,lists))
-        }).await?;
+    /// Builds the view in the caller's snapshot. Besides `stamp` and `mappings`,
+    /// it may read only what `identity_cache::COUNTED` lists; SQLite checks that.
+    pub(crate) fn load(
+        conn: &mut SqliteConnection,
+        account: i64,
+        stamp: &crate::identity_cache::Stamp,
+        mappings: Vec<Mapping>,
+    ) -> QueryResult<Self> {
+        let mut rows = mappings;
+        rows.extend(
+            diesel::sql_query(
+                "SELECT lid,phone_number,updated_at FROM brazap_identity_links WHERE account=?",
+            )
+            .bind::<BigInt, _>(account)
+            .load::<Mapping>(conn)?,
+        );
+        // Newest first; at a tie the library's comes before Brazap's own.
+        rows.sort_by(|a, b| (b.updated_at, &a.lid).cmp(&(a.updated_at, &b.lid)));
+        let sources = diesel::sql_query("SELECT jid FROM brazap_chats WHERE account=?")
+            .bind::<BigInt, _>(account)
+            .load::<SourceChat>(conn)?;
+        let saved=diesel::sql_query("SELECT jid,name FROM brazap_saved_contacts WHERE account=? AND trim(name)!='' ORDER BY rowid")
+            .bind::<BigInt,_>(account).load::<SavedContact>(conn)?;
+        let locks = diesel::sql_query(
+            "SELECT jid,locked FROM brazap_chat_locks WHERE account=? ORDER BY changed_at,locked",
+        )
+        .bind::<BigInt, _>(account)
+        .load::<Lock>(conn)?;
+        let names=diesel::sql_query("SELECT jid,name FROM brazap_chats WHERE account=? UNION ALL SELECT jid,name FROM brazap_contacts WHERE account=?")
+            .bind::<BigInt,_>(account).bind::<BigInt,_>(account).load::<SavedContact>(conn)?;
         let mut identities = Identities::default();
         let mut used = HashSet::new();
         // Match the SDK's newest reverse PN mapping. Never merge by name or
@@ -404,13 +474,16 @@ impl Archive {
             used.insert(pn.clone());
             identities.canonical.insert(pn.clone(), lid.clone());
             identities.canonical.insert(lid.clone(), lid.clone());
+            if row.updated_at <= UNCONFIRMED {
+                identities.unconfirmed.insert(lid.clone());
+            }
             identities.peers.insert(lid.clone(), vec![lid, pn]);
         }
         // WhatsApp shows a list's messages in the chat with its owner.
-        for list in lists {
-            if let Some(owner) = list.owner {
-                let owner = identities.canonical(&owner);
-                identities.canonical.insert(list.jid, owner);
+        for (list, owner) in &stamp.lists {
+            if let Some(owner) = owner {
+                let owner = identities.canonical(owner);
+                identities.canonical.insert(list.clone(), owner);
             }
         }
         for source in sources {
@@ -427,10 +500,22 @@ impl Archive {
         }
         for lock in locks {
             let jid = identities.canonical(&lock.jid);
+            if lock.locked != 0 && identities.unconfirmed.contains(&jid) {
+                identities
+                    .locked_addresses
+                    .insert(normalize(&lock.jid).into_owned());
+            }
             identities.chat_locks.insert(jid, lock.locked != 0);
         }
-        let own = self.own_jids().await?;
-        identities.own = own.iter().map(|jid| identities.canonical(jid)).collect();
+        if let Some(own) = &stamp.own {
+            // As the library reads them: an unset address is an empty string.
+            identities.own = [&own.pn, &own.lid]
+                .into_iter()
+                .filter(|jid| !jid.is_empty())
+                .filter_map(|jid| jid.parse::<whatsapp_rust::Jid>().ok())
+                .map(|jid| identities.canonical(&jid.to_non_ad().to_string()))
+                .collect();
+        }
         for contact in names {
             if meaningful_name(&contact.jid, &contact.name) {
                 let jid = identities.canonical(&contact.jid);
@@ -445,6 +530,37 @@ impl Archive {
         }
         Ok(identities)
     }
+}
+
+tokio::task_local! {
+    /// One identity view shared by everything a scoped task reads (see
+    /// [`Archive::with_identities`]), instead of checking it again each time.
+    static SHARED: Arc<Identities>;
+}
+
+impl Archive {
+    /// Runs `work` with one freshly checked identity view: every
+    /// [`Archive::identities`] call inside returns it. For read-only
+    /// projections such as the sidebar snapshot, whose chat list, page, statuses
+    /// and calls should all agree.
+    pub(crate) async fn with_identities<T>(
+        &self,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<T> {
+        if SHARED.try_with(|_| ()).is_ok() {
+            return Ok(work.await);
+        }
+        let identities = self.shared_identities().await?;
+        Ok(SHARED.scope(identities, work).await)
+    }
+
+    pub(crate) async fn identities(&self) -> Result<Arc<Identities>> {
+        if let Ok(shared) = SHARED.try_with(Arc::clone) {
+            return Ok(shared);
+        }
+        self.shared_identities().await
+    }
+
     pub(crate) async fn preserve_identity_links(&self) -> Result<()> {
         self.sql()
             .run(|conn| {

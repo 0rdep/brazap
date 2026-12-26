@@ -112,7 +112,9 @@ pub(super) async fn serve(
             "Expected desktop RPC"
         );
         let mut params = header["params"].clone();
+        let mut known = Value::Null;
         if method == "brazap/sync" {
+            known = params["known"].take();
             baseline.prepare(&mut params);
             params["session"] = json!(session);
         }
@@ -163,6 +165,7 @@ pub(super) async fn serve(
             write_message(&mut output, &json!({"result":result,"length":length})).await?;
             copy_exact(&mut file, &mut output, length).await?;
         } else if method == "brazap/sync" {
+            baseline.resume(&known, &result);
             baseline
                 .send(
                     &mut output,

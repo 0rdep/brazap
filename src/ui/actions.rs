@@ -1212,6 +1212,7 @@ pub(super) fn reactions(message: &Message) -> Option<El> {
         entry.0 += 1;
         entry.1 |= reaction.sender == "self";
     }
+    let message = std::rc::Rc::new(message.clone());
     let mut items = row().gap(5.0);
     for (emoji, (count, mine)) in grouped {
         let target = message.clone();
@@ -1235,7 +1236,7 @@ pub(super) fn reactions(message: &Message) -> Option<El> {
                 })
                 .on_press(move |s: &mut State| {
                     if s.forwarding.is_none() {
-                        s.send_reaction(target.clone(), reaction.clone());
+                        s.send_reaction((*target).clone(), reaction.clone());
                     }
                 }),
         );

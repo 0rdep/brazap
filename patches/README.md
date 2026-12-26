@@ -20,6 +20,13 @@ own API:
 
 ## What the patch still changes
 
+- **X11 desktop switches** (`vendor/winit`). Report occlusion on a real
+  unmap of the client window. Some window managers unmap only their frame,
+  so on `_NET_CURRENT_DESKTOP` changes also check for mapped clients with
+  an unmapped ancestor. Keep using `VisibilityNotify` to resume drawing so
+  a window that returns fully covered stays idle. Recheck both paths when
+  upgrading to Rune's own X11 backend.
+
 - **Naga build inputs** (`vendor/naga/build.rs`). The script generates cfg
   aliases from Cargo features and the target. Its only file input is itself.
   Explicitly track that input so restoring a source tree on Linux does not

@@ -501,7 +501,7 @@ fn search_field(s: &State, reduced_motion: bool) -> El {
             }
             if event.key == rune::Key::Enter
                 && let Some(target) = super::search::phone_target(s)
-                && super::search::chat_for_number(s, &target).is_none()
+                && super::search::chat_index_for_number(s, &target).is_none()
             {
                 s.open_number();
                 return true;
@@ -955,16 +955,24 @@ fn archive_entry(s: &State) -> Option<El> {
 enum SearchRow {
     Heading(&'static str),
     Number(crate::phone_links::PhoneTarget),
-    Chat(Chat),
+    Chat { index: usize, jid: String },
     Message(usize),
 }
 
 fn search_results(s: &State) -> El {
-    let mut chats = super::search::ranked_chats(&s.snapshot.chats, &s.search, s.search_kind);
+    let snapshot = &s.snapshot.chats;
+    let mut chats: Vec<_> =
+        super::search::ranked_chat_indices(snapshot, &s.search, s.search_kind).collect();
     let mut rows = Vec::new();
     if let Some(target) = super::search::phone_target(s) {
-        match super::search::chat_for_number(s, &target) {
-            Some(chat) if !chats.iter().any(|c| c.jid == chat.jid) => chats.insert(0, chat),
+        match super::search::chat_index_for_number(s, &target) {
+            Some(index)
+                if !chats
+                    .iter()
+                    .any(|&i| snapshot[i].jid == snapshot[index].jid) =>
+            {
+                chats.insert(0, index)
+            }
             Some(_) => {}
             None => rows.push(SearchRow::Number(target)),
         }
@@ -975,11 +983,15 @@ fn search_results(s: &State) -> El {
         };
         let mut group = chats
             .iter()
-            .filter(|chat| ChatKind::of(chat) == kind)
+            .copied()
+            .filter(|&i| ChatKind::of(&snapshot[i]) == kind)
             .peekable();
         if group.peek().is_some() {
             rows.push(SearchRow::Heading(screen.label().1));
-            rows.extend(group.map(|chat| SearchRow::Chat((*chat).clone())));
+            rows.extend(group.map(|index| SearchRow::Chat {
+                index,
+                jid: snapshot[index].jid.clone(),
+            }));
         }
     }
     let results = s.search.results_for_kind(s.search_kind);
@@ -1020,7 +1032,7 @@ fn search_results(s: &State) -> El {
             move |s: &State, i| match &keys[i] {
                 SearchRow::Heading(name) => format!("search-heading-{name}").into(),
                 SearchRow::Number(target) => format!("search-number-{}", target.digits).into(),
-                SearchRow::Chat(chat) => format!("search-chat-{}", chat.jid).into(),
+                SearchRow::Chat { jid, .. } => format!("search-chat-{jid}").into(),
                 SearchRow::Message(index) => {
                     let m = &s.search.results.messages[*index].message;
                     format!("search-message-{}-{}-{}", m.chat, m.sender, m.id).into()
@@ -1029,7 +1041,13 @@ fn search_results(s: &State) -> El {
             move |s: &State, i| match &rows[i] {
                 SearchRow::Heading(name) => label(locale::tr(name), 11.0, MINT).padding(10.0),
                 SearchRow::Number(target) => number_row(s, target),
-                SearchRow::Chat(chat) => chat_row(s, chat),
+                // A scroll remount can run after the snapshot changed.
+                SearchRow::Chat { index, jid } => s
+                    .snapshot
+                    .chats
+                    .get(*index)
+                    .filter(|chat| chat.jid == *jid)
+                    .map_or_else(col, |chat| chat_row(s, chat)),
                 SearchRow::Message(index) => search_message_row(s, *index),
             },
         );
