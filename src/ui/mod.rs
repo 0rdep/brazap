@@ -883,6 +883,14 @@ async fn worker(
             Ok(None) => {}
             Err(error) => log::debug!("Could not read the initial chat list: {error:#}"),
         }
+    } else if config.connect.is_some()
+        && let Some(q) = queue.as_mut()
+    {
+        // Never shown here: it only spares the first sync the rows that did not change.
+        match tokio::task::block_in_place(|| q.saved_list()) {
+            Ok(saved) => remote.resume(saved),
+            Err(error) => log::warn!("Could not read the saved chat list: {error:#}"),
+        }
     }
     if let Some(chat) = initial_chat {
         emit(&events, &wake, Event::Activate(Some(chat)));
@@ -1408,7 +1416,9 @@ async fn worker(
                         selected=Some(chat.clone());
                         snapshot_retry_at=None;
                         if network && let Some(q)=queue.as_mut() && !q.online
-                            && let Ok(Some(snapshot))=q.cached(Some(&chat)){
+                            && let Ok(Some(snapshot))=q.cached(Some(&chat))
+                            // A chat without a saved page has to come from the service.
+                            && !snapshot.messages.is_empty(){
                             emit(&events,&wake,Event::Snapshot(snapshot,Instant::now()));
                             interval.reset_immediately();continue;
                         }
@@ -2729,6 +2739,10 @@ fn receive_snapshot(
                 state.picker.open = false;
                 state.chat_search.clear();
                 state.chat_search.open = false;
+                if snapshot.offline {
+                    // The worker still asks for this chat and would never match again.
+                    let _ = state.tx.send(Command::Deselect);
+                }
             } else {
                 return call_changed || recovered;
             }

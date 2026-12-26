@@ -355,7 +355,7 @@ pub(crate) async fn ask(
     let key = credential(config, true)?;
     tokio::time::timeout(
         REQUEST_TTL + Duration::from_secs(15),
-        super::socket::handshake(host, config.demo, &key, None, Some(Box::new(on_code))),
+        super::socket::handshake(host, config.demo, &key, None, Some(Box::new(on_code)), None),
     )
     .await??;
     Ok(())

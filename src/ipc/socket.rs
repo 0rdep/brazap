@@ -40,7 +40,34 @@ pub(super) async fn connect(
     key: &str,
     invite: Option<&str>,
 ) -> Result<DuplexStream> {
-    handshake(host, demo, key, invite, None).await
+    handshake(host, demo, key, invite, None, None).await
+}
+
+/// Composes a request once the link is ready to carry it.
+pub(super) type Request<'a> = &'a mut (dyn FnMut() -> Vec<u8> + Send);
+
+/// The link closed before the server accepted or refused this device.
+#[derive(Debug)]
+pub(super) struct NoVerdict;
+
+impl std::fmt::Display for NoVerdict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The connection closed during authorization")
+    }
+}
+impl std::error::Error for NoVerdict {}
+
+/// Send a request along with the credentials, saving a round trip. The server
+/// reads it only after accepting them, and may refuse without reading it: the
+/// close can then overtake the refusal, which is reported as `NoVerdict`.
+#[cfg(feature = "desktop")]
+pub(super) async fn connect_with(
+    host: &str,
+    demo: bool,
+    key: &str,
+    request: Request<'_>,
+) -> Result<DuplexStream> {
+    handshake(host, demo, key, None, None, Some(request)).await
 }
 
 pub(super) async fn handshake(
@@ -49,6 +76,7 @@ pub(super) async fn handshake(
     key: &str,
     invite: Option<&str>,
     mut on_code: Option<Box<dyn FnOnce(String) + Send>>,
+    request: Option<Request<'_>>,
 ) -> Result<DuplexStream> {
     use tokio_rustls::rustls::{
         ClientConfig, RootCertStore,
@@ -73,11 +101,20 @@ pub(super) async fn handshake(
         &json!({"key":key,"invite":invite,"demo":demo,"protocol":BRIDGE_VERSION,"hostname":devices::local_name(),"request":on_code.is_some()}),
     )?))
     .await?;
+    let request = request.map(|compose| compose());
+    for part in request.as_deref().unwrap_or_default().chunks(CHUNK) {
+        // A refusal may already be waiting to be read.
+        if ws.send(Message::binary(part.to_vec())).await.is_err() {
+            break;
+        }
+    }
     let msg = loop {
-        let msg = ws
-            .next()
-            .await
-            .context("Device not linked or invitation expired")??;
+        let msg = match ws.next().await {
+            Some(Ok(msg)) => msg,
+            _ if request.is_some() => return Err(NoVerdict.into()),
+            Some(Err(error)) => return Err(error.into()),
+            None => bail!("Device not linked or invitation expired"),
+        };
         if msg.is_ping() || msg.is_pong() {
             continue;
         }

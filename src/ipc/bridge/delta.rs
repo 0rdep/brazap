@@ -1,6 +1,8 @@
 //! One ordered sync channel owns one baseline. A new connection always
 //! starts with a full snapshot; interrupted frames discard both baselines.
+//! The first one of a launch may leave out chats the desktop already saved.
 use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::{Compression, write::ZlibEncoder};
 use std::io::Write;
 #[cfg(feature = "desktop")]
@@ -17,6 +19,34 @@ fn row_key(row: &Value) -> Option<(&str, &str)> {
         message["id"].as_str()?,
         message["sender"].as_str().unwrap_or(""),
     ))
+}
+
+/// Eight bytes identify a row. A desktop sends them for the chats it kept, and
+/// the server answers with the position of each one that is still the same.
+const ROW_HASH: usize = 8;
+
+fn row_hash(row: &Value) -> [u8; ROW_HASH] {
+    let mut hash = [0; ROW_HASH];
+    let bytes = serde_json::to_vec(row).unwrap_or_default();
+    hash.copy_from_slice(&blake3::hash(&bytes).as_bytes()[..ROW_HASH]);
+    hash
+}
+
+/// The chats of a saved list and their hashes.
+#[cfg(feature = "desktop")]
+pub(super) struct Saved {
+    pub rows: Vec<Value>,
+    pub known: String,
+}
+
+#[cfg(feature = "desktop")]
+impl Saved {
+    pub fn read(list: &str) -> Result<Self> {
+        let mut list: Value = serde_json::from_str(list)?;
+        let rows: Vec<Value> = serde_json::from_value(list["chats"].take())?;
+        let known = STANDARD.encode(rows.iter().flat_map(row_hash).collect::<Vec<_>>());
+        Ok(Self { rows, known })
+    }
 }
 
 // Keep unchanged top-level fields. For chat/message lists refer to rows by
@@ -130,6 +160,31 @@ pub(super) struct Baseline {
 }
 
 impl Baseline {
+    /// Rebuild the part of a desktop's saved list that still matches. Hidden,
+    /// deleted and changed chats, or those of another account, match nothing.
+    pub(super) fn resume(&mut self, known: &Value, result: &Value) {
+        let Some(known) = known.as_str().and_then(|known| STANDARD.decode(known).ok()) else {
+            return;
+        };
+        let (hashes, rest) = known.as_chunks::<ROW_HASH>();
+        let chats = result["snapshot"]["chats"].as_array();
+        if !self.snapshot.is_null() || !rest.is_empty() || hashes.len() > 100_000 {
+            return;
+        }
+        let positions: std::collections::HashMap<_, _> = hashes
+            .iter()
+            .enumerate()
+            .map(|(i, hash)| (*hash, i))
+            .collect();
+        let mut rows = vec![json!({}); hashes.len()];
+        for chat in chats.into_iter().flatten() {
+            if let Some(i) = positions.get(&row_hash(chat)) {
+                rows[*i] = chat.clone();
+            }
+        }
+        self.snapshot = json!({"chats":rows});
+    }
+
     pub(super) fn prepare(&self, params: &mut Value) {
         params["since"] = Value::Null;
         if self.chat == params["chat"]

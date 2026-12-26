@@ -174,6 +174,14 @@ impl Queue {
         Ok(Some(s))
     }
 
+    /// The saved list as stored, without opening it: the server decides what is shown.
+    pub fn saved_list(&mut self) -> Result<Option<String>> {
+        let row = diesel::sql_query("SELECT data FROM cache WHERE chat=''")
+            .get_result::<Body>(&mut self.db)
+            .optional()?;
+        Ok(row.map(|row| row.data))
+    }
+
     pub fn observe(&mut self, s: &Snapshot) -> Result<()> {
         self.online = true;
         self.connected = s.connection.phase == Phase::Connected;
@@ -194,8 +202,10 @@ impl Queue {
                 if let Some(row) = diesel::sql_query("SELECT data FROM cache WHERE chat=''")
                     .get_result::<Body>(db)
                     .optional()?
-                    && serde_json::from_str::<Snapshot>(&row.data)?
-                        .delivery_scope
+                    // An unreadable list is replaced too, or the queue would stay off.
+                    && serde_json::from_str::<Snapshot>(&row.data)
+                        .ok()
+                        .and_then(|saved| saved.delivery_scope)
                         .as_deref()
                         != Some(scope)
                 {
