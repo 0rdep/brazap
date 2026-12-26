@@ -65,9 +65,9 @@ pub(crate) struct MessageRow {
 }
 
 #[derive(QueryableByName)]
-struct CountRow {
+pub(crate) struct CountRow {
     #[diesel(sql_type=BigInt)]
-    count: i64,
+    pub(crate) count: i64,
 }
 
 #[derive(QueryableByName)]
