@@ -71,18 +71,6 @@ pub(crate) fn fold(text: &str) -> String {
         .collect()
 }
 
-/// Messages that may contain the two-character query ?1, as rowids: a run of three
-/// characters in the text index starts with it, or the text ends with it. See
-/// migration 036. Callers still check the text itself.
-fn pair_hits(union: &str) -> String {
-    format!(
-        "SELECT doc AS rowid FROM brazap_message_terms WHERE term>=?1 AND term<=?1||char(0x10ffff)
-         {union} SELECT rowid FROM brazap_message_search INDEXED BY brazap_message_search_ends
-         WHERE (substr(text,-1)!=' ' OR instr(text,char(0))>0)
-           AND CASE WHEN instr(text,char(0))>0 THEN '' ELSE substr(text,-2) END IN (?1,'')"
-    )
-}
-
 impl Archive {
     /// The chat list in its usual order, kept to one kind of conversation and to names
     /// or phone numbers that match. Filters what [`Archive::chats`] returns, so locked
@@ -181,14 +169,8 @@ impl Archive {
             id: String::new(),
             sender: String::new(),
         });
-        // The text index has no NUL, and stores U+FFFE and U+FFFF as U+FFFD.
-        let pair = query.chars().count() == 2 && !query.contains(['\0', '\u{fffe}', '\u{ffff}']);
-        let indexed = pair || query.chars().count() >= 3 && !query.contains('\0');
-        let term = if pair {
-            query.clone()
-        } else {
-            format!("\"{}\"", query.replace('"', "\"\""))
-        };
+        let indexed = query.chars().count() >= 3 && !query.contains('\0');
+        let term = format!("\"{}\"", query.replace('"', "\"\""));
         let scoped = chat.is_some();
         let rows: Vec<MessageRow> = self.sql().read(move |conn| {
             const CANDIDATES: i64 = 401;
@@ -199,13 +181,9 @@ impl Archive {
             // CANDIDATES/hits of all messages, or every one when hits are rare or
             // in other chats, and one hit costs about two steps of the walk.
             let count_hits = |conn: &mut SqliteConnection, limit: i64| {
-                let hits = if pair {
-                    format!("({})", pair_hits("UNION ALL"))
-                } else {
-                    "brazap_message_fts WHERE brazap_message_fts MATCH ?1".into()
-                };
                 diesel::sql_query(format!(
-                    "SELECT count(*) AS count FROM (SELECT 1 FROM {hits} LIMIT {limit})"
+                    "SELECT count(*) AS count FROM (SELECT 1 FROM brazap_message_fts
+                     WHERE brazap_message_fts MATCH ?1 LIMIT {limit})"
                 ))
                 .bind::<Text, _>(&term)
                 .get_result::<CountRow>(conn)
@@ -243,12 +221,12 @@ impl Archive {
             let page = |conn: &mut SqliteConnection, sparse: bool, since: i64| {
                 // In one chat, stop as soon as its page fills.
                 let timeline = scoped && !sparse;
-                let pairs;
-                let (from, predicate) = if sparse && pair {
-                    pairs = format!("({}) hit CROSS JOIN brazap_message_search s ON s.rowid=hit.rowid
+                // Short queries have no trigrams. Scan the compact text table in
+                // rowid order and look up messages only for matching texts.
+                let (from, predicate) = if sparse && !indexed {
+                    ("brazap_message_search s NOT INDEXED
                       CROSS JOIN brazap_messages candidate ON candidate.account=s.account AND candidate.chat=s.chat
-                          AND candidate.sender=s.sender AND candidate.id=s.id", pair_hits("UNION"));
-                    (pairs.as_str(), "?1 != ''")
+                          AND candidate.sender=s.sender AND candidate.id=s.id", "?1 != ''")
                 } else if sparse {
                     ("brazap_message_fts CROSS JOIN brazap_message_search s ON s.rowid=brazap_message_fts.rowid
                       CROSS JOIN brazap_messages candidate ON candidate.account=s.account AND candidate.chat=s.chat
@@ -272,7 +250,7 @@ impl Archive {
                 };
                 let mut hits = format!(
                     "SELECT candidate.rowid AS message_rowid FROM {from}
-                     WHERE {predicate} AND candidate.account=?2 AND {scope} AND instr(s.text,?4)>0
+                     WHERE {predicate} AND candidate.account=?2 AND instr(s.text,?4)>0 AND {scope}
                        AND (candidate.timestamp,candidate.id,candidate.sender)<(?5,?6,?7)
                        AND candidate.timestamp>=?8
                      ORDER BY candidate.timestamp DESC,candidate.id DESC,candidate.sender DESC LIMIT {CANDIDATES}"
@@ -302,15 +280,19 @@ impl Archive {
                 .load::<MessageRow>(conn)
                 .map_err(db_error)
             };
-            if indexed && !sparse && !scoped {
-                // The hits may all be old. Walk twice as far as evenly spread ones
-                // need; if the page is not full, read the index unless it holds more
-                // than half of the messages.
+            if !sparse && !scoped {
+                // Try a bounded chronological walk first. For trigrams, allow
+                // twice the expected distance to a full page. For shorter terms
+                // cap the walk so a miss does not probe every message by key.
+                let offset = if indexed {
+                    2 * CANDIDATES * messages / hits
+                } else {
+                    24_000
+                };
                 let since = diesel::sql_query(format!(
                     "SELECT timestamp AS count FROM brazap_messages INDEXED BY brazap_messages_search_order
                      WHERE account=? AND (timestamp,id,sender)<(?,?,?)
-                     ORDER BY timestamp DESC,id DESC,sender DESC LIMIT 1 OFFSET {}",
-                    2 * CANDIDATES * messages / hits
+                     ORDER BY timestamp DESC,id DESC,sender DESC LIMIT 1 OFFSET {offset}"
                 ))
                 .bind::<BigInt, _>(account)
                 .bind::<BigInt, _>(cursor.timestamp)
@@ -325,7 +307,7 @@ impl Archive {
                         return Ok(rows);
                     }
                     let half = messages / 2;
-                    let sparse = count_hits(conn, half + 1)? <= half;
+                    let sparse = !indexed || count_hits(conn, half + 1)? <= half;
                     return page(conn, sparse, i64::MIN);
                 }
             }
