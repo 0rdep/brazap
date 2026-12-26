@@ -188,7 +188,7 @@ impl Client {
             }
             let mut reply = read_message(&mut channel.input)
                 .await?
-                .context("Brazap connection closed")?;
+                .context(crate::ipc::LostReply)?;
             if let Some(error) = reply["error"].as_str() {
                 return Err(crate::ipc::RemoteRejection(error.into()).into());
             }

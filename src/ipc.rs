@@ -285,6 +285,17 @@ impl Local {
     }
 }
 
+#[cfg(feature = "desktop")]
+#[derive(Debug)]
+struct LostReply;
+
+#[cfg(feature = "desktop")]
+impl std::fmt::Display for LostReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Brazap connection closed")
+    }
+}
+
 impl Remote {
     pub async fn snapshot(&self, chat: Option<&str>) -> Result<Snapshot> {
         Ok(serde_json::from_value(
@@ -294,10 +305,20 @@ impl Remote {
     }
 
     pub async fn asset(&self, request: crate::assets::AssetRequest) -> Result<Option<Vec<u8>>> {
-        let asset: Option<crate::assets::Asset> = serde_json::from_value(
-            self.request("brazap/asset", serde_json::to_value(request)?)
-                .await?,
-        )?;
+        let result = self
+            .request("brazap/asset", serde_json::to_value(&request)?)
+            .await;
+        #[cfg(feature = "desktop")]
+        let result = if let crate::assets::AssetRequest::Thumbnail { chat, sender, id } = request
+            && result.as_ref().is_err_and(|error| error.is::<LostReply>())
+        {
+            let archived = crate::assets::AssetRequest::ArchivedThumbnail { chat, sender, id };
+            self.request("brazap/asset", serde_json::to_value(archived)?)
+                .await
+        } else {
+            result
+        };
+        let asset: Option<crate::assets::Asset> = serde_json::from_value(result?)?;
         asset.map(|a| a.bytes()).transpose()
     }
 
