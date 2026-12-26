@@ -65,6 +65,20 @@ fn forget_previews(
     account: i64,
     ids: &HashSet<&str>,
 ) -> QueryResult<()> {
+    // With a single ID there is no repeated scan to avoid. Let SQLite
+    // discard non-matching keys without copying each one into Rust.
+    if ids.len() == 1
+        && let Some(&id) = ids.iter().next()
+    {
+        diesel::sql_query(
+            "DELETE FROM brazap_assets WHERE account=?1 AND key LIKE 'image:%' \
+             AND substr(key,-length(?2)-1)=':'||?2",
+        )
+        .bind::<BigInt, _>(account)
+        .bind::<Text, _>(id)
+        .execute(conn)?;
+        return Ok(());
+    }
     let mut matches = Vec::new();
     let keys =
         diesel::sql_query("SELECT key FROM brazap_assets WHERE account=? AND key LIKE 'image:%'")
@@ -73,9 +87,11 @@ fn forget_previews(
     for row in keys {
         let PreviewKey { key } = row?;
         // Device addresses and message IDs can themselves contain colons.
-        if key
+        // SQLite's text substr stops at the first NUL.
+        let text = key.split('\0').next().unwrap_or_default();
+        if text
             .match_indices(':')
-            .any(|(at, _)| ids.contains(&key[at + 1..]))
+            .any(|(at, _)| ids.contains(&text[at + 1..]))
         {
             matches.push(key);
         }
