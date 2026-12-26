@@ -132,6 +132,8 @@ pub struct Service {
     media_slots: Arc<Semaphore>,
     pub(crate) stopping: AtomicBool,
     pub(crate) history_prefetch: crate::history_prefetch::Queue,
+    /// Chunks stored by the durability hook whose event has not arrived yet.
+    stored_chunks: std::sync::Mutex<std::collections::VecDeque<blake3::Hash>>,
     pub(crate) history_lock: Mutex<()>,
     pub(crate) desktop: Mutex<crate::notifications::Desktop>,
     pub(crate) presence: std::sync::Mutex<crate::presence::Watch>,
@@ -249,6 +251,7 @@ impl Service {
             media_slots: Arc::new(Semaphore::new(2)),
             stopping: AtomicBool::new(false),
             history_prefetch: Default::default(),
+            stored_chunks: Default::default(),
             history_lock: Mutex::new(()),
             desktop: Mutex::new(crate::notifications::Desktop::default()),
             presence: Default::default(),
@@ -321,6 +324,21 @@ impl Service {
             tokio::time::sleep(Duration::from_millis(65)).await;
         }
         serde_json::json!({"instance":self.server_instance,"revision":self.revision()})
+    }
+
+    fn note_stored_chunk(&self, chunk: blake3::Hash) {
+        let mut chunks = self.stored_chunks.lock().unwrap_or_else(|e| e.into_inner());
+        // An event may never come; a forgotten chunk is only stored again.
+        if chunks.len() == 64 {
+            chunks.pop_front();
+        }
+        chunks.push_back(chunk);
+    }
+
+    fn take_stored_chunk(&self, chunk: blake3::Hash) -> bool {
+        let mut chunks = self.stored_chunks.lock().unwrap_or_else(|e| e.into_inner());
+        let found = chunks.iter().position(|stored| *stored == chunk);
+        found.is_some_and(|index| chunks.remove(index).is_some())
     }
 
     /// A background history chunk failed before it could be archived. Clear
@@ -1585,17 +1603,21 @@ impl Service {
                     self.changed();
                 }
                 let history = history.clone();
-                let decoded =
-                    match tokio::task::spawn_blocking(move || history.get().cloned()).await {
-                        Ok(decoded) => decoded,
-                        Err(error) => {
-                            if background {
-                                self.failed_history_sync().await;
-                            }
-                            return Err(error.into());
+                let decoded = match tokio::task::spawn_blocking(move || {
+                    let decoded = history.get().cloned()?;
+                    Some((decoded, blake3::hash(history.compressed_bytes())))
+                })
+                .await
+                {
+                    Ok(decoded) => decoded,
+                    Err(error) => {
+                        if background {
+                            self.failed_history_sync().await;
                         }
-                    };
-                let Some(decoded) = decoded else {
+                        return Err(error.into());
+                    }
+                };
+                let Some((decoded, chunk)) = decoded else {
                     // `LazyHistorySync::get` returns None only when the payload
                     // cannot be inflated or decoded. That is an ingest failure,
                     // not an empty chunk.
@@ -1604,17 +1626,17 @@ impl Service {
                     }
                     bail!("Could not decode a history sync chunk");
                 };
-                if let Err(error) = ingest_history(&self.archive, &decoded).await {
-                    if background {
-                        self.failed_history_sync().await;
+                let stored = async {
+                    // The library publishes a chunk after `on_compressed_chunk`
+                    // has stored it, so this is rarely needed.
+                    if !self.take_stored_chunk(chunk) {
+                        ingest_history(&self.archive, &decoded).await?;
                     }
-                    return Err(error);
-                }
-                if let Err(error) = self
-                    .archive
-                    .history_response(request_id.as_deref(), decoded.progress.or(progress))
-                    .await
-                {
+                    self.archive
+                        .history_response(request_id.as_deref(), decoded.progress.or(progress))
+                        .await
+                };
+                if let Err(error) = stored.await {
                     if background {
                         self.failed_history_sync().await;
                     }
@@ -2908,7 +2930,7 @@ impl HistorySyncDurabilityHook for Persistence {
             .capture(key, 1, compressed.to_vec(), format!("{metadata:?}"))
             .await?;
         let bytes = compressed.to_vec();
-        let history = tokio::task::spawn_blocking(move || -> Result<wa::HistorySync> {
+        let (history, chunk) = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut decoded = Vec::new();
             flate2::read::ZlibDecoder::new(bytes.as_slice())
                 .take(128 * 1024 * 1024 + 1)
@@ -2917,12 +2939,11 @@ impl HistorySyncDurabilityHook for Persistence {
                 decoded.len() <= 128 * 1024 * 1024,
                 "History chunk exceeds 128 MiB"
             );
-            Ok(whatsapp_rust::waproto::codec::history_sync_decode(
-                &decoded,
-            )?)
+            let history = whatsapp_rust::waproto::codec::history_sync_decode(&decoded)?;
+            Ok((history, blake3::hash(&bytes)))
         })
         .await??;
-        ingest_history(&self.archive, &history).await?;
+        let settled = ingest_history(&self.archive, &history).await?;
         self.archive.finish_history(key).await?;
         self.archive
             .history_response(
@@ -2930,50 +2951,38 @@ impl HistorySyncDurabilityHook for Persistence {
                 history.progress.or(metadata.progress),
             )
             .await?;
+        if settled && let Some(service) = self.service.upgrade() {
+            service.note_stored_chunk(chunk);
+        }
         self.revision.send_modify(|v| *v = v.wrapping_add(1));
         Ok(())
     }
 }
 
-pub(crate) async fn ingest_history(archive: &Archive, history: &wa::HistorySync) -> Result<()> {
-    for conversation in &history.conversations {
-        if let Some(locked) = conversation.locked {
-            archive
-                .set_chat_locked(conversation.id.clone(), locked, 0)
-                .await?;
-        } else {
-            archive
-                .note_history_visibility(conversation.id.clone())
-                .await?;
-        }
-        if archive.identities().await?.is_locked(&conversation.id) {
-            continue;
-        }
-        if conversation.end_of_history_transfer_type == Some(wa::conversation::EndOfHistoryTransferType::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY) {
-            archive
-                .complete_history(conversation.id.clone(), "server_complete")
-                .await?;
-        }
-        if let Some(pinned) = conversation.pinned {
-            archive
-                .set_chat_action(
-                    conversation.id.clone(),
-                    crate::chat::ChatAction::Pin,
-                    pinned > 0,
-                    0,
-                    0,
-                )
-                .await?;
-        }
-        archive
-            .name_chat(
-                conversation.id.clone(),
-                conversation.name.clone().unwrap_or_default(),
-                conversation.unread_count.unwrap_or(0) as i64,
-                conversation.conversation_timestamp.unwrap_or(0) as i64,
-            )
-            .await?;
-        let mut rows = Vec::new();
+/// Amortize SQLite syncs on slow disks while letting live messages use the
+/// writer between batches, even when one conversation fills the chunk.
+const HISTORY_BATCH: usize = 128;
+
+/// Store a history chunk. Every step commits on its own and repeating any of
+/// them changes nothing, so an interrupted chunk is simply stored again.
+/// If a pair conflicts with the current aliases, let the event retry edits
+/// and receipts. The library persists mappings asynchronously, so even that
+/// retry may still see the old addresses.
+pub(crate) async fn ingest_history(archive: &Archive, history: &wa::HistorySync) -> Result<bool> {
+    let links = archive.store_history_visibility(history).await?;
+    let identities = archive.identities().await?;
+    let settled = links
+        .iter()
+        .all(|(lid, phone)| identities.follows_link(lid, phone));
+    let chats: Vec<_> = history
+        .conversations
+        .iter()
+        .filter(|chat| !identities.skips_archive(&chat.id))
+        .collect();
+    drop(identities);
+    archive.store_history_chats(&chats).await?;
+    let mut rows = Vec::new();
+    for conversation in chats {
         for item in &conversation.messages {
             if let Some(info) = item.message.as_option()
                 && let Some(key) = info.key.as_option()
@@ -3000,32 +3009,29 @@ pub(crate) async fn ingest_history(archive: &Archive, history: &wa::HistorySync)
                     row.view.status = crate::storage::history_status(info, &row.view.chat).into();
                 }
                 rows.push(row);
+                if rows.len() == HISTORY_BATCH {
+                    // Checks locks and aliases again: they may change meanwhile.
+                    archive
+                        .store_messages(std::mem::take(&mut rows), false)
+                        .await?;
+                }
             }
         }
+    }
+    if !rows.is_empty() {
         archive.store_messages(rows, false).await?;
     }
     archive
         .ingest_status_history(&history.status_v3_messages)
         .await?;
-    for contact in &history.pushnames {
-        if let Some(jid) = &contact.id {
-            archive
-                .contact(
-                    jid.clone(),
-                    contact.pushname.clone().unwrap_or_default(),
-                    serde_json::to_string(contact)?,
-                    false,
-                )
-                .await?;
-        }
-    }
+    archive.store_history_contacts(&history.pushnames).await?;
     if !history.call_log_records.is_empty() {
         let own = archive.own_jids().await?;
         for record in &history.call_log_records {
             archive.store_call(record, None, None, &own).await?;
         }
     }
-    Ok(())
+    Ok(settled)
 }
 
 /// Encrypts a file into a temporary file and uploads it from there, so memory stays flat

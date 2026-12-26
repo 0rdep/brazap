@@ -7,6 +7,7 @@ use diesel::{
     prelude::*,
     sql_types::{BigInt, Text},
 };
+use whatsapp_rust::prelude::wa;
 
 #[derive(QueryableByName)]
 struct Count {
@@ -21,7 +22,85 @@ pub(crate) struct ChatLock {
     pub(crate) changed_at: i64,
 }
 
+fn store_lock(conn: &mut SqliteConnection, account: i64, lock: &ChatLock) -> QueryResult<usize> {
+    diesel::sql_query("INSERT INTO brazap_chat_locks(account,jid,locked,changed_at) VALUES(?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET locked=excluded.locked,changed_at=excluded.changed_at WHERE excluded.changed_at>=brazap_chat_locks.changed_at")
+        .bind::<BigInt, _>(account)
+        .bind::<Text, _>(&lock.jid)
+        .bind::<BigInt, _>(i64::from(lock.locked))
+        .bind::<BigInt, _>(lock.changed_at)
+        .execute(conn)
+}
+
+fn note_visibility(conn: &mut SqliteConnection, account: i64, jid: &str) -> QueryResult<usize> {
+    diesel::sql_query(
+        "INSERT OR IGNORE INTO brazap_chat_locks(account,jid,locked,changed_at) VALUES(?,?,0,0)",
+    )
+    .bind::<BigInt, _>(account)
+    .bind::<Text, _>(jid)
+    .execute(conn)
+}
+
+pub(crate) fn mark_complete(
+    conn: &mut SqliteConnection,
+    account: i64,
+    chat: &str,
+    reason: &str,
+) -> QueryResult<usize> {
+    diesel::sql_query("INSERT INTO brazap_history_complete(account,chat,completed_at,reason) VALUES(?,?,?,?) ON CONFLICT(account,chat) DO UPDATE SET completed_at=excluded.completed_at,reason=excluded.reason")
+        .bind::<BigInt, _>(account)
+        .bind::<Text, _>(chat)
+        .bind::<BigInt, _>(now())
+        .bind::<Text, _>(reason)
+        .execute(conn)
+}
+
 impl Archive {
+    /// Commits which chats of a history chunk are locked, and the phone/LID
+    /// pairs a lock may apply through. Nothing else of the chunk may be stored
+    /// before this, so no message of a chat it locks is ever readable.
+    /// Returns the pairs to check against the effective identity snapshot.
+    pub(crate) async fn store_history_visibility(
+        &self,
+        history: &wa::HistorySync,
+    ) -> Result<Vec<(String, String)>> {
+        let account = self.account as i64;
+        let links = crate::identity::history_links(history);
+        let chats: Vec<_> = history
+            .conversations
+            .iter()
+            .map(|chat| (chat.id.clone(), chat.locked))
+            .collect();
+        if links.is_empty() && chats.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .sql()
+            .run(move |conn| {
+                conn.transaction(|conn| {
+                    for (lid, phone) in &links {
+                        crate::identity::store_history_link(conn, account, lid, phone)?;
+                    }
+                    for (jid, locked) in chats {
+                        match locked {
+                            Some(locked) => store_lock(
+                                conn,
+                                account,
+                                &ChatLock {
+                                    jid,
+                                    locked,
+                                    changed_at: 0,
+                                },
+                            )?,
+                            None => note_visibility(conn, account, &jid)?,
+                        };
+                    }
+                    Ok(links)
+                })
+                .map_err(db_error)
+            })
+            .await?)
+    }
+
     pub(crate) async fn set_chat_locked(&self, jid: String, locked: bool, at: i64) -> Result<()> {
         self.store_chat_locks(vec![ChatLock {
             jid,
@@ -33,28 +112,27 @@ impl Archive {
 
     pub(crate) async fn store_chat_locks(&self, locks: Vec<ChatLock>) -> Result<()> {
         let account = self.account as i64;
-        self.sql().run(move |conn| {
-            conn.transaction(|conn| {
-                for lock in locks {
-                    diesel::sql_query("INSERT INTO brazap_chat_locks(account,jid,locked,changed_at) VALUES(?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET locked=excluded.locked,changed_at=excluded.changed_at WHERE excluded.changed_at>=brazap_chat_locks.changed_at")
-                        .bind::<BigInt,_>(account)
-                        .bind::<Text,_>(lock.jid)
-                        .bind::<BigInt,_>(i64::from(lock.locked))
-                        .bind::<BigInt,_>(lock.changed_at)
-                        .execute(conn)?;
-                }
-                Ok(())
-            }).map_err(db_error)
-        }).await?;
+        self.sql()
+            .run(move |conn| {
+                conn.transaction(|conn| {
+                    for lock in locks {
+                        store_lock(conn, account, &lock)?;
+                    }
+                    Ok(())
+                })
+                .map_err(db_error)
+            })
+            .await?;
         Ok(())
     }
     pub(crate) async fn note_history_visibility(&self, jid: String) -> Result<()> {
         let account = self.account as i64;
-        self.sql().run(move|conn| {
-            diesel::sql_query("INSERT OR IGNORE INTO brazap_chat_locks(account,jid,locked,changed_at) VALUES(?,?,0,0)")
-                .bind::<BigInt,_>(account).bind::<Text,_>(jid).execute(conn).map_err(db_error)?;
-            Ok(())
-        }).await?;
+        self.sql()
+            .run(move |conn| {
+                note_visibility(conn, account, &jid).map_err(db_error)?;
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 
@@ -126,11 +204,12 @@ impl Archive {
 
     pub(crate) async fn complete_history(&self, chat: String, reason: &str) -> Result<()> {
         let (account, reason) = (self.account as i64, reason.to_owned());
-        self.sql().run(move|conn| {
-            diesel::sql_query("INSERT INTO brazap_history_complete(account,chat,completed_at,reason) VALUES(?,?,?,?) ON CONFLICT(account,chat) DO UPDATE SET completed_at=excluded.completed_at,reason=excluded.reason")
-                .bind::<BigInt,_>(account).bind::<Text,_>(chat).bind::<BigInt,_>(now()).bind::<Text,_>(reason).execute(conn).map_err(db_error)?;
-            Ok(())
-        }).await?;
+        self.sql()
+            .run(move |conn| {
+                mark_complete(conn, account, &chat, &reason).map_err(db_error)?;
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 }

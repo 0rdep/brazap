@@ -15,6 +15,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
 };
+use whatsapp_rust::prelude::wa;
 
 #[derive(Default)]
 pub(crate) struct Identities {
@@ -23,6 +24,10 @@ pub(crate) struct Identities {
     saved_names: HashMap<String, String>,
     known_names: HashMap<String, String>,
     chat_locks: HashMap<String, bool>,
+    /// Conversations joined only by a history chunk's word, and which of their
+    /// addresses are locked themselves. See `skips_archive`.
+    unconfirmed: HashSet<String>,
+    locked_addresses: HashSet<String>,
     own: HashSet<String>,
 }
 #[derive(QueryableByName)]
@@ -95,12 +100,92 @@ fn address(value: &str, server: &str) -> Option<String> {
     (!user.is_empty() && host == server && user.bytes().all(|b| b.is_ascii_digit())).then_some(jid)
 }
 
+/// `updated_at` of a pair only a history chunk mentioned. The library's are 0 or later.
+const UNCONFIRMED: i64 = -1;
+
+/// The phone/LID pairs (as bare numbers) a history chunk teaches, one per address.
+/// The library processes them after the hook, with a background write. Its
+/// explicit table outranks what each conversation says about itself.
+pub(crate) fn history_links(history: &wa::HistorySync) -> Vec<(String, String)> {
+    let pair = |phone: &str, lid: &str| {
+        let phone: whatsapp_rust::Jid = phone.parse().ok()?;
+        let lid: whatsapp_rust::Jid = lid.parse().ok()?;
+        (phone.server.is_pn_family()
+            && lid.server.is_lid_family()
+            && !phone.user_base().is_empty()
+            && !lid.user_base().is_empty())
+        .then(|| (lid.user_base().to_owned(), phone.user_base().to_owned()))
+    };
+    let table = history
+        .phone_number_to_lid_mappings
+        .iter()
+        .filter_map(|link| pair(link.pn_jid.as_deref()?, link.lid_jid.as_deref()?));
+    // A conversation is addressed by one of the two itself.
+    let chats = history.conversations.iter().filter_map(|chat| {
+        pair(
+            chat.pn_jid.as_deref().unwrap_or(&chat.id),
+            chat.lid_jid.as_deref().unwrap_or(&chat.id),
+        )
+    });
+    let mut phones = HashSet::new();
+    let mut lids = HashSet::new();
+    table
+        .chain(chats)
+        // Reject a conflict without reserving its other address.
+        .filter(|(lid, phone)| {
+            if lids.contains(lid) || phones.contains(phone) {
+                return false;
+            }
+            lids.insert(lid.clone());
+            phones.insert(phone.clone());
+            true
+        })
+        .collect()
+}
+
+/// Adds a pair for a LID the library has not learned. Dated `UNCONFIRMED`, so it
+/// never outranks what the library knows or will learn about either address.
+pub(crate) fn store_history_link(
+    conn: &mut SqliteConnection,
+    account: i64,
+    lid: &str,
+    phone: &str,
+) -> QueryResult<usize> {
+    diesel::sql_query(
+        "INSERT OR IGNORE INTO brazap_identity_links(account,lid,phone_number,updated_at)
+        SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM lid_pn_mapping WHERE device_id=? AND lid=?)",
+    )
+    .bind::<BigInt, _>(account)
+    .bind::<Text, _>(lid)
+    .bind::<Text, _>(phone)
+    .bind::<BigInt, _>(UNCONFIRMED)
+    .bind::<BigInt, _>(account)
+    .bind::<Text, _>(lid)
+    .execute(conn)
+}
+
 impl Identities {
     pub(crate) fn is_locked(&self, jid: &str) -> bool {
         self.chat_lock(jid).unwrap_or(false)
     }
     pub(crate) fn chat_lock(&self, jid: &str) -> Option<bool> {
         self.chat_locks.get(&self.canonical(jid)).copied()
+    }
+    /// Whether new messages of a chat are left out of the archive. A locked
+    /// chat's are, but while only a history chunk links the locked address to
+    /// `jid`, they are kept, hidden like the rest of the locked chat.
+    pub(crate) fn skips_archive(&self, jid: &str) -> bool {
+        let chat = self.canonical(jid);
+        self.chat_locks.get(&chat) == Some(&true)
+            && (!self.unconfirmed.contains(&chat)
+                || self.locked_addresses.contains(normalize(jid).as_ref()))
+    }
+    /// Whether a pair of bare numbers is in use, or can never be.
+    pub(crate) fn follows_link(&self, lid: &str, phone: &str) -> bool {
+        match (address(lid, "lid"), address(phone, "s.whatsapp.net")) {
+            (Some(lid), Some(phone)) => self.canonical(&phone) == lid,
+            _ => true,
+        }
     }
     pub(crate) fn canonical(&self, jid: &str) -> String {
         let jid = normalize(jid);
@@ -383,6 +468,9 @@ impl Identities {
             used.insert(pn.clone());
             identities.canonical.insert(pn.clone(), lid.clone());
             identities.canonical.insert(lid.clone(), lid.clone());
+            if row.updated_at <= UNCONFIRMED {
+                identities.unconfirmed.insert(lid.clone());
+            }
             identities.peers.insert(lid.clone(), vec![lid, pn]);
         }
         // WhatsApp shows a list's messages in the chat with its owner.
@@ -406,6 +494,11 @@ impl Identities {
         }
         for lock in locks {
             let jid = identities.canonical(&lock.jid);
+            if lock.locked != 0 && identities.unconfirmed.contains(&jid) {
+                identities
+                    .locked_addresses
+                    .insert(normalize(&lock.jid).into_owned());
+            }
             identities.chat_locks.insert(jid, lock.locked != 0);
         }
         if let Some(own) = &stamp.own {

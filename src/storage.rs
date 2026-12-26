@@ -281,8 +281,10 @@ impl Archive {
         let identities = self.identities().await?;
         let rows: Vec<_> = rows
             .into_iter()
-            .filter(|row| !identities.is_locked(&row.view.chat))
-            .map(|row| {
+            .filter(|row| !identities.skips_archive(&row.view.chat))
+            .map(|mut row| {
+                // Kept, but nothing may tell that it arrived.
+                row.publish_incoming &= !identities.is_locked(&row.view.chat);
                 let aliases = identities.aliases_json(&row.view.chat);
                 let senders = identities.aliases_json(&row.view.sender);
                 (row, aliases, senders)
@@ -405,12 +407,12 @@ impl Archive {
         timestamp: i64,
     ) -> Result<()> {
         let account = self.account as i64;
-        self.sql().run(move |conn| {
-            diesel::sql_query("INSERT INTO brazap_chats(account,jid,name,preview,updated_at,unread) VALUES(?,?,?,'',?,?) ON CONFLICT(account,jid) DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE brazap_chats.name END,updated_at=MAX(brazap_chats.updated_at,excluded.updated_at)")
-                .bind::<BigInt,_>(account).bind::<Text,_>(jid).bind::<Text,_>(name)
-                .bind::<BigInt,_>(timestamp).bind::<BigInt,_>(unread).execute(conn).map_err(db_error)?;
-            Ok(())
-        }).await?;
+        self.sql()
+            .run(move |conn| {
+                upsert_chat(conn, account, &jid, &name, unread, timestamp).map_err(db_error)?;
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 
@@ -517,11 +519,90 @@ impl Archive {
                     .bind::<BigInt,_>(account).bind::<Text,_>(&jid).bind::<Text,_>(&name)
                     .bind::<Text,_>(&payload).execute(conn).map_err(db_error)?;
             }
-            diesel::sql_query("INSERT INTO brazap_contacts(account,jid,name,payload) VALUES(?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET name=excluded.name,payload=excluded.payload")
-                .bind::<BigInt,_>(account).bind::<Text,_>(jid).bind::<Text,_>(name)
-                .bind::<Text,_>(payload).execute(conn).map_err(db_error)?;
+            upsert_contact(conn, account, &jid, &name, &payload).map_err(db_error)?;
             Ok(())
         }).await?;
+        Ok(())
+    }
+
+    /// What a history chunk says about its chats, besides their messages.
+    pub(crate) async fn store_history_chats(&self, chats: &[&wa::Conversation]) -> Result<()> {
+        if chats.is_empty() {
+            return Ok(());
+        }
+        let account = self.account as i64;
+        let identities = self.identities().await?;
+        let chats: Vec<_> = chats
+            .iter()
+            .map(|chat| {
+                (
+                    chat.id.clone(),
+                    chat.name.clone().unwrap_or_default(),
+                    chat.unread_count.unwrap_or(0) as i64,
+                    chat.conversation_timestamp.unwrap_or(0) as i64,
+                    chat.end_of_history_transfer_type == Some(wa::conversation::EndOfHistoryTransferType::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY),
+                    chat.pinned.map(|pinned| (pinned > 0, identities.aliases(&chat.id))),
+                )
+            })
+            .collect();
+        self.sql()
+            .run(move |conn| {
+                conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                    for (jid, name, unread, timestamp, complete, pinned) in chats {
+                        if complete {
+                            crate::chat_sync_policy::mark_complete(
+                                conn,
+                                account,
+                                &jid,
+                                "server_complete",
+                            )?;
+                        }
+                        if let Some((pinned, aliases)) = pinned {
+                            crate::chat::store_chat_action(
+                                conn,
+                                account,
+                                aliases,
+                                crate::chat::ChatAction::Pin,
+                                pinned,
+                                0,
+                                0,
+                            )?;
+                        }
+                        upsert_chat(conn, account, &jid, &name, unread, timestamp)?;
+                    }
+                    Ok(())
+                })
+                .map_err(db_error)
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// The names people chose for themselves, as a history chunk lists them.
+    pub(crate) async fn store_history_contacts(&self, contacts: &[wa::Pushname]) -> Result<()> {
+        let account = self.account as i64;
+        let contacts = contacts
+            .iter()
+            .filter_map(|contact| Some((contact.id.clone()?, contact)))
+            .map(|(jid, contact)| {
+                let name = contact.pushname.clone().unwrap_or_default();
+                Ok((jid, name, serde_json::to_string(contact)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        self.sql()
+            .run(move |conn| {
+                conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                    for (jid, name, payload) in &contacts {
+                        upsert_contact(conn, account, jid, name, payload)?;
+                    }
+                    Ok(())
+                })
+                .map_err(db_error)
+            })
+            .await?;
         Ok(())
     }
 
@@ -698,6 +779,38 @@ impl Archive {
         }).await?;
         Ok(())
     }
+}
+
+fn upsert_chat(
+    conn: &mut diesel::SqliteConnection,
+    account: i64,
+    jid: &str,
+    name: &str,
+    unread: i64,
+    timestamp: i64,
+) -> diesel::QueryResult<usize> {
+    diesel::sql_query("INSERT INTO brazap_chats(account,jid,name,preview,updated_at,unread) VALUES(?,?,?,'',?,?) ON CONFLICT(account,jid) DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE brazap_chats.name END,updated_at=MAX(brazap_chats.updated_at,excluded.updated_at)")
+        .bind::<BigInt, _>(account)
+        .bind::<Text, _>(jid)
+        .bind::<Text, _>(name)
+        .bind::<BigInt, _>(timestamp)
+        .bind::<BigInt, _>(unread)
+        .execute(conn)
+}
+
+fn upsert_contact(
+    conn: &mut diesel::SqliteConnection,
+    account: i64,
+    jid: &str,
+    name: &str,
+    payload: &str,
+) -> diesel::QueryResult<usize> {
+    diesel::sql_query("INSERT INTO brazap_contacts(account,jid,name,payload) VALUES(?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET name=excluded.name,payload=excluded.payload")
+        .bind::<BigInt, _>(account)
+        .bind::<Text, _>(jid)
+        .bind::<Text, _>(name)
+        .bind::<Text, _>(payload)
+        .execute(conn)
 }
 
 pub(crate) fn meaningful_name(jid: &str, name: &str) -> bool {
