@@ -106,7 +106,7 @@ enum Command {
     Gallery(String, String, Option<MessageCursor>),
     Business(String),
     Prefetch(String, Vec<(String, String)>),
-    Asset(String, AssetRequest),
+    Asset(String, AssetRequest, bool),
     Video(u64, Message, bool),
     Audio(u64, Message),
     /// Voice messages on screen to transcribe: generation (shared, so a newer
@@ -912,6 +912,9 @@ async fn worker(
     let attachment_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let avatar_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let media_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    // Remote photo and sticker thumbnails without retained media may wait
+    // for a download. Limit them before they queue for the four media slots.
+    let download_slots = Arc::new(tokio::sync::Semaphore::new(3));
     let sticker_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let mut assets = tokio::task::JoinSet::new();
     let network = config.connect.is_some();
@@ -1295,14 +1298,19 @@ async fn worker(
                     Some(Command::RememberEmoji(emoji))=>{
                         let remote=remote.clone();assets.spawn(async move {let _=remote.call("remember_emoji",json!({"emoji":emoji})).await;});continue;
                     }
-                    Some(Command::Asset(key,request))=>{
+                    Some(Command::Asset(key,request,may_download))=>{
                         let slots=match &request {
                             AssetRequest::Avatar{..}|AssetRequest::Profile{..}=>avatar_slots.clone(),
                             AssetRequest::Sticker{..}=>sticker_slots.clone(),
                             _=>media_slots.clone(),
                         };
+                        let downloads=(network && may_download).then(||download_slots.clone());
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
+                            let _download=match downloads {
+                                Some(slots)=>Some(slots.acquire_owned().await),
+                                None=>None,
+                            };
                             let _permit=slots.acquire_owned().await;
                             let result=remote.asset(request).await.map_err(|e|format!("{e:#}"));
                             emit(&events,&wake,Event::Asset(key,result));
@@ -4033,6 +4041,10 @@ impl State {
     }
 
     fn request_asset(&mut self, key: String, request: AssetRequest) {
+        self.queue_asset(key, request, false);
+    }
+
+    fn queue_asset(&mut self, key: String, request: AssetRequest, may_download: bool) {
         let avatar_loaded = key
             .strip_prefix("avatar:")
             .and_then(|k| k.rsplit_once(':'))
@@ -4054,7 +4066,11 @@ impl State {
         }
         self.image_failures.remove(&key);
         self.image_pending.insert(key.clone());
-        if self.tx.send(Command::Asset(key.clone(), request)).is_err() {
+        if self
+            .tx
+            .send(Command::Asset(key.clone(), request, may_download))
+            .is_err()
+        {
             self.image_pending.remove(&key);
         }
     }
@@ -4253,8 +4269,8 @@ impl State {
             if m.kind == "video" && self.images.contains_key(&media::video_poster_key(m)) {
                 return;
             }
-            if m.kind != "video"
-                && !m.has_media
+            let may_download = m.kind != "video" && !m.has_media;
+            if may_download
                 && self
                     .prefetched
                     .insert(format!("{}:{}:{}", m.chat, m.sender, m.id))
@@ -4264,13 +4280,14 @@ impl State {
                     vec![(m.sender.clone(), m.id.clone())],
                 ));
             }
-            self.request_asset(
+            self.queue_asset(
                 media::thumbnail_key(m),
                 AssetRequest::Thumbnail {
                     chat: m.chat.clone(),
                     sender: m.sender.clone(),
                     id: m.id.clone(),
                 },
+                may_download,
             );
         }
     }
