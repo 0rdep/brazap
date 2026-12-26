@@ -894,14 +894,13 @@ async fn worker(
     let mut alerts = alerts::Alerts::new(&config);
     let attachment_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let avatar_slots = Arc::new(tokio::sync::Semaphore::new(2));
-    let media_slots = Arc::new(tokio::sync::Semaphore::new(4));
-    // A retained thumbnail can usually be served from SQLite while all four
-    // ordinary requests wait for downloads. Share one overflow slot across
-    // chats so switching back and forth cannot multiply the allowance.
+    let network = config.connect.is_some();
+    // The remote watch leaves four RPC slots. Reserve one for retained
+    // previews so downloads cannot block both the next chat and sends.
+    let media_slots = Arc::new(tokio::sync::Semaphore::new(if network { 3 } else { 4 }));
     let preview_slot = Arc::new(tokio::sync::Semaphore::new(1));
     let sticker_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let mut assets = tokio::task::JoinSet::new();
-    let network = config.connect.is_some();
     let (update_target, targets) = tokio::sync::watch::channel(None);
     let follow_updates =
         network && (!config.demo || std::env::var("BRAZAP_DEMO_UPDATE").as_deref() == Ok("check"));
