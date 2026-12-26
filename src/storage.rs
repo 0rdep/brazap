@@ -662,9 +662,11 @@ impl Archive {
         let row = self.sql().read(move |conn| {
             // Repeated saves below 32 MiB can leave the direct buffer resident.
             // Keep Diesel's ordinary BLOB path there and for legacy oversized rows.
+            // The table isn't STRICT. For TEXT, length() counts characters up to NUL.
             const DIRECT_READ_MIN: i64 = 32 * 1024 * 1024;
-            let row: Option<MediaRow> = diesel::sql_query("SELECT b.rowid AS rowid, length(b.data) AS size,
-                CASE WHEN length(b.data) BETWEEN ? AND ? THEN NULL ELSE b.data END AS data,
+            let row: Option<MediaRow> = diesel::sql_query("SELECT b.rowid AS rowid,
+                CASE WHEN typeof(b.data)='blob' THEN length(b.data) ELSE 0 END AS size,
+                CASE WHEN typeof(b.data)='blob' AND length(b.data) BETWEEN ? AND ? THEN NULL ELSE b.data END AS data,
                 COALESCE(u.accessed_at,0) AS accessed_at FROM brazap_media b LEFT JOIN brazap_media_usage u ON u.account=b.account AND u.chat=b.chat AND u.sender=b.sender AND u.id=b.id WHERE b.account=? AND b.chat IN (SELECT value FROM json_each(?)) AND b.sender IN (SELECT value FROM json_each(?)) AND b.id=? LIMIT 1")
                 .bind::<BigInt,_>(DIRECT_READ_MIN).bind::<BigInt,_>(crate::media_recovery::KEEP_LIMIT as i64)
                 .bind::<BigInt,_>(account).bind::<Text,_>(chat).bind::<Text,_>(sender)
