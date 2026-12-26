@@ -2,7 +2,7 @@ use super::*;
 use std::{process::Stdio, time::Duration};
 use tokio::{
     process::{Child, Command},
-    sync::{Mutex, Semaphore},
+    sync::{Mutex, Notify, Semaphore},
 };
 
 pub(crate) struct Client {
@@ -11,6 +11,7 @@ pub(crate) struct Client {
     key: Option<String>,
     slots: Semaphore,
     idle: Mutex<Vec<Channel>>,
+    returned: Notify,
     sync: Mutex<Option<Channel>>,
 }
 
@@ -51,11 +52,37 @@ impl Client {
                 .transpose()?,
             slots: Semaphore::new(5),
             idle: Mutex::default(),
+            returned: Notify::new(),
             sync: Mutex::default(),
         })
     }
 
     async fn connect(&self, sync: bool) -> Result<Channel> {
+        if let Some(channel) = self.pooled(sync).await? {
+            return Ok(channel);
+        }
+        match self.open().await {
+            Err(error)
+                if !sync
+                    && self.slots.available_permits() == 0
+                    && !error.is::<crate::ipc::devices::NotLinked>() =>
+            {
+                // A server may refuse the seventh connection. Concurrent opens
+                // can finish out of order. Reuse the next idle channel within
+                // the existing connect deadline, before writing any RPC.
+                loop {
+                    let returned = self.returned.notified();
+                    if let Some(channel) = self.pooled(false).await? {
+                        return Ok(channel);
+                    }
+                    returned.await;
+                }
+            }
+            result => result,
+        }
+    }
+
+    async fn pooled(&self, sync: bool) -> Result<Option<Channel>> {
         while let Some(mut channel) = if sync {
             self.sync.lock().await.take()
         } else {
@@ -75,9 +102,13 @@ impl Client {
                 .flatten()
                 .is_none()
             {
-                return Ok(channel);
+                return Ok(Some(channel));
             }
         }
+        Ok(None)
+    }
+
+    async fn open(&self) -> Result<Channel> {
         let mut channel = if let Some(key) = &self.key {
             let stream = crate::ipc::socket::connect(&self.host, self.demo, key, None).await?;
             let (input, output) = tokio::io::split(stream);
@@ -240,6 +271,7 @@ impl Client {
             *self.sync.lock().await = Some(channel);
         } else {
             self.idle.lock().await.push(channel);
+            self.returned.notify_waiters();
         }
         Ok(result)
     }
