@@ -17,8 +17,6 @@ use whatsapp_rust::{prelude::wa, waproto::buffa::Message as ProtoMessage};
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 /// `accessed_at` is refreshed at most this often, so reading media stays cheap.
 pub(crate) const TOUCH_INTERVAL_MS: i64 = DAY_MS;
-/// Attachments removed per transaction, so other writes can run in between.
-const EVICT_BATCH: usize = 100;
 
 #[derive(QueryableByName)]
 struct Candidate {
@@ -67,21 +65,26 @@ fn forget_previews(
     account: i64,
     ids: &HashSet<&str>,
 ) -> QueryResult<()> {
-    let keys: Vec<PreviewKey> = diesel::sql_query(
-        "SELECT key FROM brazap_assets WHERE account=? AND key>='image:' AND key<'image;'",
-    )
-    .bind::<BigInt, _>(account)
-    .load(conn)?;
-    for PreviewKey { key } in keys {
+    let mut matches = Vec::new();
+    let keys =
+        diesel::sql_query("SELECT key FROM brazap_assets WHERE account=? AND key LIKE 'image:%'")
+            .bind::<BigInt, _>(account)
+            .load_iter::<PreviewKey, diesel::connection::DefaultLoadingMode>(conn)?;
+    for row in keys {
+        let PreviewKey { key } = row?;
+        // Device addresses and message IDs can themselves contain colons.
         if key
             .match_indices(':')
             .any(|(at, _)| ids.contains(&key[at + 1..]))
         {
-            diesel::sql_query("DELETE FROM brazap_assets WHERE account=? AND key=?")
-                .bind::<BigInt, _>(account)
-                .bind::<Text, _>(key)
-                .execute(conn)?;
+            matches.push(key);
         }
+    }
+    for key in matches {
+        diesel::sql_query("DELETE FROM brazap_assets WHERE account=? AND key=?")
+            .bind::<BigInt, _>(account)
+            .bind::<Text, _>(key)
+            .execute(conn)?;
     }
     Ok(())
 }
@@ -146,32 +149,29 @@ impl Archive {
             }
             report.items += evict.len() as u64;
             report.bytes += evict.iter().map(|item| item.3.max(0) as u64).sum::<u64>();
-            for batch in evict.chunks(EVICT_BATCH) {
-                let batch = batch.to_vec();
-                self.sql()
-                    .run(move |conn| {
-                        conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                            for (chat, sender, id, _) in &batch {
-                                for table in ["brazap_media", "brazap_media_usage"] {
-                                    diesel::sql_query(format!(
-                                        "DELETE FROM {table} WHERE account=? AND chat=? AND sender=? AND id=?"
-                                    ))
-                                    .bind::<BigInt, _>(account)
-                                    .bind::<Text, _>(chat)
-                                    .bind::<Text, _>(sender)
-                                    .bind::<Text, _>(id)
-                                    .execute(conn)?;
-                                }
+            self.sql()
+                .run(move |conn| {
+                    conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                        for (chat, sender, id, _) in &evict {
+                            for table in ["brazap_media", "brazap_media_usage"] {
+                                diesel::sql_query(format!(
+                                    "DELETE FROM {table} WHERE account=? AND chat=? AND sender=? AND id=?"
+                                ))
+                                .bind::<BigInt, _>(account)
+                                .bind::<Text, _>(chat)
+                                .bind::<Text, _>(sender)
+                                .bind::<Text, _>(id)
+                                .execute(conn)?;
                             }
-                            // The full-size previews are derived from the bytes just removed.
-                            let ids = batch.iter().map(|item| item.2.as_str()).collect();
-                            forget_previews(conn, account, &ids)?;
-                            Ok(())
-                        })
-                        .map_err(db_error)
+                        }
+                        // The full-size previews are derived from the bytes just removed.
+                        let ids = evict.iter().map(|item| item.2.as_str()).collect();
+                        forget_previews(conn, account, &ids)?;
+                        Ok(())
                     })
-                    .await?;
-            }
+                    .map_err(db_error)
+                })
+                .await?;
         }
         self.sql()
             .run(move |conn| {
