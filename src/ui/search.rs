@@ -192,17 +192,30 @@ pub(super) fn phone_target(s: &State) -> Option<crate::phone_links::PhoneTarget>
     crate::phone_links::parse(&s.search.edit.text, s.snapshot.region.as_deref())
 }
 
-pub(super) fn chat_for_number<'a>(
-    s: &'a State,
+pub(super) fn chat_index_for_number(
+    s: &State,
     target: &crate::phone_links::PhoneTarget,
-) -> Option<&'a Chat> {
+) -> Option<usize> {
     let jid = format!("{}@s.whatsapp.net", target.digits);
-    s.snapshot.chats.iter().find(|chat| chat.matches_jid(&jid))
+    s.snapshot
+        .chats
+        .iter()
+        .position(|chat| chat.matches_jid(&jid))
+}
+
+pub(super) fn ranked_chats<'a>(chats: &'a [Chat], panel: &Panel, kind: ChatKind) -> Vec<&'a Chat> {
+    ranked_chat_indices(chats, panel, kind)
+        .map(|i| &chats[i])
+        .collect()
 }
 
 /// Chats whose names match the search, best first: a name that starts with it, then a
 /// word in the name that does, then the rest, each most recent first.
-pub(super) fn ranked_chats<'a>(chats: &'a [Chat], panel: &Panel, kind: ChatKind) -> Vec<&'a Chat> {
+pub(super) fn ranked_chat_indices(
+    chats: &[Chat],
+    panel: &Panel,
+    kind: ChatKind,
+) -> impl Iterator<Item = usize> + use<> {
     let query = fold(panel.edit.text.trim());
     let digits: String = query.chars().filter(char::is_ascii_digit).collect();
     let matches = std::cell::LazyCell::new(|| {
@@ -212,10 +225,11 @@ pub(super) fn ranked_chats<'a>(chats: &'a [Chat], panel: &Panel, kind: ChatKind)
             .flat_map(|results| results.chats.iter().map(|hit| &hit.jid))
             .collect::<std::collections::HashSet<_>>()
     });
-    let mut found: Vec<(u8, &Chat)> = chats
+    let mut found: Vec<(u8, usize)> = chats
         .iter()
-        .filter(|chat| kind.includes(chat))
-        .filter_map(|chat| {
+        .enumerate()
+        .filter(|(_, chat)| kind.includes(chat))
+        .filter_map(|(i, chat)| {
             let name = fold(&super::sidebar::chat_title(chat));
             let rank = if name.starts_with(&query) {
                 0
@@ -234,11 +248,11 @@ pub(super) fn ranked_chats<'a>(chats: &'a [Chat], panel: &Panel, kind: ChatKind)
             } else {
                 return None;
             };
-            Some((rank, chat))
+            Some((rank, i))
         })
         .collect();
     found.sort_by_key(|(rank, _)| *rank);
-    found.into_iter().map(|(_, chat)| chat).collect()
+    found.into_iter().map(|(_, i)| i)
 }
 
 impl State {
