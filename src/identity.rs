@@ -352,7 +352,13 @@ impl Identities {
                 .push(setting);
         }
         let mut result = Vec::with_capacity(groups.len());
-        for (canonical, rows) in groups {
+        for (canonical, mut rows) in groups {
+            // Preserve alias precedence for the first usable name and the last
+            // preview at equal timestamps, without sorting the entire SQL result.
+            // Duplicate joins for the same JID have already been discarded.
+            if rows.len() > 1 {
+                rows.sort_unstable_by(Chat::list_order);
+            }
             let mut chat = rows
                 .iter()
                 .find(|c| c.jid == canonical)
