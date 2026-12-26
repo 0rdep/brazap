@@ -26,6 +26,7 @@ pub struct Archive {
     pub(crate) database: whatsapp_rust::store::SqliteDatabase,
     pub backend: Arc<SqliteStore>,
     pub account: i32,
+    pub(crate) identity_cache: Arc<crate::identity_cache::IdentityCache>,
 }
 
 #[derive(Clone)]
@@ -175,7 +176,8 @@ impl Archive {
                 // waiting past its deadline with two.
                 read_pool_size: 4,
                 ..Default::default()
-            },
+            }
+            .with_connection_init(|conn| Ok(crate::identity_cache::name_connection(conn)?)),
         )
         .await?;
         let backend = Arc::new(database.store(1));
@@ -251,6 +253,9 @@ impl Archive {
                 conn.batch_execute(include_str!("../migrations/033_delivery.sql")).map_err(db_error)?;
                 conn.batch_execute(include_str!("../migrations/034_pending_sends.sql"))
                     .map_err(db_error)?;
+                conn.batch_execute(include_str!("../migrations/035_identity_generation.sql"))
+                    .map_err(db_error)?;
+                crate::identity_cache::install(conn).map_err(db_error)?;
                 crate::transcription::upgrade_schema(conn)
             })
             .await?;
@@ -258,6 +263,7 @@ impl Archive {
             database,
             backend,
             account: 1,
+            identity_cache: Arc::default(),
         })
     }
 

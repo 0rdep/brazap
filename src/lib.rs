@@ -20,6 +20,7 @@ pub mod history;
 pub(crate) mod history_prefetch;
 pub(crate) mod i18n;
 pub(crate) mod identity;
+pub(crate) mod identity_cache;
 pub mod ipc;
 pub(crate) mod links;
 pub mod logging;
