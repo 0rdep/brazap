@@ -860,7 +860,12 @@ const VIEWER_SIDE: u32 = 1800;
 /// normal conversion for tagged photos, large files and every other format.
 fn viewer_original(bytes: &[u8]) -> Option<&[u8]> {
     use image::{ImageDecoder, codecs::jpeg::JpegDecoder};
-    if bytes.len() > 4 * 1024 * 1024 || !bytes.starts_with(b"\xff\xd8\xff") {
+    // Leave truncated files and trailers (sometimes megabytes of padding)
+    // to the existing decoder. The viewer only needs the image itself.
+    if bytes.len() > 4 * 1024 * 1024
+        || !bytes.starts_with(b"\xff\xd8\xff")
+        || !bytes.ends_with(b"\xff\xd9")
+    {
         return None;
     }
     let mut decoder = JpegDecoder::new(Cursor::new(bytes)).ok()?;
