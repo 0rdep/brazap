@@ -960,6 +960,12 @@ async fn worker(
     // A complete, accepted local snapshot can be reused until the service
     // changes. Bound the interval for clock-based state such as timed mutes.
     let mut local_snapshot: Option<(u64, Instant)> = None;
+    let mut local_revisions = instance
+        .owned
+        .as_ref()
+        .filter(|_| !network)
+        .map(|service| service.revision_handle().subscribe());
+    let mut next_local_wake = tokio::time::Instant::now();
     let (snapshot_done, mut snapshot_results) = tokio::sync::mpsc::unbounded_channel::<(
         u64,
         Option<String>,
@@ -1619,10 +1625,30 @@ async fn worker(
                     in_flight.store(false,Ordering::Release);
                 });
             },
+            // Watch keeps the latest revision unread during a snapshot or burst.
+            // Wake immediately after idle, then keep the normal polling cadence.
+            changed=async {
+                if next_local_wake > tokio::time::Instant::now() {
+                    tokio::time::sleep_until(next_local_wake).await;
+                }
+                local_revisions.as_mut().unwrap().changed().await
+            },if local_revisions.is_some() && !snapshot_pending && !denied=>{
+                if changed.is_err() {
+                    local_revisions=None;
+                } else {
+                    next_local_wake=tokio::time::Instant::now()+interval.period();
+                    interval.reset_immediately();
+                }
+            }
             _=interval.tick(),if !denied=>{
                 // Keep a single cursor in flight, even in the tray. Unchanged
                 // revisions below need only a heartbeat, not a full snapshot.
                 if snapshot_pending || snapshot_retry_at.is_some_and(|at| tokio::time::Instant::now() < at) { continue; }
+                // A scheduled poll can win the race with the revision wake.
+                // Consume only changes already covered by this upcoming read.
+                if let Some(rx)=&mut local_revisions && rx.borrow_and_update().has_changed() {
+                    next_local_wake=tokio::time::Instant::now()+interval.period();
+                }
                 snapshot_pending=true;
                 let notices=alerts.request();
                 let focused=alerts::foreground(focused,visible);
