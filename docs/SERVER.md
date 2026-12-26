@@ -395,6 +395,12 @@ five minutes. The desktop waits up to 18 seconds for a reply, then allows 18
 seconds between reads of a compressed list. It opens the saved list offline
 only if the initial sync fails. That list can be out of date.
 
+On very slow links, update both ends. The desktop sees progress only when
+it receives a complete WebSocket message. The server now limits each reply
+message to 32 KiB. An older server can send 64 KiB at once, which takes
+about 22 seconds at 24 kbit/s. An older desktop gives the entire sync only
+18 seconds.
+
 ## Operations and migration
 
 - Fresh pairing creates a new archive; WhatsApp history sync may be incomplete.
