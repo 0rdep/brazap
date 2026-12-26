@@ -77,6 +77,10 @@ pub struct BytesRow {
 
 #[derive(QueryableByName)]
 struct MediaRow {
+    #[diesel(sql_type = diesel::sql_types::Nullable<Binary>)]
+    data: Option<Vec<u8>>,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    size: i32,
     #[diesel(sql_type = BigInt)]
     rowid: i64,
     #[diesel(sql_type = BigInt)]
@@ -86,7 +90,11 @@ struct MediaRow {
 // Read directly into the caller's buffer instead of materializing the entire
 // BLOB twice (SQLite's result column and Diesel's Vec). The rowid is valid
 // only within the same SharedSqlite::read snapshot as the lookup.
-fn media_bytes(conn: &mut SqliteConnection, rowid: i64) -> Result<Vec<u8>, StoreError> {
+fn large_media_bytes(
+    conn: &mut SqliteConnection,
+    rowid: i64,
+    size: i32,
+) -> Result<Vec<u8>, StoreError> {
     use libsqlite3_sys as ffi;
 
     fn check(code: i32) -> Result<(), StoreError> {
@@ -96,6 +104,11 @@ fn media_bytes(conn: &mut SqliteConnection, rowid: i64) -> Result<Vec<u8>, Store
         Ok(())
     }
 
+    let mut bytes = vec![
+        0u8;
+        usize::try_from(size)
+            .map_err(|_| StoreError::Validation("Invalid media size".into()))?
+    ];
     // SAFETY: Neither handle escapes the callback. Open read-only, leave
     // Diesel's transaction untouched and close even if the read fails.
     unsafe {
@@ -110,15 +123,17 @@ fn media_bytes(conn: &mut SqliteConnection, rowid: i64) -> Result<Vec<u8>, Store
                 0,
                 &mut blob,
             ))?;
-            let len = ffi::sqlite3_blob_bytes(blob);
-            let mut bytes = vec![0u8; len as usize];
-            let rc = ffi::sqlite3_blob_read(blob, bytes.as_mut_ptr().cast(), len, 0);
+            let rc = if ffi::sqlite3_blob_bytes(blob) == size {
+                ffi::sqlite3_blob_read(blob, bytes.as_mut_ptr().cast(), size, 0)
+            } else {
+                ffi::SQLITE_MISMATCH
+            };
             let close = ffi::sqlite3_blob_close(blob);
             check(rc)?;
-            check(close)?;
-            Ok(bytes)
-        })
+            check(close)
+        })?;
     }
+    Ok(bytes)
 }
 
 #[derive(QueryableByName)]
@@ -645,11 +660,21 @@ impl Archive {
         let sender = identities.aliases_json(&sender);
         let (usage_chat, usage_sender, usage_id) = (chat.clone(), sender.clone(), id.clone());
         let row = self.sql().read(move |conn| {
-            let row: Option<MediaRow> = diesel::sql_query("SELECT b.rowid AS rowid,COALESCE(u.accessed_at,0) AS accessed_at FROM brazap_media b LEFT JOIN brazap_media_usage u ON u.account=b.account AND u.chat=b.chat AND u.sender=b.sender AND u.id=b.id WHERE b.account=? AND b.chat IN (SELECT value FROM json_each(?)) AND b.sender IN (SELECT value FROM json_each(?)) AND b.id=? LIMIT 1")
+            // Repeated saves below 32 MiB can leave the direct buffer resident.
+            // Keep Diesel's ordinary BLOB path there and for legacy oversized rows.
+            const DIRECT_READ_MIN: i64 = 32 * 1024 * 1024;
+            let row: Option<MediaRow> = diesel::sql_query("SELECT b.rowid AS rowid, length(b.data) AS size,
+                CASE WHEN length(b.data) BETWEEN ? AND ? THEN NULL ELSE b.data END AS data,
+                COALESCE(u.accessed_at,0) AS accessed_at FROM brazap_media b LEFT JOIN brazap_media_usage u ON u.account=b.account AND u.chat=b.chat AND u.sender=b.sender AND u.id=b.id WHERE b.account=? AND b.chat IN (SELECT value FROM json_each(?)) AND b.sender IN (SELECT value FROM json_each(?)) AND b.id=? LIMIT 1")
+                .bind::<BigInt,_>(DIRECT_READ_MIN).bind::<BigInt,_>(crate::media_recovery::KEEP_LIMIT as i64)
                 .bind::<BigInt,_>(account).bind::<Text,_>(chat).bind::<Text,_>(sender)
                 .bind::<Text,_>(id).get_result(conn).optional().map_err(db_error)?;
             let Some(row) = row else { return Ok(None) };
-            Ok(Some((media_bytes(conn, row.rowid)?, row.accessed_at)))
+            let data = match row.data {
+                Some(data) => data,
+                None => large_media_bytes(conn, row.rowid, row.size)?,
+            };
+            Ok(Some((data, row.accessed_at)))
         }).await?;
         let Some((data, accessed_at)) = row else {
             return Ok(None);
