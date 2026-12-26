@@ -894,13 +894,13 @@ async fn worker(
     let mut alerts = alerts::Alerts::new(&config);
     let attachment_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let avatar_slots = Arc::new(tokio::sync::Semaphore::new(2));
-    let network = config.connect.is_some();
-    // The remote watch leaves four RPC slots. Reserve one for retained
-    // previews so downloads cannot block both the next chat and sends.
-    let media_slots = Arc::new(tokio::sync::Semaphore::new(if network { 3 } else { 4 }));
-    let preview_slot = Arc::new(tokio::sync::Semaphore::new(1));
+    let media_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    // Remote photo and sticker thumbnails without retained media may wait
+    // for a download. Limit them before they queue for the four media slots.
+    let download_slots = Arc::new(tokio::sync::Semaphore::new(3));
     let sticker_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let mut assets = tokio::task::JoinSet::new();
+    let network = config.connect.is_some();
     let (update_target, targets) = tokio::sync::watch::channel(None);
     let follow_updates =
         network && (!config.demo || std::env::var("BRAZAP_DEMO_UPDATE").as_deref() == Ok("check"));
@@ -1252,24 +1252,20 @@ async fn worker(
                     Some(Command::RememberEmoji(emoji))=>{
                         let remote=remote.clone();assets.spawn(async move {let _=remote.call("remember_emoji",json!({"emoji":emoji})).await;});continue;
                     }
-                    Some(Command::Asset(key,request,retained))=>{
+                    Some(Command::Asset(key,request,may_download))=>{
                         let slots=match &request {
                             AssetRequest::Avatar{..}|AssetRequest::Profile{..}=>avatar_slots.clone(),
                             AssetRequest::Sticker{..}=>sticker_slots.clone(),
                             _=>media_slots.clone(),
                         };
-                        let preview=(network && retained).then(||preview_slot.clone());
+                        let downloads=(network && may_download).then(||download_slots.clone());
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let _permit=if let Some(preview)=preview {
-                                tokio::select! {
-                                    biased;
-                                    permit=slots.acquire_owned()=>permit,
-                                    permit=preview.acquire_owned()=>permit,
-                                }
-                            } else {
-                                slots.acquire_owned().await
+                            let _download=match downloads {
+                                Some(slots)=>Some(slots.acquire_owned().await),
+                                None=>None,
                             };
+                            let _permit=slots.acquire_owned().await;
                             let result=remote.asset(request).await.map_err(|e|format!("{e:#}"));
                             emit(&events,&wake,Event::Asset(key,result));
                         });
@@ -3971,7 +3967,7 @@ impl State {
         self.queue_asset(key, request, false);
     }
 
-    fn queue_asset(&mut self, key: String, request: AssetRequest, retained: bool) {
+    fn queue_asset(&mut self, key: String, request: AssetRequest, may_download: bool) {
         let avatar_loaded = key
             .strip_prefix("avatar:")
             .and_then(|k| k.rsplit_once(':'))
@@ -3995,7 +3991,7 @@ impl State {
         self.image_pending.insert(key.clone());
         if self
             .tx
-            .send(Command::Asset(key.clone(), request, retained))
+            .send(Command::Asset(key.clone(), request, may_download))
             .is_err()
         {
             self.image_pending.remove(&key);
@@ -4196,8 +4192,8 @@ impl State {
             if m.kind == "video" && self.images.contains_key(&media::video_poster_key(m)) {
                 return;
             }
-            if m.kind != "video"
-                && !m.has_media
+            let may_download = m.kind != "video" && !m.has_media;
+            if may_download
                 && self
                     .prefetched
                     .insert(format!("{}:{}:{}", m.chat, m.sender, m.id))
@@ -4214,7 +4210,7 @@ impl State {
                     sender: m.sender.clone(),
                     id: m.id.clone(),
                 },
-                m.has_media && m.kind != "video",
+                may_download,
             );
         }
     }
