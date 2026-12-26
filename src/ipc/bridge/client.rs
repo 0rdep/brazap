@@ -262,7 +262,7 @@ impl Client {
             } else {
                 answer.await
             }?
-            .context("Brazap connection closed")?;
+            .context(crate::ipc::LostReply)?;
             if let Some(error) = reply["error"].as_str() {
                 return Err(crate::ipc::RemoteRejection(error.into()).into());
             }

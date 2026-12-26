@@ -41,6 +41,13 @@ pub enum AssetRequest {
         sender: String,
         id: String,
     },
+    /// Recovery after a lost reply. A distinct wire kind makes older servers
+    /// reject this request instead of accidentally starting another download.
+    ArchivedThumbnail {
+        chat: String,
+        sender: String,
+        id: String,
+    },
     Image {
         chat: String,
         sender: String,
@@ -64,7 +71,9 @@ impl AssetRequest {
             Self::Sticker { hash } => format!("sticker-v2:{hash}"),
             Self::Avatar { jid, .. } => format!("avatar:{jid}"),
             Self::Profile { jid } => format!("profile:{jid}"),
-            Self::Thumbnail { chat, sender, id } => format!("thumb:{chat}:{sender}:{id}"),
+            Self::Thumbnail { chat, sender, id } | Self::ArchivedThumbnail { chat, sender, id } => {
+                format!("thumb:{chat}:{sender}:{id}")
+            }
             Self::Image { chat, sender, id } => format!("image:{chat}:{sender}:{id}"),
             // v2: earlier versions cached "no image" for previews with an uploaded image.
             Self::LinkPreview { chat, sender, id } => format!("link-v2:{chat}:{sender}:{id}"),
@@ -234,6 +243,7 @@ impl Service {
             self.archive.allow_sticker(hash).await?;
         }
         if let AssetRequest::Thumbnail { chat, sender, .. }
+        | AssetRequest::ArchivedThumbnail { chat, sender, .. }
         | AssetRequest::Image { chat, sender, .. }
         | AssetRequest::LinkPreview { chat, sender, .. } = request
             && chat == crate::stories::CHAT
@@ -243,6 +253,7 @@ impl Service {
         let jid = match request {
             AssetRequest::Avatar { jid, .. } | AssetRequest::Profile { jid } => Some(jid.as_str()),
             AssetRequest::Thumbnail { chat, .. }
+            | AssetRequest::ArchivedThumbnail { chat, .. }
             | AssetRequest::Image { chat, .. }
             | AssetRequest::LinkPreview { chat, .. }
             | AssetRequest::Product { chat, .. } => Some(chat.as_str()),
@@ -253,6 +264,7 @@ impl Service {
         }
         let animated_sticker = match request {
             AssetRequest::Thumbnail { chat, sender, id }
+            | AssetRequest::ArchivedThumbnail { chat, sender, id }
             | AssetRequest::Image { chat, sender, id } => {
                 let raw = self
                     .archive
@@ -334,7 +346,11 @@ impl Service {
         if let Some(cache) = &cached
             && cache.expires_at > now()
             && (!animated_sticker || cache.mime == "image/webp")
-            && (cache.data.is_some() || !matches!(&request, AssetRequest::Thumbnail { .. }))
+            && (cache.data.is_some()
+                || !matches!(
+                    &request,
+                    AssetRequest::Thumbnail { .. } | AssetRequest::ArchivedThumbnail { .. }
+                ))
         {
             return Ok(cache.data.as_ref().map(|bytes| Asset {
                 mime: cache.mime.clone(),
@@ -587,7 +603,8 @@ impl Service {
                     None
                 }
             }
-            AssetRequest::Thumbnail { chat, sender, id } => {
+            AssetRequest::Thumbnail { chat, sender, id }
+            | AssetRequest::ArchivedThumbnail { chat, sender, id } => {
                 let proto = self
                     .archive
                     .raw_message(chat.clone(), sender.clone(), id.clone())
@@ -624,6 +641,9 @@ impl Service {
                         resize_preview(bytes, 360).await?
                     })
                 } else {
+                    if matches!(request, AssetRequest::ArchivedThumbnail { .. }) {
+                        return Ok(None);
+                    }
                     let thumbnail = base
                         .image_message
                         .as_option()
