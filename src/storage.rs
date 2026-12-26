@@ -78,10 +78,63 @@ pub struct BytesRow {
 
 #[derive(QueryableByName)]
 struct MediaRow {
-    #[diesel(sql_type = Binary)]
-    data: Vec<u8>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<Binary>)]
+    data: Option<Vec<u8>>,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    size: i32,
+    #[diesel(sql_type = BigInt)]
+    rowid: i64,
     #[diesel(sql_type = BigInt)]
     accessed_at: i64,
+}
+
+// Read directly into the caller's buffer instead of materializing the entire
+// BLOB twice (SQLite's result column and Diesel's Vec). The rowid is valid
+// only within the same SharedSqlite::read snapshot as the lookup.
+fn large_media_bytes(
+    conn: &mut SqliteConnection,
+    rowid: i64,
+    size: i32,
+) -> Result<Vec<u8>, StoreError> {
+    use libsqlite3_sys as ffi;
+
+    fn check(code: i32) -> Result<(), StoreError> {
+        if code != ffi::SQLITE_OK {
+            return Err(StoreError::Database(Box::new(ffi::Error::new(code))));
+        }
+        Ok(())
+    }
+
+    let mut bytes = vec![
+        0u8;
+        usize::try_from(size)
+            .map_err(|_| StoreError::Validation("Invalid media size".into()))?
+    ];
+    // SAFETY: Neither handle escapes the callback. Open read-only, leave
+    // Diesel's transaction untouched and close even if the read fails.
+    unsafe {
+        conn.with_raw_connection(|db| {
+            let mut blob = std::ptr::null_mut();
+            check(ffi::sqlite3_blob_open(
+                db,
+                c"main".as_ptr(),
+                c"brazap_media".as_ptr(),
+                c"data".as_ptr(),
+                rowid,
+                0,
+                &mut blob,
+            ))?;
+            let rc = if ffi::sqlite3_blob_bytes(blob) == size {
+                ffi::sqlite3_blob_read(blob, bytes.as_mut_ptr().cast(), size, 0)
+            } else {
+                ffi::SQLITE_MISMATCH
+            };
+            let close = ffi::sqlite3_blob_close(blob);
+            check(rc)?;
+            check(close)
+        })?;
+    }
+    Ok(bytes)
 }
 
 #[derive(QueryableByName)]
@@ -693,15 +746,31 @@ impl Archive {
         let chat = identities.aliases_json(&chat);
         let sender = identities.aliases_json(&sender);
         let (usage_chat, usage_sender, usage_id) = (chat.clone(), sender.clone(), id.clone());
-        let row: Option<MediaRow> = self.sql().read(move |conn| {
-            diesel::sql_query("SELECT b.data AS data,COALESCE(u.accessed_at,0) AS accessed_at FROM brazap_media b LEFT JOIN brazap_media_usage u ON u.account=b.account AND u.chat=b.chat AND u.sender=b.sender AND u.id=b.id WHERE b.account=? AND b.chat IN (SELECT value FROM json_each(?)) AND b.sender IN (SELECT value FROM json_each(?)) AND b.id=? LIMIT 1")
+        let row = self.sql().read(move |conn| {
+            // Repeated saves below 32 MiB can leave the direct buffer resident.
+            // Keep Diesel's ordinary BLOB path there and for legacy oversized rows.
+            // The table isn't STRICT. For TEXT, length() counts characters up to NUL.
+            const DIRECT_READ_MIN: i64 = 32 * 1024 * 1024;
+            let row: Option<MediaRow> = diesel::sql_query("SELECT b.rowid AS rowid,
+                CASE WHEN typeof(b.data)='blob' THEN length(b.data) ELSE 0 END AS size,
+                CASE WHEN typeof(b.data)='blob' AND length(b.data) BETWEEN ? AND ? THEN NULL ELSE b.data END AS data,
+                COALESCE(u.accessed_at,0) AS accessed_at FROM brazap_media b LEFT JOIN brazap_media_usage u ON u.account=b.account AND u.chat=b.chat AND u.sender=b.sender AND u.id=b.id WHERE b.account=? AND b.chat IN (SELECT value FROM json_each(?)) AND b.sender IN (SELECT value FROM json_each(?)) AND b.id=? LIMIT 1")
+                .bind::<BigInt,_>(DIRECT_READ_MIN).bind::<BigInt,_>(crate::media_recovery::KEEP_LIMIT as i64)
                 .bind::<BigInt,_>(account).bind::<Text,_>(chat).bind::<Text,_>(sender)
-                .bind::<Text,_>(id).get_result(conn).optional().map_err(db_error)
+                .bind::<Text,_>(id).get_result(conn).optional().map_err(db_error)?;
+            let Some(row) = row else { return Ok(None) };
+            let data = match row.data {
+                Some(data) => data,
+                None => large_media_bytes(conn, row.rowid, row.size)?,
+            };
+            Ok(Some((data, row.accessed_at)))
         }).await?;
-        let Some(row) = row else { return Ok(None) };
+        let Some((data, accessed_at)) = row else {
+            return Ok(None);
+        };
         // Opening media restarts its retention clock; write at most once a day.
         let now = chrono::Utc::now().timestamp_millis();
-        if now - row.accessed_at >= crate::retention::TOUCH_INTERVAL_MS {
+        if now - accessed_at >= crate::retention::TOUCH_INTERVAL_MS {
             self.sql().run(move |conn| {
                 diesel::sql_query("UPDATE brazap_media_usage SET accessed_at=? WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND sender IN (SELECT value FROM json_each(?)) AND id=?")
                     .bind::<BigInt,_>(now).bind::<BigInt,_>(account).bind::<Text,_>(usage_chat)
@@ -709,7 +778,7 @@ impl Archive {
                 Ok(())
             }).await?;
         }
-        Ok(Some(row.data))
+        Ok(Some(data))
     }
 
     pub async fn raw_message(
