@@ -106,7 +106,7 @@ enum Command {
     Gallery(String, String, Option<MessageCursor>),
     Business(String),
     Prefetch(String, Vec<(String, String)>),
-    Asset(String, AssetRequest),
+    Asset(String, AssetRequest, bool),
     Video(u64, Message, bool),
     Audio(u64, Message),
     /// Voice messages on screen to transcribe: generation (shared, so a newer
@@ -895,6 +895,10 @@ async fn worker(
     let attachment_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let avatar_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let media_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    // A retained thumbnail can usually be served from SQLite while all four
+    // ordinary requests wait for downloads. Share one overflow slot across
+    // chats so switching back and forth cannot multiply the allowance.
+    let preview_slot = Arc::new(tokio::sync::Semaphore::new(1));
     let sticker_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let mut assets = tokio::task::JoinSet::new();
     let network = config.connect.is_some();
@@ -1249,15 +1253,24 @@ async fn worker(
                     Some(Command::RememberEmoji(emoji))=>{
                         let remote=remote.clone();assets.spawn(async move {let _=remote.call("remember_emoji",json!({"emoji":emoji})).await;});continue;
                     }
-                    Some(Command::Asset(key,request))=>{
+                    Some(Command::Asset(key,request,retained))=>{
                         let slots=match &request {
                             AssetRequest::Avatar{..}|AssetRequest::Profile{..}=>avatar_slots.clone(),
                             AssetRequest::Sticker{..}=>sticker_slots.clone(),
                             _=>media_slots.clone(),
                         };
+                        let preview=(network && retained).then(||preview_slot.clone());
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
-                            let _permit=slots.acquire_owned().await;
+                            let _permit=if let Some(preview)=preview {
+                                tokio::select! {
+                                    biased;
+                                    permit=slots.acquire_owned()=>permit,
+                                    permit=preview.acquire_owned()=>permit,
+                                }
+                            } else {
+                                slots.acquire_owned().await
+                            };
                             let result=remote.asset(request).await.map_err(|e|format!("{e:#}"));
                             emit(&events,&wake,Event::Asset(key,result));
                         });
@@ -3956,6 +3969,10 @@ impl State {
     }
 
     fn request_asset(&mut self, key: String, request: AssetRequest) {
+        self.queue_asset(key, request, false);
+    }
+
+    fn queue_asset(&mut self, key: String, request: AssetRequest, retained: bool) {
         let avatar_loaded = key
             .strip_prefix("avatar:")
             .and_then(|k| k.rsplit_once(':'))
@@ -3977,7 +3994,11 @@ impl State {
         }
         self.image_failures.remove(&key);
         self.image_pending.insert(key.clone());
-        if self.tx.send(Command::Asset(key.clone(), request)).is_err() {
+        if self
+            .tx
+            .send(Command::Asset(key.clone(), request, retained))
+            .is_err()
+        {
             self.image_pending.remove(&key);
         }
     }
@@ -4187,13 +4208,14 @@ impl State {
                     vec![(m.sender.clone(), m.id.clone())],
                 ));
             }
-            self.request_asset(
+            self.queue_asset(
                 media::thumbnail_key(m),
                 AssetRequest::Thumbnail {
                     chat: m.chat.clone(),
                     sender: m.sender.clone(),
                     id: m.id.clone(),
                 },
+                m.has_media && m.kind != "video",
             );
         }
     }

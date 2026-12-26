@@ -161,7 +161,9 @@ impl Client {
             // Older servers ignore this and send one position per row.
             header["params"]["runs"] = json!(true);
         }
-        let _slot = if sync {
+        // The desktop runs a single long poll. Counting it against the five
+        // RPC slots would block even retained previews behind four downloads.
+        let _slot = if sync || method == "brazap/watch" {
             None
         } else {
             Some(self.slots.acquire().await?)
