@@ -147,6 +147,7 @@ impl Queue {
         self.emit(Event::Queued(Vec::new()));
         Ok(())
     }
+
     pub fn cached(&mut self, chat: Option<&str>) -> Result<Option<Snapshot>> {
         let Some(row) = diesel::sql_query("SELECT data FROM cache WHERE chat=''")
             .get_result::<Body>(&mut self.db)
@@ -474,6 +475,19 @@ impl Queue {
             self.emit(Event::Cancelled(id));
         }
         self.report()
+    }
+
+    /// Failed attempts postponed these jobs while the server was away. The
+    /// operation identity still prevents a second send.
+    pub fn resume(&mut self) -> Result<()> {
+        if self.pending
+            && let Some(scope) = &self.scope
+        {
+            diesel::sql_query("UPDATE jobs SET due=0 WHERE scope=? AND attempts>0 AND due>0")
+                .bind::<Text, _>(scope)
+                .execute(&mut self.db)?;
+        }
+        Ok(())
     }
 
     pub fn start(

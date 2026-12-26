@@ -814,6 +814,15 @@ fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs((1u64 << failures.saturating_sub(1).min(4)).min(15))
 }
 
+/// The watch notices when a server returns, so it retries sooner than a full
+/// sync. The jitter keeps several desktops from returning at the same instant.
+fn watch_delay(failures: u32) -> Duration {
+    let jitter = 0.75 + f64::from(uuid::Uuid::new_v4().as_bytes()[0]) / 510.0;
+    retry_delay(failures)
+        .min(Duration::from_secs(4))
+        .mul_f64(jitter)
+}
+
 async fn worker(
     config: Config,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -941,17 +950,29 @@ async fn worker(
         let watcher = remote.clone();
         assets.spawn(async move {
             let mut cursor = Value::Null;
+            let mut failures = 0u32;
+            let mut connected: Option<Instant> = None;
             loop {
                 let watch = watcher.request("brazap/watch", cursor.clone());
                 match tokio::time::timeout(Duration::from_secs(40), watch).await {
                     Ok(Ok(next)) => {
+                        // The first connection of a launch is not a recovery.
+                        let recovered = cursor.is_null() && failures > 0;
+                        connected.get_or_insert_with(Instant::now);
                         if next != cursor {
                             cursor = next;
-                            let _ = dirty.try_send(());
+                            let _ = dirty.send(recovered).await;
                         }
                     }
                     _ => {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        // Every return costs a full list. A link that dropped
+                        // again within seconds starts at the longest delay.
+                        failures = match connected.take() {
+                            Some(at) if at.elapsed() >= retry_delay(u32::MAX) => 1,
+                            Some(_) => 3,
+                            None => failures.saturating_add(1),
+                        };
+                        tokio::time::sleep(watch_delay(failures)).await;
                         cursor = Value::Null;
                     }
                 }
@@ -977,6 +998,9 @@ async fn worker(
     )>();
     let mut snapshot_generation = 0u64;
     let mut snapshot_pending = false;
+    // The pending request started before the server came back.
+    let mut snapshot_outdated = false;
+    let mut last_recovery: Option<Instant> = None;
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
     call_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut preview_call: Option<crate::calling::LiveCall> = None;
@@ -1010,7 +1034,15 @@ async fn worker(
                     emit(&events,&wake,Event::LinkFailed);
                 }
             }
-            Some(())=changes.recv(),if network && !denied=>{
+            Some(recovered)=changes.recv(),if network && !denied=>{
+                // The server is back: skip the wait. An unstable link gets this
+                // only once per longest delay and otherwise keeps backing off.
+                if recovered && last_recovery.is_none_or(|at| at.elapsed()>=retry_delay(u32::MAX)) {
+                    last_recovery=Some(Instant::now());
+                    snapshot_retry_at=None;
+                    snapshot_outdated=snapshot_pending;
+                    if let Some(q)=queue.as_mut() && let Err(e)=q.resume() {log::warn!("Offline queue: {e:#}");}
+                }
                 if snapshot_pending { refresh_again=true; } else { interval.reset_immediately(); }
             }
             command=commands.recv()=>{
@@ -1516,6 +1548,7 @@ async fn worker(
                 let settings = result.as_ref().ok().and_then(Option::as_ref).map(|s| &s.settings);
                 alerts.messages(&activation,active_chat,settings);
                 snapshot_pending=false;
+                let outdated=std::mem::take(&mut snapshot_outdated);
                 if std::mem::take(&mut refresh_again){interval.reset_immediately();}
                 if generation != snapshot_generation || requested != selected { force_refresh=true;interval.reset_immediately();continue; }
                 match result {
@@ -1569,7 +1602,7 @@ async fn worker(
                         // A request spanning suspend can expire as soon as the
                         // machine wakes. Keep the cached conversation and give
                         // a fresh request a chance before showing an error.
-                        let delay=retry_delay(snapshot_failures);
+                        let delay=retry_delay(if outdated {1} else {snapshot_failures});
                         snapshot_retry_at=Some(tokio::time::Instant::now()+delay);
                         if network {interval.reset_after(delay);}
                         if !snapshot_loaded || snapshot_failures>1 {
@@ -1648,18 +1681,22 @@ async fn worker(
                     if network {
                         let started=Instant::now();
                         let fetch=async {
-                            let mut value=remote.request("brazap/sync",json!({"pid":std::process::id(),"viewing":viewing,"chat":requested,"focused":focused,"force":force,"notices":notices})).await?;
+                            // This exchange has a progress deadline and its own overall
+                            // bound below. The ordinary RPC timeout can cut off an active transfer.
+                            let mut value=remote.request_wait("brazap/sync",json!({"pid":std::process::id(),"viewing":viewing,"chat":requested,"focused":focused,"force":force,"notices":notices}),None).await?;
                             activation=value["activation"].take();
                             if activation["activate"]==true{
                                 emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
                             }
                             if activation["pending"]==true {
-                                let clients=remote.request("brazap/mcp_clients",json!({})).await.map_err(|e|format!("{e:#}"));
+                                let clients=tokio::time::timeout(Duration::from_secs(18),remote.request("brazap/mcp_clients",json!({}))).await?.map_err(|e|format!("{e:#}"));
                                 emit(&events,&wake,Event::Mcp("clients",clients));
                             }
                             Ok::<Option<Snapshot>,anyhow::Error>(serde_json::from_value(value["snapshot"].take())?)
                         };
-                        let result=match tokio::time::timeout(Duration::from_secs(18),fetch).await{
+                        // The channel gives up on silence much sooner. This only
+                        // bounds a first list that is still arriving.
+                        let result=match tokio::time::timeout(Duration::from_secs(300),fetch).await{
                             Ok(result)=>result,
                             Err(error)=>Err(error.into()),
                         };

@@ -14,8 +14,9 @@ fn limits() -> Limits {
 async fn pump<S: AsyncRead + AsyncWrite + Unpin>(
     mut ws: WebSocketStream<S>,
     mut pipe: DuplexStream,
+    outbound_chunk: usize,
 ) -> Result<()> {
-    let mut buf = vec![0; CHUNK];
+    let mut buf = vec![0; outbound_chunk];
     loop {
         tokio::select! {
             msg=ws.next()=> {
@@ -140,7 +141,7 @@ pub(super) async fn handshake(
     );
     let (local, pipe) = tokio::io::duplex(CHUNK);
     tokio::spawn(async move {
-        let _ = pump(ws, pipe).await;
+        let _ = pump(ws, pipe, CHUNK).await;
     });
     Ok(local)
 }
@@ -201,7 +202,9 @@ async fn session(stream: TcpStream, service: Arc<Service>, remote: Remote) -> Re
     let (input, output) = tokio::io::split(local);
     let bridge = bridge::serve(&service.config, remote, input, output);
     tokio::select! {
-        result=pump(ws,pipe)=>result,
+        // The client sees progress only when an entire WebSocket message arrives.
+        // At 24 kbit/s a 64 KiB reply exceeds the 18 s idle limit.
+        result = pump(ws, pipe, CHUNK / 2) => result,
         result=bridge=>result,
         _=trusted.wait_for(|ids| !ids.contains(&id))=>Ok(()),
     }
