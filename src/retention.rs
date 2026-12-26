@@ -11,6 +11,7 @@ use diesel::{
     prelude::*,
     sql_types::{BigInt, Binary, Text},
 };
+use std::collections::HashSet;
 use whatsapp_rust::{prelude::wa, waproto::buffa::Message as ProtoMessage};
 
 const DAY_MS: i64 = 24 * 60 * 60 * 1000;
@@ -31,6 +32,12 @@ struct Candidate {
     encoded: Vec<u8>,
 }
 
+#[derive(QueryableByName)]
+struct PreviewKey {
+    #[diesel(sql_type = Text)]
+    key: String,
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct EvictionReport {
     pub items: u64,
@@ -47,6 +54,55 @@ fn redownloadable(message: &wa::Message) -> bool {
             && (media.direct_path().is_some_and(|path| !path.is_empty())
                 || media.static_url().is_some_and(|url| !url.is_empty()))
     })
+}
+
+/// Drop the full-size previews (`image:chat:sender:id`) of evicted messages. A
+/// key keeps the chat and sender spelling the preview was requested with, which
+/// may no longer be a known alias, so match on the message id alone. The keys
+/// are read once for all ids, straight from the primary key index.
+fn forget_previews(
+    conn: &mut SqliteConnection,
+    account: i64,
+    ids: &HashSet<&str>,
+) -> QueryResult<()> {
+    // With a single ID there is no repeated scan to avoid. Let SQLite
+    // discard non-matching keys without copying each one into Rust.
+    if ids.len() == 1
+        && let Some(&id) = ids.iter().next()
+    {
+        diesel::sql_query(
+            "DELETE FROM brazap_assets WHERE account=?1 AND key LIKE 'image:%' \
+             AND substr(key,-length(?2)-1)=':'||?2",
+        )
+        .bind::<BigInt, _>(account)
+        .bind::<Text, _>(id)
+        .execute(conn)?;
+        return Ok(());
+    }
+    let mut matches = Vec::new();
+    let keys =
+        diesel::sql_query("SELECT key FROM brazap_assets WHERE account=? AND key LIKE 'image:%'")
+            .bind::<BigInt, _>(account)
+            .load_iter::<PreviewKey, diesel::connection::DefaultLoadingMode>(conn)?;
+    for row in keys {
+        let PreviewKey { key } = row?;
+        // Device addresses and message IDs can themselves contain colons.
+        // SQLite's text substr stops at the first NUL.
+        let text = key.split('\0').next().unwrap_or_default();
+        if text
+            .match_indices(':')
+            .any(|(at, _)| ids.contains(&text[at + 1..]))
+        {
+            matches.push(key);
+        }
+    }
+    for key in matches {
+        diesel::sql_query("DELETE FROM brazap_assets WHERE account=? AND key=?")
+            .bind::<BigInt, _>(account)
+            .bind::<Text, _>(key)
+            .execute(conn)?;
+    }
+    Ok(())
 }
 
 impl Archive {
@@ -112,26 +168,21 @@ impl Archive {
             self.sql()
                 .run(move |conn| {
                     conn.transaction::<_, diesel::result::Error, _>(|conn| {
-                        for (chat, sender, id, _) in evict {
+                        for (chat, sender, id, _) in &evict {
                             for table in ["brazap_media", "brazap_media_usage"] {
                                 diesel::sql_query(format!(
                                     "DELETE FROM {table} WHERE account=? AND chat=? AND sender=? AND id=?"
                                 ))
                                 .bind::<BigInt, _>(account)
-                                .bind::<Text, _>(&chat)
-                                .bind::<Text, _>(&sender)
-                                .bind::<Text, _>(&id)
+                                .bind::<Text, _>(chat)
+                                .bind::<Text, _>(sender)
+                                .bind::<Text, _>(id)
                                 .execute(conn)?;
                             }
-                            // The full-size preview is derived from the bytes just removed.
-                            diesel::sql_query(
-                                "DELETE FROM brazap_assets WHERE account=? AND key LIKE 'image:%' AND substr(key,-length(?)-1)=':'||?",
-                            )
-                            .bind::<BigInt, _>(account)
-                            .bind::<Text, _>(&id)
-                            .bind::<Text, _>(&id)
-                            .execute(conn)?;
                         }
+                        // The full-size previews are derived from the bytes just removed.
+                        let ids = evict.iter().map(|item| item.2.as_str()).collect();
+                        forget_previews(conn, account, &ids)?;
                         Ok(())
                     })
                     .map_err(db_error)

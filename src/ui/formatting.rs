@@ -75,10 +75,13 @@ fn analyze(source: &str, protected: &[Range<usize>]) -> (Vec<bool>, Vec<(Range<u
     let chars: Vec<(usize, char)> = source.char_indices().collect();
     let mut drop = vec![false; source.len()];
     // Characters no marker may pair across or inside.
-    let mut blocked: Vec<bool> = chars
-        .iter()
-        .map(|(i, _)| protected.iter().any(|r| r.contains(i)))
-        .collect();
+    let char_index = |byte| chars.partition_point(|(i, _)| *i < byte);
+    let mut blocked = vec![false; chars.len()];
+    for range in protected {
+        if !range.is_empty() {
+            blocked[char_index(range.start)..char_index(range.end)].fill(true);
+        }
+    }
     let mut styles: Vec<(Range<usize>, Style)> = Vec::new();
 
     // ```monospace``` may span lines; nothing inside it is formatted.
@@ -88,13 +91,8 @@ fn analyze(source: &str, protected: &[Range<usize>]) -> (Vec<bool>, Vec<(Range<u
             break;
         };
         let inner = &source[open + 3..close];
-        let free = |range: Range<usize>| {
-            !chars
-                .iter()
-                .zip(&blocked)
-                .any(|((i, _), b)| *b && range.contains(i))
-        };
-        if inner.trim().is_empty() || !free(open..close + 3) {
+        let block = char_index(open)..char_index(close + 3);
+        if inner.trim().is_empty() || blocked[block.clone()].contains(&true) {
             search = open + 1;
             continue;
         }
@@ -102,11 +100,7 @@ fn analyze(source: &str, protected: &[Range<usize>]) -> (Vec<bool>, Vec<(Range<u
             drop[i] = true;
         }
         styles.push((open + 3..close, Style::Mono));
-        for ((i, _), b) in chars.iter().zip(blocked.iter_mut()) {
-            if (open..close + 3).contains(i) {
-                *b = true;
-            }
-        }
+        blocked[block].fill(true);
         search = close + 3;
     }
 
@@ -115,7 +109,7 @@ fn analyze(source: &str, protected: &[Range<usize>]) -> (Vec<bool>, Vec<(Range<u
     for line in source.split('\n') {
         let start = line_start;
         line_start += line.len() + 1;
-        let index = chars.partition_point(|(i, _)| *i < start);
+        let index = char_index(start);
         if line.starts_with("> ") && line.len() > 2 && !blocked.get(index).copied().unwrap_or(true)
         {
             drop[start] = true;
@@ -137,12 +131,12 @@ pub(super) fn plain(source: &str) -> String {
     format(source, &links).text
 }
 
-fn marker(c: char) -> Option<Style> {
+fn marker(c: char) -> Option<(Style, usize)> {
     Some(match c {
-        '*' => Style::Bold,
-        '_' => Style::Italic,
-        '~' => Style::Strike,
-        '`' => Style::Code,
+        '*' => (Style::Bold, 0),
+        '_' => (Style::Italic, 1),
+        '~' => (Style::Strike, 2),
+        '`' => (Style::Code, 3),
         _ => return None,
     })
 }
@@ -160,22 +154,29 @@ fn inline(
 ) {
     let word = |i: usize| chars.get(i).is_some_and(|(_, c)| c.is_alphanumeric());
     let space = |i: usize| chars.get(i).is_none_or(|(_, c)| c.is_whitespace());
+    // A failed search rules out the same closer up to the next barrier or hi.
+    // Compare search starts (i + 2), since the first content character is skipped.
+    let mut ruled_out_until = [0; 4];
     let mut i = lo;
     while i < hi {
         let (at, c) = chars[i];
-        let Some(style) = marker(c).filter(|_| !blocked[i]) else {
+        let Some((style, slot)) = marker(c).filter(|_| !blocked[i]) else {
             i += 1;
             continue;
         };
         let opens = (i == 0 || !word(i - 1)) && i + 1 < hi && !space(i + 1) && chars[i + 1].1 != c;
         let mut close = None;
-        if opens {
+        let until = &mut ruled_out_until[slot];
+        if opens && i + 2 >= *until {
+            *until = hi;
             for j in i + 2..hi {
                 let (_, d) = chars[j];
                 if d == '\n' || blocked[j] {
+                    *until = j;
                     break;
                 }
                 if d == c && !space(j - 1) && chars[j - 1].1 != c && !word(j + 1) {
+                    *until = j;
                     close = Some(j);
                     break;
                 }

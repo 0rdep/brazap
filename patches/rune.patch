@@ -67,3 +67,78 @@ diff --git a/vendor/naga/build.rs b/vendor/naga/build.rs
      cfg_aliases::cfg_aliases! {
          dot_out: { feature = "dot-out" },
          glsl_out: { feature = "glsl-out" },
+diff --git a/vendor/winit/src/platform_impl/linux/x11/atoms.rs b/vendor/winit/src/platform_impl/linux/x11/atoms.rs
+--- a/vendor/winit/src/platform_impl/linux/x11/atoms.rs
++++ b/vendor/winit/src/platform_impl/linux/x11/atoms.rs
+@@ -43,6 +43,7 @@
+     XIM_SERVERS,
+ 
+     // Assorted ICCCM Atoms
++    _NET_CURRENT_DESKTOP,
+     _NET_WM_ICON,
+     _NET_WM_MOVERESIZE,
+     _NET_WM_NAME,
+diff --git a/vendor/winit/src/platform_impl/linux/x11/mod.rs b/vendor/winit/src/platform_impl/linux/x11/mod.rs
+--- a/vendor/winit/src/platform_impl/linux/x11/mod.rs
++++ b/vendor/winit/src/platform_impl/linux/x11/mod.rs
+@@ -175,6 +175,16 @@
+ impl<T: 'static> EventLoop<T> {
+     pub(crate) fn new(xconn: Arc<XConnection>) -> EventLoop<T> {
+         let root = xconn.default_root().root;
++
++        // A reparenting WM may unmap only its frame on desktop switches.
++        let xcb = xconn.xcb_connection();
++        if let Some(attrs) = xcb.get_window_attributes(root).ok().and_then(|c| c.reply().ok()) {
++            let mask = attrs.your_event_mask | xproto::EventMask::PROPERTY_CHANGE;
++            let changes = xproto::ChangeWindowAttributesAux::new().event_mask(mask);
++            if let Ok(cookie) = xcb.change_window_attributes(root, &changes) {
++                cookie.ignore_error();
++            }
++        }
+         let atoms = xconn.atoms();
+ 
+         let wm_delete_window = atoms[WM_DELETE_WINDOW];
+diff --git a/vendor/winit/src/platform_impl/linux/x11/event_processor.rs b/vendor/winit/src/platform_impl/linux/x11/event_processor.rs
+--- a/vendor/winit/src/platform_impl/linux/x11/event_processor.rs
++++ b/vendor/winit/src/platform_impl/linux/x11/event_processor.rs
+@@ -226,6 +226,16 @@
+             xlib::ConfigureNotify => self.configure_notify(xev.as_ref(), &mut callback),
+             xlib::ReparentNotify => self.reparent_notify(xev.as_ref()),
+             xlib::MapNotify => self.map_notify(xev.as_ref(), &mut callback),
++            xlib::UnmapNotify => {
++                let ev: &xlib::XUnmapEvent = xev.as_ref();
++                let window = ev.window as xproto::Window;
++                if ev.send_event == 0 && ev.event == ev.window && self.window_exists(window) {
++                    callback(&self.target, Event::WindowEvent {
++                        window_id: mkwid(window),
++                        event: WindowEvent::Occluded(true),
++                    });
++                }
++            },
+             xlib::DestroyNotify => self.destroy_notify(xev.as_ref(), &mut callback),
+             xlib::PropertyNotify => self.property_notify(xev.as_ref(), &mut callback),
+             xlib::VisibilityNotify => self.visibility_notify(xev.as_ref(), &mut callback),
+@@ -914,7 +924,22 @@
+         let atoms = wt.x_connection().atoms();
+         let atom = xev.atom as xproto::Atom;
+ 
+-        if atom == xproto::Atom::from(xproto::AtomEnum::RESOURCE_MANAGER)
++        if atom == atoms[_NET_CURRENT_DESKTOP] && xev.window as xproto::Window == wt.root {
++            // IsUnviewable means a mapped client with an unmapped ancestor. Only
++            // VisibilityNotify can tell us when it is actually uncovered again.
++            let windows: Vec<_> = wt.windows.borrow().keys().copied().collect();
++            for id in windows {
++                let window = id.0 as xproto::Window;
++                let attrs = wt.xconn.xcb_connection().get_window_attributes(window)
++                    .ok().and_then(|c| c.reply().ok());
++                if attrs.is_some_and(|a| a.map_state == xproto::MapState::UNVIEWABLE) {
++                    callback(&self.target, Event::WindowEvent {
++                        window_id: mkwid(window),
++                        event: WindowEvent::Occluded(true),
++                    });
++                }
++            }
++        } else if atom == xproto::Atom::from(xproto::AtomEnum::RESOURCE_MANAGER)
+             || atom == atoms[_XSETTINGS_SETTINGS]
+         {
+             self.process_dpi_change(&mut callback);

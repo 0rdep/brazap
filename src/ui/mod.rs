@@ -106,7 +106,7 @@ enum Command {
     Gallery(String, String, Option<MessageCursor>),
     Business(String),
     Prefetch(String, Vec<(String, String)>),
-    Asset(String, AssetRequest),
+    Asset(String, AssetRequest, bool),
     Video(u64, Message, bool),
     Audio(u64, Message),
     /// Voice messages on screen to transcribe: generation (shared, so a newer
@@ -814,6 +814,15 @@ fn retry_delay(failures: u32) -> Duration {
     Duration::from_secs((1u64 << failures.saturating_sub(1).min(4)).min(15))
 }
 
+/// The watch notices when a server returns, so it retries sooner than a full
+/// sync. The jitter keeps several desktops from returning at the same instant.
+fn watch_delay(failures: u32) -> Duration {
+    let jitter = 0.75 + f64::from(uuid::Uuid::new_v4().as_bytes()[0]) / 510.0;
+    retry_delay(failures)
+        .min(Duration::from_secs(4))
+        .mul_f64(jitter)
+}
+
 async fn worker(
     config: Config,
     mut commands: tokio::sync::mpsc::UnboundedReceiver<Command>,
@@ -883,6 +892,14 @@ async fn worker(
             Ok(None) => {}
             Err(error) => log::debug!("Could not read the initial chat list: {error:#}"),
         }
+    } else if config.connect.is_some()
+        && let Some(q) = queue.as_mut()
+    {
+        // Never shown here: it only spares the first sync the rows that did not change.
+        match tokio::task::block_in_place(|| q.saved_list()) {
+            Ok(saved) => remote.resume(saved),
+            Err(error) => log::warn!("Could not read the saved chat list: {error:#}"),
+        }
     }
     if let Some(chat) = initial_chat {
         emit(&events, &wake, Event::Activate(Some(chat)));
@@ -895,6 +912,9 @@ async fn worker(
     let attachment_slots = Arc::new(tokio::sync::Semaphore::new(1));
     let avatar_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let media_slots = Arc::new(tokio::sync::Semaphore::new(4));
+    // Remote photo and sticker thumbnails without retained media may wait
+    // for a download. Limit them before they queue for the four media slots.
+    let download_slots = Arc::new(tokio::sync::Semaphore::new(3));
     let sticker_slots = Arc::new(tokio::sync::Semaphore::new(2));
     let mut assets = tokio::task::JoinSet::new();
     let network = config.connect.is_some();
@@ -933,17 +953,29 @@ async fn worker(
         let watcher = remote.clone();
         assets.spawn(async move {
             let mut cursor = Value::Null;
+            let mut failures = 0u32;
+            let mut connected: Option<Instant> = None;
             loop {
                 let watch = watcher.request("brazap/watch", cursor.clone());
                 match tokio::time::timeout(Duration::from_secs(40), watch).await {
                     Ok(Ok(next)) => {
+                        // The first connection of a launch is not a recovery.
+                        let recovered = cursor.is_null() && failures > 0;
+                        connected.get_or_insert_with(Instant::now);
                         if next != cursor {
                             cursor = next;
-                            let _ = dirty.try_send(());
+                            let _ = dirty.send(recovered).await;
                         }
                     }
                     _ => {
-                        tokio::time::sleep(Duration::from_secs(3)).await;
+                        // Every return costs a full list. A link that dropped
+                        // again within seconds starts at the longest delay.
+                        failures = match connected.take() {
+                            Some(at) if at.elapsed() >= retry_delay(u32::MAX) => 1,
+                            Some(_) => 3,
+                            None => failures.saturating_add(1),
+                        };
+                        tokio::time::sleep(watch_delay(failures)).await;
                         cursor = Value::Null;
                     }
                 }
@@ -960,6 +992,12 @@ async fn worker(
     // A complete, accepted local snapshot can be reused until the service
     // changes. Bound the interval for clock-based state such as timed mutes.
     let mut local_snapshot: Option<(u64, Instant)> = None;
+    let mut local_revisions = instance
+        .owned
+        .as_ref()
+        .filter(|_| !network)
+        .map(|service| service.revision_handle().subscribe());
+    let mut next_local_wake = tokio::time::Instant::now();
     let (snapshot_done, mut snapshot_results) = tokio::sync::mpsc::unbounded_channel::<(
         u64,
         Option<String>,
@@ -969,6 +1007,9 @@ async fn worker(
     )>();
     let mut snapshot_generation = 0u64;
     let mut snapshot_pending = false;
+    // The pending request started before the server came back.
+    let mut snapshot_outdated = false;
+    let mut last_recovery: Option<Instant> = None;
     let mut call_tick = tokio::time::interval(Duration::from_millis(100));
     call_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut preview_call: Option<crate::calling::LiveCall> = None;
@@ -1002,7 +1043,15 @@ async fn worker(
                     emit(&events,&wake,Event::LinkFailed);
                 }
             }
-            Some(())=changes.recv(),if network && !denied=>{
+            Some(recovered)=changes.recv(),if network && !denied=>{
+                // The server is back: skip the wait. An unstable link gets this
+                // only once per longest delay and otherwise keeps backing off.
+                if recovered && last_recovery.is_none_or(|at| at.elapsed()>=retry_delay(u32::MAX)) {
+                    last_recovery=Some(Instant::now());
+                    snapshot_retry_at=None;
+                    snapshot_outdated=snapshot_pending;
+                    if let Some(q)=queue.as_mut() && let Err(e)=q.resume() {log::warn!("Offline queue: {e:#}");}
+                }
                 if snapshot_pending { refresh_again=true; } else { interval.reset_immediately(); }
             }
             command=commands.recv()=>{
@@ -1249,14 +1298,19 @@ async fn worker(
                     Some(Command::RememberEmoji(emoji))=>{
                         let remote=remote.clone();assets.spawn(async move {let _=remote.call("remember_emoji",json!({"emoji":emoji})).await;});continue;
                     }
-                    Some(Command::Asset(key,request))=>{
+                    Some(Command::Asset(key,request,may_download))=>{
                         let slots=match &request {
                             AssetRequest::Avatar{..}|AssetRequest::Profile{..}=>avatar_slots.clone(),
                             AssetRequest::Sticker{..}=>sticker_slots.clone(),
                             _=>media_slots.clone(),
                         };
+                        let downloads=(network && may_download).then(||download_slots.clone());
                         let remote=remote.clone();let events=events.clone();let wake=wake.clone();
                         assets.spawn(async move {
+                            let _download=match downloads {
+                                Some(slots)=>Some(slots.acquire_owned().await),
+                                None=>None,
+                            };
                             let _permit=slots.acquire_owned().await;
                             let result=remote.asset(request).await.map_err(|e|format!("{e:#}"));
                             emit(&events,&wake,Event::Asset(key,result));
@@ -1408,7 +1462,9 @@ async fn worker(
                         selected=Some(chat.clone());
                         snapshot_retry_at=None;
                         if network && let Some(q)=queue.as_mut() && !q.online
-                            && let Ok(Some(snapshot))=q.cached(Some(&chat)){
+                            && let Ok(Some(snapshot))=q.cached(Some(&chat))
+                            // A chat without a saved page has to come from the service.
+                            && !snapshot.messages.is_empty(){
                             emit(&events,&wake,Event::Snapshot(snapshot,Instant::now()));
                             interval.reset_immediately();continue;
                         }
@@ -1506,6 +1562,7 @@ async fn worker(
                 let settings = result.as_ref().ok().and_then(Option::as_ref).map(|s| &s.settings);
                 alerts.messages(&activation,active_chat,settings);
                 snapshot_pending=false;
+                let outdated=std::mem::take(&mut snapshot_outdated);
                 if std::mem::take(&mut refresh_again){interval.reset_immediately();}
                 if generation != snapshot_generation || requested != selected { force_refresh=true;interval.reset_immediately();continue; }
                 match result {
@@ -1559,7 +1616,7 @@ async fn worker(
                         // A request spanning suspend can expire as soon as the
                         // machine wakes. Keep the cached conversation and give
                         // a fresh request a chance before showing an error.
-                        let delay=retry_delay(snapshot_failures);
+                        let delay=retry_delay(if outdated {1} else {snapshot_failures});
                         snapshot_retry_at=Some(tokio::time::Instant::now()+delay);
                         if network {interval.reset_after(delay);}
                         if !snapshot_loaded || snapshot_failures>1 {
@@ -1619,10 +1676,30 @@ async fn worker(
                     in_flight.store(false,Ordering::Release);
                 });
             },
+            // Watch keeps the latest revision unread during a snapshot or burst.
+            // Wake immediately after idle, then keep the normal polling cadence.
+            changed=async {
+                if next_local_wake > tokio::time::Instant::now() {
+                    tokio::time::sleep_until(next_local_wake).await;
+                }
+                local_revisions.as_mut().unwrap().changed().await
+            },if local_revisions.is_some() && !snapshot_pending && !denied=>{
+                if changed.is_err() {
+                    local_revisions=None;
+                } else {
+                    next_local_wake=tokio::time::Instant::now()+interval.period();
+                    interval.reset_immediately();
+                }
+            }
             _=interval.tick(),if !denied=>{
                 // Keep a single cursor in flight, even in the tray. Unchanged
                 // revisions below need only a heartbeat, not a full snapshot.
                 if snapshot_pending || snapshot_retry_at.is_some_and(|at| tokio::time::Instant::now() < at) { continue; }
+                // A scheduled poll can win the race with the revision wake.
+                // Consume only changes already covered by this upcoming read.
+                if let Some(rx)=&mut local_revisions && rx.borrow_and_update().has_changed() {
+                    next_local_wake=tokio::time::Instant::now()+interval.period();
+                }
                 snapshot_pending=true;
                 let notices=alerts.request();
                 let focused=alerts::foreground(focused,visible);
@@ -1638,18 +1715,22 @@ async fn worker(
                     if network {
                         let started=Instant::now();
                         let fetch=async {
-                            let mut value=remote.request("brazap/sync",json!({"pid":std::process::id(),"viewing":viewing,"chat":requested,"focused":focused,"force":force,"notices":notices})).await?;
+                            // This exchange has a progress deadline and its own overall
+                            // bound below. The ordinary RPC timeout can cut off an active transfer.
+                            let mut value=remote.request_wait("brazap/sync",json!({"pid":std::process::id(),"viewing":viewing,"chat":requested,"focused":focused,"force":force,"notices":notices}),None).await?;
                             activation=value["activation"].take();
                             if activation["activate"]==true{
                                 emit(&events,&wake,Event::Activate(activation["chat"].as_str().map(str::to_owned)));
                             }
                             if activation["pending"]==true {
-                                let clients=remote.request("brazap/mcp_clients",json!({})).await.map_err(|e|format!("{e:#}"));
+                                let clients=tokio::time::timeout(Duration::from_secs(18),remote.request("brazap/mcp_clients",json!({}))).await?.map_err(|e|format!("{e:#}"));
                                 emit(&events,&wake,Event::Mcp("clients",clients));
                             }
                             Ok::<Option<Snapshot>,anyhow::Error>(serde_json::from_value(value["snapshot"].take())?)
                         };
-                        let result=match tokio::time::timeout(Duration::from_secs(18),fetch).await{
+                        // The channel gives up on silence much sooner. This only
+                        // bounds a first list that is still arriving.
+                        let result=match tokio::time::timeout(Duration::from_secs(300),fetch).await{
                             Ok(result)=>result,
                             Err(error)=>Err(error.into()),
                         };
@@ -2729,6 +2810,10 @@ fn receive_snapshot(
                 state.picker.open = false;
                 state.chat_search.clear();
                 state.chat_search.open = false;
+                if snapshot.offline {
+                    // The worker still asks for this chat and would never match again.
+                    let _ = state.tx.send(Command::Deselect);
+                }
             } else {
                 return call_changed || recovered;
             }
@@ -3956,6 +4041,10 @@ impl State {
     }
 
     fn request_asset(&mut self, key: String, request: AssetRequest) {
+        self.queue_asset(key, request, false);
+    }
+
+    fn queue_asset(&mut self, key: String, request: AssetRequest, may_download: bool) {
         let avatar_loaded = key
             .strip_prefix("avatar:")
             .and_then(|k| k.rsplit_once(':'))
@@ -3977,7 +4066,11 @@ impl State {
         }
         self.image_failures.remove(&key);
         self.image_pending.insert(key.clone());
-        if self.tx.send(Command::Asset(key.clone(), request)).is_err() {
+        if self
+            .tx
+            .send(Command::Asset(key.clone(), request, may_download))
+            .is_err()
+        {
             self.image_pending.remove(&key);
         }
     }
@@ -4176,8 +4269,8 @@ impl State {
             if m.kind == "video" && self.images.contains_key(&media::video_poster_key(m)) {
                 return;
             }
-            if m.kind != "video"
-                && !m.has_media
+            let may_download = m.kind != "video" && !m.has_media;
+            if may_download
                 && self
                     .prefetched
                     .insert(format!("{}:{}:{}", m.chat, m.sender, m.id))
@@ -4187,13 +4280,14 @@ impl State {
                     vec![(m.sender.clone(), m.id.clone())],
                 ));
             }
-            self.request_asset(
+            self.queue_asset(
                 media::thumbnail_key(m),
                 AssetRequest::Thumbnail {
                     chat: m.chat.clone(),
                     sender: m.sender.clone(),
                     id: m.id.clone(),
                 },
+                may_download,
             );
         }
     }

@@ -104,6 +104,12 @@ pub(crate) struct CachedAsset {
     pub(crate) expires_at: i64,
 }
 
+struct LocalAsset {
+    cached: Option<CachedAsset>,
+    animated_sticker: bool,
+    stored: Option<Vec<u8>>,
+}
+
 impl Archive {
     pub(crate) async fn cached_asset(&self, key: String) -> Result<Option<CachedAsset>> {
         let account = self.account as i64;
@@ -230,20 +236,21 @@ impl Service {
         });
     }
 
-    /// Reads a cached asset, or fetches and stores it when it is missing or expired.
-    async fn load_asset(&self, request: AssetRequest) -> Result<Option<Asset>> {
-        if let AssetRequest::Sticker { hash } = &request {
+    /// Check access before reading any cached or original bytes. Only these local
+    /// reads may share an identity lookup, never the wait for a download.
+    async fn local_asset(&self, request: &AssetRequest, key: String) -> Result<LocalAsset> {
+        if let AssetRequest::Sticker { hash } = request {
             self.archive.allow_sticker(hash).await?;
         }
         if let AssetRequest::Thumbnail { chat, sender, .. }
         | AssetRequest::ArchivedThumbnail { chat, sender, .. }
         | AssetRequest::Image { chat, sender, .. }
-        | AssetRequest::LinkPreview { chat, sender, .. } = &request
+        | AssetRequest::LinkPreview { chat, sender, .. } = request
             && chat == crate::stories::CHAT
         {
             self.archive.allow_chat(sender).await?;
         }
-        let jid = match &request {
+        let jid = match request {
             AssetRequest::Avatar { jid, .. } | AssetRequest::Profile { jid } => Some(jid.as_str()),
             AssetRequest::Thumbnail { chat, .. }
             | AssetRequest::ArchivedThumbnail { chat, .. }
@@ -255,7 +262,7 @@ impl Service {
         if let Some(jid) = jid {
             self.archive.allow_chat(jid).await?;
         }
-        let animated_sticker = match &request {
+        let animated_sticker = match request {
             AssetRequest::Thumbnail { chat, sender, id }
             | AssetRequest::ArchivedThumbnail { chat, sender, id }
             | AssetRequest::Image { chat, sender, id } => {
@@ -283,8 +290,37 @@ impl Service {
             }
             _ => false,
         };
+        let cached = self.archive.cached_asset(key).await?;
+        let stored = if let AssetRequest::Image { chat, sender, id } = request
+            && cached.as_ref().is_none_or(|c| c.expires_at <= now())
+        {
+            // Opening the original also restarts the media retention clock.
+            self.archive
+                .media(chat.clone(), sender.clone(), id.clone())
+                .await?
+        } else {
+            None
+        };
+        Ok(LocalAsset {
+            cached,
+            animated_sticker,
+            stored,
+        })
+    }
+
+    /// Reads a cached asset, or fetches and stores it when it is missing or expired.
+    async fn load_asset(&self, request: AssetRequest) -> Result<Option<Asset>> {
         let key = request.key();
-        let mut cached = self.archive.cached_asset(key.clone()).await?;
+        let lookup = self.local_asset(&request, key.clone());
+        let LocalAsset {
+            mut cached,
+            animated_sticker,
+            stored,
+        } = if matches!(request, AssetRequest::Image { .. }) {
+            self.archive.with_identities(lookup).await??
+        } else {
+            lookup.await?
+        };
         if cached.as_ref().is_none_or(|c| c.data.is_none()) {
             if let AssetRequest::Avatar { jid, .. } | AssetRequest::Profile { jid } = &request {
                 let prefix = if matches!(&request, AssetRequest::Profile { .. }) {
@@ -643,30 +679,40 @@ impl Service {
                 }
             }
             AssetRequest::Image { chat, sender, id } => {
-                let proto = self
-                    .archive
-                    .raw_message(chat.clone(), sender.clone(), id.clone())
-                    .await?;
-                let message = Message {
-                    id: id.clone(),
-                    chat: chat.clone(),
-                    sender: sender.clone(),
-                    from_me: sender == "self",
-                    timestamp: 0,
-                    text: String::new(),
-                    kind: "image".into(),
-                    file_name: None,
-                    mime: None,
-                    status: String::new(),
-                    has_media: false,
-                    ..Default::default()
-                };
-                let bytes = self.download_media(&message, proto).await?;
-                Some(if animated_sticker && animated_webp(&bytes) {
+                let bytes = if let Some(bytes) = stored {
                     bytes
                 } else {
-                    resize(bytes, 1800).await?
-                })
+                    let proto = self
+                        .archive
+                        .raw_message(chat.clone(), sender.clone(), id.clone())
+                        .await?;
+                    let message = Message {
+                        id: id.clone(),
+                        chat: chat.clone(),
+                        sender: sender.clone(),
+                        from_me: sender == "self",
+                        timestamp: 0,
+                        text: String::new(),
+                        kind: "image".into(),
+                        file_name: None,
+                        mime: None,
+                        status: String::new(),
+                        has_media: false,
+                        ..Default::default()
+                    };
+                    self.download_media(&message, proto).await?
+                };
+                if animated_sticker && animated_webp(&bytes) {
+                    Some(bytes)
+                } else if let Some(photo) = viewer_original(&bytes) {
+                    // The media archive already holds this photo; keep no second copy.
+                    return Ok(Some(Asset {
+                        mime: "image/jpeg".into(),
+                        data: STANDARD.encode(photo),
+                    }));
+                } else {
+                    Some(resize(bytes, VIEWER_SIDE).await?)
+                }
             }
         };
         let ttl = if matches!(
@@ -825,6 +871,30 @@ pub(crate) fn animated_webp(bytes: &[u8]) -> bool {
         && &bytes[8..12] == b"WEBP"
         && &bytes[12..16] == b"VP8X"
         && bytes[20] & 2 != 0
+}
+
+const VIEWER_SIDE: u32 = 1800;
+
+/// Pass ordinary JPEGs to Rune without changing their pixels. Rune applies
+/// orientation and color profiles, unlike the thumbnail encoder. Keep using the
+/// normal conversion for tagged photos, large files and every other format.
+fn viewer_original(bytes: &[u8]) -> Option<&[u8]> {
+    use image::{ImageDecoder, codecs::jpeg::JpegDecoder};
+    // Leave truncated files and trailers (sometimes megabytes of padding)
+    // to the existing decoder. The viewer only needs the image itself.
+    if bytes.len() > 4 * 1024 * 1024
+        || !bytes.starts_with(b"\xff\xd8\xff")
+        || !bytes.ends_with(b"\xff\xd9")
+    {
+        return None;
+    }
+    let mut decoder = JpegDecoder::new(Cursor::new(bytes)).ok()?;
+    let (width, height) = decoder.dimensions();
+    ((1..=VIEWER_SIDE).contains(&width)
+        && (1..=VIEWER_SIDE).contains(&height)
+        && decoder.exif_metadata().ok()?.is_none()
+        && decoder.icc_profile().ok()?.is_none())
+    .then_some(bytes)
 }
 
 async fn resize(bytes: Vec<u8>, side: u32) -> Result<Vec<u8>> {

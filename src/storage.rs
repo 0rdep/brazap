@@ -26,6 +26,7 @@ pub struct Archive {
     pub(crate) database: whatsapp_rust::store::SqliteDatabase,
     pub backend: Arc<SqliteStore>,
     pub account: i32,
+    pub(crate) identity_cache: Arc<crate::identity_cache::IdentityCache>,
 }
 
 #[derive(Clone)]
@@ -64,9 +65,9 @@ pub(crate) struct MessageRow {
 }
 
 #[derive(QueryableByName)]
-struct CountRow {
+pub(crate) struct CountRow {
     #[diesel(sql_type=BigInt)]
-    count: i64,
+    pub(crate) count: i64,
 }
 
 #[derive(QueryableByName)]
@@ -77,10 +78,63 @@ pub struct BytesRow {
 
 #[derive(QueryableByName)]
 struct MediaRow {
-    #[diesel(sql_type = Binary)]
-    data: Vec<u8>,
+    #[diesel(sql_type = diesel::sql_types::Nullable<Binary>)]
+    data: Option<Vec<u8>>,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    size: i32,
+    #[diesel(sql_type = BigInt)]
+    rowid: i64,
     #[diesel(sql_type = BigInt)]
     accessed_at: i64,
+}
+
+// Read directly into the caller's buffer instead of materializing the entire
+// BLOB twice (SQLite's result column and Diesel's Vec). The rowid is valid
+// only within the same SharedSqlite::read snapshot as the lookup.
+fn large_media_bytes(
+    conn: &mut SqliteConnection,
+    rowid: i64,
+    size: i32,
+) -> Result<Vec<u8>, StoreError> {
+    use libsqlite3_sys as ffi;
+
+    fn check(code: i32) -> Result<(), StoreError> {
+        if code != ffi::SQLITE_OK {
+            return Err(StoreError::Database(Box::new(ffi::Error::new(code))));
+        }
+        Ok(())
+    }
+
+    let mut bytes = vec![
+        0u8;
+        usize::try_from(size)
+            .map_err(|_| StoreError::Validation("Invalid media size".into()))?
+    ];
+    // SAFETY: Neither handle escapes the callback. Open read-only, leave
+    // Diesel's transaction untouched and close even if the read fails.
+    unsafe {
+        conn.with_raw_connection(|db| {
+            let mut blob = std::ptr::null_mut();
+            check(ffi::sqlite3_blob_open(
+                db,
+                c"main".as_ptr(),
+                c"brazap_media".as_ptr(),
+                c"data".as_ptr(),
+                rowid,
+                0,
+                &mut blob,
+            ))?;
+            let rc = if ffi::sqlite3_blob_bytes(blob) == size {
+                ffi::sqlite3_blob_read(blob, bytes.as_mut_ptr().cast(), size, 0)
+            } else {
+                ffi::SQLITE_MISMATCH
+            };
+            let close = ffi::sqlite3_blob_close(blob);
+            check(rc)?;
+            check(close)
+        })?;
+    }
+    Ok(bytes)
 }
 
 #[derive(QueryableByName)]
@@ -175,7 +229,8 @@ impl Archive {
                 // waiting past its deadline with two.
                 read_pool_size: 4,
                 ..Default::default()
-            },
+            }
+            .with_connection_init(|conn| Ok(crate::identity_cache::name_connection(conn)?)),
         )
         .await?;
         let backend = Arc::new(database.store(1));
@@ -251,6 +306,9 @@ impl Archive {
                 conn.batch_execute(include_str!("../migrations/033_delivery.sql")).map_err(db_error)?;
                 conn.batch_execute(include_str!("../migrations/034_pending_sends.sql"))
                     .map_err(db_error)?;
+                conn.batch_execute(include_str!("../migrations/035_identity_generation.sql"))
+                    .map_err(db_error)?;
+                crate::identity_cache::install(conn).map_err(db_error)?;
                 crate::transcription::upgrade_schema(conn)
             })
             .await?;
@@ -258,6 +316,7 @@ impl Archive {
             database,
             backend,
             account: 1,
+            identity_cache: Arc::default(),
         })
     }
 
@@ -275,8 +334,10 @@ impl Archive {
         let identities = self.identities().await?;
         let rows: Vec<_> = rows
             .into_iter()
-            .filter(|row| !identities.is_locked(&row.view.chat))
-            .map(|row| {
+            .filter(|row| !identities.skips_archive(&row.view.chat))
+            .map(|mut row| {
+                // Kept, but nothing may tell that it arrived.
+                row.publish_incoming &= !identities.is_locked(&row.view.chat);
                 let aliases = identities.aliases_json(&row.view.chat);
                 let senders = identities.aliases_json(&row.view.sender);
                 (row, aliases, senders)
@@ -399,12 +460,12 @@ impl Archive {
         timestamp: i64,
     ) -> Result<()> {
         let account = self.account as i64;
-        self.sql().run(move |conn| {
-            diesel::sql_query("INSERT INTO brazap_chats(account,jid,name,preview,updated_at,unread) VALUES(?,?,?,'',?,?) ON CONFLICT(account,jid) DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE brazap_chats.name END,updated_at=MAX(brazap_chats.updated_at,excluded.updated_at)")
-                .bind::<BigInt,_>(account).bind::<Text,_>(jid).bind::<Text,_>(name)
-                .bind::<BigInt,_>(timestamp).bind::<BigInt,_>(unread).execute(conn).map_err(db_error)?;
-            Ok(())
-        }).await?;
+        self.sql()
+            .run(move |conn| {
+                upsert_chat(conn, account, &jid, &name, unread, timestamp).map_err(db_error)?;
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 
@@ -511,11 +572,90 @@ impl Archive {
                     .bind::<BigInt,_>(account).bind::<Text,_>(&jid).bind::<Text,_>(&name)
                     .bind::<Text,_>(&payload).execute(conn).map_err(db_error)?;
             }
-            diesel::sql_query("INSERT INTO brazap_contacts(account,jid,name,payload) VALUES(?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET name=excluded.name,payload=excluded.payload")
-                .bind::<BigInt,_>(account).bind::<Text,_>(jid).bind::<Text,_>(name)
-                .bind::<Text,_>(payload).execute(conn).map_err(db_error)?;
+            upsert_contact(conn, account, &jid, &name, &payload).map_err(db_error)?;
             Ok(())
         }).await?;
+        Ok(())
+    }
+
+    /// What a history chunk says about its chats, besides their messages.
+    pub(crate) async fn store_history_chats(&self, chats: &[&wa::Conversation]) -> Result<()> {
+        if chats.is_empty() {
+            return Ok(());
+        }
+        let account = self.account as i64;
+        let identities = self.identities().await?;
+        let chats: Vec<_> = chats
+            .iter()
+            .map(|chat| {
+                (
+                    chat.id.clone(),
+                    chat.name.clone().unwrap_or_default(),
+                    chat.unread_count.unwrap_or(0) as i64,
+                    chat.conversation_timestamp.unwrap_or(0) as i64,
+                    chat.end_of_history_transfer_type == Some(wa::conversation::EndOfHistoryTransferType::COMPLETE_AND_NO_MORE_MESSAGE_REMAIN_ON_PRIMARY),
+                    chat.pinned.map(|pinned| (pinned > 0, identities.aliases(&chat.id))),
+                )
+            })
+            .collect();
+        self.sql()
+            .run(move |conn| {
+                conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                    for (jid, name, unread, timestamp, complete, pinned) in chats {
+                        if complete {
+                            crate::chat_sync_policy::mark_complete(
+                                conn,
+                                account,
+                                &jid,
+                                "server_complete",
+                            )?;
+                        }
+                        if let Some((pinned, aliases)) = pinned {
+                            crate::chat::store_chat_action(
+                                conn,
+                                account,
+                                aliases,
+                                crate::chat::ChatAction::Pin,
+                                pinned,
+                                0,
+                                0,
+                            )?;
+                        }
+                        upsert_chat(conn, account, &jid, &name, unread, timestamp)?;
+                    }
+                    Ok(())
+                })
+                .map_err(db_error)
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// The names people chose for themselves, as a history chunk lists them.
+    pub(crate) async fn store_history_contacts(&self, contacts: &[wa::Pushname]) -> Result<()> {
+        let account = self.account as i64;
+        let contacts = contacts
+            .iter()
+            .filter_map(|contact| Some((contact.id.clone()?, contact)))
+            .map(|(jid, contact)| {
+                let name = contact.pushname.clone().unwrap_or_default();
+                Ok((jid, name, serde_json::to_string(contact)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        if contacts.is_empty() {
+            return Ok(());
+        }
+        self.sql()
+            .run(move |conn| {
+                conn.transaction::<_, diesel::result::Error, _>(|conn| {
+                    for (jid, name, payload) in &contacts {
+                        upsert_contact(conn, account, jid, name, payload)?;
+                    }
+                    Ok(())
+                })
+                .map_err(db_error)
+            })
+            .await?;
         Ok(())
     }
 
@@ -606,15 +746,31 @@ impl Archive {
         let chat = identities.aliases_json(&chat);
         let sender = identities.aliases_json(&sender);
         let (usage_chat, usage_sender, usage_id) = (chat.clone(), sender.clone(), id.clone());
-        let row: Option<MediaRow> = self.sql().read(move |conn| {
-            diesel::sql_query("SELECT b.data AS data,COALESCE(u.accessed_at,0) AS accessed_at FROM brazap_media b LEFT JOIN brazap_media_usage u ON u.account=b.account AND u.chat=b.chat AND u.sender=b.sender AND u.id=b.id WHERE b.account=? AND b.chat IN (SELECT value FROM json_each(?)) AND b.sender IN (SELECT value FROM json_each(?)) AND b.id=? LIMIT 1")
+        let row = self.sql().read(move |conn| {
+            // Repeated saves below 32 MiB can leave the direct buffer resident.
+            // Keep Diesel's ordinary BLOB path there and for legacy oversized rows.
+            // The table isn't STRICT. For TEXT, length() counts characters up to NUL.
+            const DIRECT_READ_MIN: i64 = 32 * 1024 * 1024;
+            let row: Option<MediaRow> = diesel::sql_query("SELECT b.rowid AS rowid,
+                CASE WHEN typeof(b.data)='blob' THEN length(b.data) ELSE 0 END AS size,
+                CASE WHEN typeof(b.data)='blob' AND length(b.data) BETWEEN ? AND ? THEN NULL ELSE b.data END AS data,
+                COALESCE(u.accessed_at,0) AS accessed_at FROM brazap_media b LEFT JOIN brazap_media_usage u ON u.account=b.account AND u.chat=b.chat AND u.sender=b.sender AND u.id=b.id WHERE b.account=? AND b.chat IN (SELECT value FROM json_each(?)) AND b.sender IN (SELECT value FROM json_each(?)) AND b.id=? LIMIT 1")
+                .bind::<BigInt,_>(DIRECT_READ_MIN).bind::<BigInt,_>(crate::media_recovery::KEEP_LIMIT as i64)
                 .bind::<BigInt,_>(account).bind::<Text,_>(chat).bind::<Text,_>(sender)
-                .bind::<Text,_>(id).get_result(conn).optional().map_err(db_error)
+                .bind::<Text,_>(id).get_result(conn).optional().map_err(db_error)?;
+            let Some(row) = row else { return Ok(None) };
+            let data = match row.data {
+                Some(data) => data,
+                None => large_media_bytes(conn, row.rowid, row.size)?,
+            };
+            Ok(Some((data, row.accessed_at)))
         }).await?;
-        let Some(row) = row else { return Ok(None) };
+        let Some((data, accessed_at)) = row else {
+            return Ok(None);
+        };
         // Opening media restarts its retention clock; write at most once a day.
         let now = chrono::Utc::now().timestamp_millis();
-        if now - row.accessed_at >= crate::retention::TOUCH_INTERVAL_MS {
+        if now - accessed_at >= crate::retention::TOUCH_INTERVAL_MS {
             self.sql().run(move |conn| {
                 diesel::sql_query("UPDATE brazap_media_usage SET accessed_at=? WHERE account=? AND chat IN (SELECT value FROM json_each(?)) AND sender IN (SELECT value FROM json_each(?)) AND id=?")
                     .bind::<BigInt,_>(now).bind::<BigInt,_>(account).bind::<Text,_>(usage_chat)
@@ -622,7 +778,7 @@ impl Archive {
                 Ok(())
             }).await?;
         }
-        Ok(Some(row.data))
+        Ok(Some(data))
     }
 
     pub async fn raw_message(
@@ -692,6 +848,38 @@ impl Archive {
         }).await?;
         Ok(())
     }
+}
+
+fn upsert_chat(
+    conn: &mut diesel::SqliteConnection,
+    account: i64,
+    jid: &str,
+    name: &str,
+    unread: i64,
+    timestamp: i64,
+) -> diesel::QueryResult<usize> {
+    diesel::sql_query("INSERT INTO brazap_chats(account,jid,name,preview,updated_at,unread) VALUES(?,?,?,'',?,?) ON CONFLICT(account,jid) DO UPDATE SET name=CASE WHEN excluded.name!='' THEN excluded.name ELSE brazap_chats.name END,updated_at=MAX(brazap_chats.updated_at,excluded.updated_at)")
+        .bind::<BigInt, _>(account)
+        .bind::<Text, _>(jid)
+        .bind::<Text, _>(name)
+        .bind::<BigInt, _>(timestamp)
+        .bind::<BigInt, _>(unread)
+        .execute(conn)
+}
+
+fn upsert_contact(
+    conn: &mut diesel::SqliteConnection,
+    account: i64,
+    jid: &str,
+    name: &str,
+    payload: &str,
+) -> diesel::QueryResult<usize> {
+    diesel::sql_query("INSERT INTO brazap_contacts(account,jid,name,payload) VALUES(?,?,?,?) ON CONFLICT(account,jid) DO UPDATE SET name=excluded.name,payload=excluded.payload")
+        .bind::<BigInt, _>(account)
+        .bind::<Text, _>(jid)
+        .bind::<Text, _>(name)
+        .bind::<Text, _>(payload)
+        .execute(conn)
 }
 
 pub(crate) fn meaningful_name(jid: &str, name: &str) -> bool {

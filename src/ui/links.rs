@@ -23,6 +23,16 @@ pub(super) fn expand_mentions(
     text: &str,
     mentions: &[crate::model::Mention],
 ) -> (String, Vec<(std::ops::Range<usize>, usize)>) {
+    if mentions.is_empty() || !text.contains('@') {
+        return (text.to_owned(), Vec::new());
+    }
+    let tokens: &[String] = match mentions {
+        [only] => &[only.token()],
+        _ => &mentions
+            .iter()
+            .map(crate::model::Mention::token)
+            .collect::<Vec<_>>(),
+    };
     let mut out = String::with_capacity(text.len());
     let mut tags = Vec::new();
     let mut rest = text;
@@ -30,14 +40,12 @@ pub(super) fn expand_mentions(
         out.push_str(&rest[..at]);
         rest = &rest[at..];
         // Longest tag first so `@1234` never swallows part of `@12345`.
-        let found = mentions
+        let found = tokens
             .iter()
             .enumerate()
-            .filter_map(|(index, m)| {
-                let token = m.token();
-                let tail = rest.get(token.len()..)?;
-                (rest.starts_with(&token) && !tail.starts_with(|c: char| c.is_alphanumeric()))
-                    .then_some((index, token.len()))
+            .filter_map(|(index, token)| {
+                let tail = rest.strip_prefix(token.as_str())?;
+                (!tail.starts_with(|c: char| c.is_alphanumeric())).then_some((index, token.len()))
             })
             .max_by_key(|(_, len)| *len);
         let Some((index, len)) = found else {
