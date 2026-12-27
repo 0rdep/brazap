@@ -1,6 +1,8 @@
 //! One player per open viewer. Originals stay in SQLite; the temporary playback
 //! file belongs to the player and is removed when its decoder closes.
 
+#[cfg(target_os = "linux")]
+mod linux;
 mod voice;
 #[cfg(target_os = "windows")]
 mod windows;
@@ -24,6 +26,8 @@ pub(crate) struct Status {
     pub dimensions: Option<[u32; 2]>,
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use linux::Player;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::Player;
 
@@ -79,13 +83,13 @@ pub(crate) async fn loaded_video_poster(
     .await?
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 pub(crate) struct Player {
     clip: rune::Player,
     _file: Arc<tempfile::TempPath>,
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 impl Player {
     pub fn new(file: Arc<tempfile::TempPath>, waker: rune::Waker) -> Self {
         let clip = rune::Player::file(file.as_ref());

@@ -1116,7 +1116,7 @@ fn clock(seconds: f64) -> String {
     }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn volume_control(volume: f64, muted: bool) -> El {
     let amount = if muted { 0.0 } else { volume as f32 };
     el().key("video-volume")
@@ -1150,7 +1150,7 @@ fn volume_control(volume: f64, muted: bool) -> El {
                 .child(el().w_frac(amount).h(4.0).radius(2.0).fill(MINT)),
         )
 }
-#[cfg(not(target_os = "windows"))]
+#[cfg(not(any(target_os = "windows", target_os = "linux")))]
 fn volume_control(_: f64, _: bool) -> El {
     el()
 }

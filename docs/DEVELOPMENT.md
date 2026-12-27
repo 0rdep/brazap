@@ -115,6 +115,11 @@ The library manages authentication, encryption/session state and its protocol
 schema. Application-owned tables hold chat history, identities, attachments and
 preferences. Original media lives in SQLite BLOBs; playback may use temporary files.
 
+Playback uses Media Foundation on Windows and AVFoundation (through Rune) on macOS.
+On Linux `src/playback/linux.rs` decodes in the app and needs no codec packages:
+MP3, AAC, Opus, Vorbis, FLAC and WAV sound, and H.264 video in MP4. HEVC and VP9
+videos are reported as not playable there.
+
 ## Validation
 
 ```sh

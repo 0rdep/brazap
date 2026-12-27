@@ -28,11 +28,14 @@ pub(crate) fn prepare(original: tempfile::TempPath) -> Result<tempfile::TempPath
             &MetadataOptions::default(),
         )?
         .format;
-    let track = demux
+    let Some(track) = demux
         .tracks()
         .iter()
         .find(|t| t.codec_params.codec == CODEC_TYPE_OPUS)
-        .context("This voice message has no Opus track")?;
+    else {
+        // Other sound in the same containers, such as Vorbis music, is left to the player.
+        return Ok(original);
+    };
     let id = track.id;
     let head = track
         .codec_params

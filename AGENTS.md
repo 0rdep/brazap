@@ -93,6 +93,14 @@ server is opt-in: disabled by default (Settings → MCP or `BRAZAP_MCP=1`).
 - The desktop UI and MCP server must read and write through the same service and
   SQLite-backed data layer so their view of chats and messages stays consistent.
 
+## Media playback
+
+- Windows plays through Media Foundation and macOS through Rune's `Player`. Rune has no
+  Linux player, so `src/playback/linux.rs` decodes in the app (Symphonia, OpenH264, cpal).
+  Keep the three `Player` types interchangeable for the UI.
+- On Linux the sound heard is the clock for pictures. Speed changes keep the pitch.
+  Paused players must not hold an audio device or a running loop.
+
 ## Voice transcription
 
 - Transcribe voice messages locally with transcribe.cpp (`src/transcription.rs`,

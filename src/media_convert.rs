@@ -94,17 +94,21 @@ fn decoded_video_frames(
     Ok(())
 }
 
-struct H264Track {
-    id: u32,
+pub(crate) struct H264Track {
+    pub(crate) id: u32,
     samples: u32,
     timescale: u32,
     length_size: usize,
     header: Vec<u8>,
-    rotation: u16,
+    /// Clockwise degrees to turn decoded frames upright.
+    pub(crate) rotation: u16,
 }
 
 impl H264Track {
-    fn open<R: Read + Seek>(source: R, length: u64) -> Result<(mp4::Mp4Reader<R>, Self)> {
+    pub(crate) fn open<R: Read + Seek>(
+        source: R,
+        length: u64,
+    ) -> Result<(mp4::Mp4Reader<R>, Self)> {
         let reader =
             mp4::Mp4Reader::read_header(source, length).context("This video could not be read")?;
         let (&id, track) = reader
@@ -149,7 +153,12 @@ impl H264Track {
         Ok((reader, video))
     }
 
-    fn write_packet(&self, mut sample: &[u8], first: bool, packet: &mut Vec<u8>) -> Result<()> {
+    pub(crate) fn write_packet(
+        &self,
+        mut sample: &[u8],
+        first: bool,
+        packet: &mut Vec<u8>,
+    ) -> Result<()> {
         packet.clear();
         if first {
             packet.extend_from_slice(&self.header);
@@ -195,7 +204,7 @@ impl H264Track {
     }
 }
 
-fn h264_decoder() -> Result<openh264::decoder::Decoder> {
+pub(crate) fn h264_decoder() -> Result<openh264::decoder::Decoder> {
     Ok(openh264::decoder::Decoder::with_api_config(
         openh264::OpenH264API::from_source(),
         openh264::decoder::DecoderConfig::new()
@@ -681,18 +690,18 @@ fn read_video_sound(mp4: &[u8]) -> Result<(Vec<f32>, u32)> {
     })
 }
 
-fn read_mp4_aac(mp4: &[u8]) -> Result<(Vec<f32>, u32)> {
+/// An MP4's first AAC track and how to decode it.
+pub(crate) fn aac_track<R: Read + Seek>(
+    reader: &mp4::Mp4Reader<R>,
+) -> Result<(u32, CodecParameters)> {
     use mp4::AudioObjectType::{AacLowComplexity, ParametricStereo, SpectralBandReplication};
 
-    let mut reader = mp4::Mp4Reader::read_header(Cursor::new(mp4), mp4.len() as u64)
-        .context("This video could not be read")?;
     let (id, track) = reader
         .tracks()
         .iter()
         .filter(|(_, track)| matches!(track.media_type(), Ok(mp4::MediaType::AAC)))
         .min_by_key(|(id, _)| *id)
         .context("This video has no sound")?;
-    let id = *id;
     let config = track
         .trak
         .mdia
@@ -726,7 +735,14 @@ fn read_mp4_aac(mp4: &[u8]) -> Result<(Vec<f32>, u32)> {
         .for_codec(CODEC_TYPE_AAC)
         .with_sample_rate(rate)
         .with_channel_layout(layout);
-    let mut samples = 1..=track.sample_count();
+    Ok((*id, params))
+}
+
+fn read_mp4_aac(mp4: &[u8]) -> Result<(Vec<f32>, u32)> {
+    let mut reader = mp4::Mp4Reader::read_header(Cursor::new(mp4), mp4.len() as u64)
+        .context("This video could not be read")?;
+    let (id, params) = aac_track(&reader)?;
+    let mut samples = 1..=reader.sample_count(id)?;
     decode_sticker_audio(&params, || {
         let Some(index) = samples.next() else {
             return Ok(None);
