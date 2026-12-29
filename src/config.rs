@@ -151,6 +151,40 @@ impl Config {
     pub fn cache_dir(&self) -> PathBuf {
         self.data_dir.join("cache")
     }
+
+    /// Keeps temporary files, such as decoded audio and videos being played, on
+    /// disk beside the profile. `/tmp` is often a small in-memory filesystem with
+    /// a per-user quota shared with every other app. An explicit `TMPDIR` wins.
+    ///
+    /// The caller must hold the profile's lease for `role`: whatever a previous
+    /// run left in that role's folder is deleted.
+    #[cfg(target_os = "linux")]
+    pub fn use_disk_temp(&self, role: &str) {
+        if std::env::var_os("TMPDIR").is_some_and(|dir| !dir.is_empty()) {
+            return;
+        }
+        let prepare = || -> Result<PathBuf> {
+            let dir = std::path::absolute(self.cache_dir())?
+                .join("temp")
+                .join(role);
+            match std::fs::remove_dir_all(&dir) {
+                Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(error.into());
+                }
+                _ => {}
+            }
+            std::fs::create_dir_all(&dir)?;
+            Ok(dir)
+        };
+        match prepare() {
+            Ok(dir) => {
+                let _ = tempfile::env::override_temp_dir(&dir);
+            }
+            Err(error) => {
+                log::warn!("Could not prepare the temporary folder; using the system's: {error:#}")
+            }
+        }
+    }
 }
 
 #[cfg(test)]

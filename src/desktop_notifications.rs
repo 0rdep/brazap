@@ -64,6 +64,18 @@ pub(crate) fn show(
     crate::windows_integration::notify(title, preview, chat, sound, call_id);
     #[cfg(not(windows))]
     rune_notify::permission(move |permission| {
+        // Minimal Linux desktops may run no notification server. The sound is ours, so
+        // it still plays; there is no server to play the system one.
+        #[cfg(target_os = "linux")]
+        if permission == rune_notify::Permission::Unavailable {
+            log::warn!("No notification server is running; playing only the sound");
+            let sound = sound.map(|tone| match tone {
+                Tone::System => Tone::Chime,
+                tone => tone,
+            });
+            let _ = deliver(sound, call_id, |_, _| Ok(()));
+            return;
+        }
         if !permission.is_allowed() {
             return;
         }

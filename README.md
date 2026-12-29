@@ -68,6 +68,9 @@ chmod +x ~/.local/bin/brazap
 ~/.local/bin/brazap &
 ```
 
+The AppImage adds its menu entry and icon to `~/.local/share` when it starts. It
+leaves a `brazap.desktop` you created yourself unchanged.
+
 Linux needs a graphical session and a Vulkan driver. To verify a download, compare
 its SHA-256 with the matching line in
 `https://github.com/0rdep/brazap/releases/latest/download/checksums.sha256`.

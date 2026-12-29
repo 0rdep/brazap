@@ -44,6 +44,10 @@ own API:
 - **Glyph masks when reopening on the CPU** (`rune`: `Host::open_on_cpu`).
   On Windows, glyph masks filled by a released GPU are queued again before
   the first CPU frame, so reopening from the tray has the text it needs.
+- **Late notification servers** (`rune-notify`: `linux.rs`). Upstream probes
+  D-Bus once and keeps a failure until the app restarts. Probe again on the next
+  notification, so a server started after Brazap (common on Hyprland and other
+  minimal desktops) is found. Removing a notification never probes.
 
 No reference checkout or unrecorded build-source edits are used.
 

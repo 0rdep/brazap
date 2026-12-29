@@ -219,7 +219,7 @@ impl Install {
 /// mounts the image at `APPDIR`; children inherit both, so the executable must also be
 /// inside that mount for the file to be this app's.
 #[cfg(target_os = "linux")]
-fn appimage() -> Option<PathBuf> {
+pub(crate) fn appimage() -> Option<PathBuf> {
     let image = PathBuf::from(std::env::var_os("APPIMAGE")?);
     let mount = PathBuf::from(std::env::var_os("APPDIR")?)
         .canonicalize()

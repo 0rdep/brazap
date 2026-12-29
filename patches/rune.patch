@@ -142,3 +142,76 @@ diff --git a/vendor/winit/src/platform_impl/linux/x11/event_processor.rs b/vendo
              || atom == atoms[_XSETTINGS_SETTINGS]
          {
              self.process_dpi_change(&mut callback);
+diff --git a/crates/rune-notify/src/linux.rs b/crates/rune-notify/src/linux.rs
+index 40d15e6..1b7ce3d 100644
+--- a/crates/rune-notify/src/linux.rs
++++ b/crates/rune-notify/src/linux.rs
+@@ -16,7 +16,7 @@ use async_channel::{Receiver, Sender, unbounded};
+ use futures_lite::{FutureExt, StreamExt};
+ use std::borrow::Cow;
+ use std::collections::HashMap;
+-use std::sync::{Arc, Mutex, OnceLock, mpsc};
++use std::sync::{Arc, Mutex, TryLockError, mpsc};
+ use std::time::Duration;
+ use zbus::proxy::SignalStream;
+ use zbus::zvariant::{OwnedValue, Value};
+@@ -51,10 +51,27 @@ enum Command {
+     Remove(Vec<String>),
+ }
+ 
+-static BACKEND: OnceLock<Option<Sender<Command>>> = OnceLock::new();
++/// The live worker. A failed or lost connection isn't kept, so a notification server that starts
++/// after the app is found by the next `permission` or `post`.
++static BACKEND: Mutex<Option<Sender<Command>>> = Mutex::new(None);
+ 
+-fn backend() -> Option<&'static Sender<Command>> {
+-    BACKEND.get_or_init(start).as_ref()
++/// The worker that is already running, without waiting for a probe in progress.
++fn running() -> Option<Sender<Command>> {
++    let backend = match BACKEND.try_lock() {
++        Ok(backend) => backend,
++        Err(TryLockError::Poisoned(e)) => e.into_inner(),
++        Err(TryLockError::WouldBlock) => return None,
++    };
++    backend.clone().filter(|commands| !commands.is_closed())
++}
++
++/// The running worker, or a new one; blocks while it probes.
++fn backend() -> Option<Sender<Command>> {
++    let mut backend = BACKEND.lock().unwrap_or_else(|e| e.into_inner());
++    if !backend_available(backend.as_ref()) {
++        *backend = start();
++    }
++    backend.clone()
+ }
+ 
+ /// Starts the worker and waits for it to reach a backend, or not.
+@@ -80,14 +97,14 @@ fn backend_available(backend: Option<&Sender<Command>>) -> bool {
+ 
+ /// The worker drops its end when the connection is gone, which closes the channel.
+ pub(crate) fn available() -> bool {
+-    backend_available(backend())
++    backend().is_some()
+ }
+ 
+ /// Reports notification permission without blocking the calling thread: if the D-Bus backend has
+-/// already been probed, answers immediately; otherwise probes on a background thread.
++/// already connected, answers immediately; otherwise probes on a background thread.
+ pub(crate) fn permission(cb: impl FnOnce(Permission) + Send + 'static) {
+-    if let Some(cached) = BACKEND.get() {
+-        cb(permission_for_available(backend_available(cached.as_ref())));
++    if running().is_some() {
++        cb(Permission::Allowed);
+         return;
+     }
+     let slot = Arc::new(Mutex::new(Some(cb)));
+@@ -118,7 +135,8 @@ pub(crate) fn post(n: &Notification) -> bool {
+ }
+ 
+ pub(crate) fn remove(ids: &[&str]) {
+-    if let Some(commands) = backend() {
++    // Without a worker nothing of ours is shown.
++    if let Some(commands) = running() {
+         commands.try_send(Command::Remove(ids.iter().map(|id| (*id).to_owned()).collect())).ok();
+     }
+ }

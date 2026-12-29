@@ -241,7 +241,13 @@ fn run() -> Result<()> {
             .enable_all()
             .build()?;
         return runtime.block_on(async {
+            #[cfg(target_os = "linux")]
+            let profile = config.clone();
             let instance = brazap::ipc::start_or_connect(config).await?;
+            #[cfg(target_os = "linux")]
+            if instance.owned.is_some() {
+                profile.use_disk_temp("service");
+            }
             if let Some(port)=sync_port{
                 brazap::ipc::listen(instance.owned.clone().context("Missing server")?,instance.remote.clone(),port).await?;
                 eprintln!("Brazap sync proxy target: 127.0.0.1:{port}/v1/sync");
@@ -316,6 +322,8 @@ fn run() -> Result<()> {
             }
             return Ok(());
         }
+        #[cfg(target_os = "linux")]
+        config.use_disk_temp("desktop");
         if let Some(_service_lease) = brazap::ipc::idle_service_lease(&config)? {
             match brazap::updates::install_pending(&config) {
                 Ok(true) => return Ok(()),
@@ -327,7 +335,12 @@ fn run() -> Result<()> {
         }
         // Wayland matches windows to packaging/linux/brazap.desktop by this ID.
         #[cfg(target_os = "linux")]
-        rune::set_app_id("brazap");
+        {
+            rune::set_app_id("brazap");
+            if !config.demo {
+                brazap::linux_integration::install_launcher();
+            }
+        }
         #[cfg(target_os = "windows")]
         brazap::logging::capture_stderr();
         brazap::ui::run(config, initial_chat)

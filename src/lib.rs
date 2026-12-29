@@ -23,6 +23,8 @@ pub(crate) mod identity;
 pub(crate) mod identity_cache;
 pub mod ipc;
 pub(crate) mod links;
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+pub mod linux_integration;
 pub mod logging;
 pub mod mcp;
 pub(crate) mod mcp_events;
