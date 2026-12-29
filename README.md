@@ -154,7 +154,7 @@ Your session is restored on the next launch. The app supports a single desktop w
 
 With the system tray active, closing the window keeps Brazap running. On macOS, click the menu bar icon and choose **Open Brazap** or **Quit Brazap**. On Windows and Linux, click the tray icon to reopen or use its menu to quit. Linux needs a StatusNotifier host to display the icon. If the desktop hides it, launch Brazap again to restore the window.
 
-The Windows setup, the macOS app and the AppImage update themselves (see **Updates** above). The `.deb` is updated by installing the newer package; Brazap shows when one is available and links to its release. Standalone executables (`brazap-windows-x86_64.exe`, `brazap-linux-x86_64`, `brazap-macos-aarch64`) are still published for existing installations and scripted setups.
+The Windows setup, the macOS app and the AppImage update themselves (see **Updates** above). The `.deb` (from v0.1.39-dev.3) downloads updates too, but installing one asks for your password, in a system dialog or, without a polkit agent, in a terminal. Update older `.deb` installs once by installing the newer package. Standalone executables (`brazap-windows-x86_64.exe`, `brazap-linux-x86_64`, `brazap-macos-aarch64`) are still published for existing installations and scripted setups.
 
 This is an early desktop release. Windows and Linux downloads are unsigned; `checksums.sha256` lists the SHA-256 digest of every download. Voice/video playback and OS integration vary by platform. One-to-one voice and video calls are supported; see [calling details](docs/CALLING.md).
 

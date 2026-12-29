@@ -4,7 +4,7 @@
 #   scripts/package-linux <brazap-binary> <output-dir>
 #
 # Produces, in <output-dir>:
-#   brazap-linux-x86_64.deb       Debian/Ubuntu package (/usr/bin/brazap, menu entry, icons).
+#   brazap-linux-x86_64.deb       Debian/Ubuntu package (/usr/bin/brazap, menu entry, icons, update helper).
 #   brazap-linux-x86_64.AppImage  Portable single file; the in-app updater replaces it.
 #
 # Needs python3, objdump and dpkg-deb. appimagetool and its static runtime are
@@ -45,6 +45,9 @@ python3 "$root/packaging/icons.py" linux "$work/icons" >/dev/null
 # the Vulkan loader, xkbcommon and the Wayland or X11 client libraries when it starts.
 deb="$work/deb"
 layout "$deb/usr"
+install -D -m 755 "$root/packaging/linux/install-update" "$deb/usr/lib/brazap/install-update"
+install -D -m 644 "$root/packaging/linux/io.github.0rdep.brazap.policy" \
+    "$deb/usr/share/polkit-1/actions/io.github.0rdep.brazap.policy"
 install -D -m 644 "$root/LICENSE" "$deb/usr/share/doc/brazap/copyright"
 install -D -m 644 "$root/THIRD_PARTY_NOTICES.md" "$deb/usr/share/doc/brazap/THIRD_PARTY_NOTICES.md"
 depends=()

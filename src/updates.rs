@@ -1,5 +1,6 @@
 #[cfg(feature = "desktop")]
 pub(crate) mod desktop;
+mod package;
 mod server;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -176,7 +177,9 @@ enum Install {
     /// A Linux AppImage file, replaced in place.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     AppImage(PathBuf),
-    /// A system package, or a location Brazap cannot write (such as an app that macOS
+    /// The Debian package, replaced by a root helper after a password prompt.
+    Package,
+    /// Another system package, or a location Brazap cannot write (such as an app that macOS
     /// runs from a read-only translocated copy). The user installs updates.
     External,
 }
@@ -202,8 +205,11 @@ impl Install {
                 Self::External
             };
         }
-        // Distribution packages (the .deb installs /usr/bin/brazap) belong to the
-        // package manager, even when Brazap runs with permission to write there.
+        if package::installed() {
+            return Self::Package;
+        }
+        // Anything else there belongs to the package manager, even when Brazap runs
+        // with permission to write to it.
         if cfg!(target_os = "linux") && exe.starts_with("/usr") && !exe.starts_with("/usr/local") {
             return Self::External;
         }
@@ -308,6 +314,7 @@ fn asset_name(install: &Install) -> Option<String> {
         Install::Executable(_) => format!("brazap-{platform}"),
         Install::Bundle(_) => format!("brazap-{platform}.app.zip"),
         Install::AppImage(_) => format!("brazap-{platform}.AppImage"),
+        Install::Package => format!("brazap-{platform}.deb"),
         Install::External => return None,
     })
 }
@@ -746,15 +753,47 @@ impl Service {
     }
 }
 
+/// Whether installing an update asks for a password first, which blocks [`install`]
+/// until the user answers.
+#[cfg(feature = "desktop")]
+pub(crate) fn asks_password() -> bool {
+    package::installed()
+}
+
+/// What [`install`] did with the staged update.
+#[derive(Debug, PartialEq)]
+pub enum Installing {
+    /// This app must exit; the new version opens when it does.
+    Restarting,
+    /// The user closed the password prompt.
+    Dismissed,
+    /// Brazap could not ask for a password. The user can run this command.
+    Command(String),
+}
+
 /// Stage a separate process to replace the installation only after this UI exits.
-pub fn install(config: &Config, channel: UpdateChannel, expected: Option<&str>) -> Result<()> {
+/// `prompt` explains the password when a terminal has to ask for it.
+pub fn install(
+    config: &Config,
+    channel: UpdateChannel,
+    expected: Option<&str>,
+    prompt: &str,
+) -> Result<Installing> {
     let install = Install::detect();
     let staged = staged(config, &install, channel)?;
     ensure!(
         expected.is_none_or(|version| version == staged.version),
         "Desktop update changed"
     );
-    install_staged(config, staged, install)
+    if matches!(install, Install::Package) {
+        match package::install(&staged.path, &staged.sha256, prompt)? {
+            package::Outcome::Installed => {}
+            package::Outcome::Dismissed => return Ok(Installing::Dismissed),
+            package::Outcome::Command(command) => return Ok(Installing::Command(command)),
+        }
+    }
+    install_staged(config, staged, install)?;
+    Ok(Installing::Restarting)
 }
 
 #[cfg(feature = "desktop")]
@@ -829,6 +868,10 @@ pub fn install_pending(config: &Config) -> Result<bool> {
             })?
     };
     let install = Install::detect();
+    if matches!(install, Install::Package) {
+        // Never greet the user with a password prompt. The sidebar offers the update.
+        return Ok(false);
+    }
     let Ok(staged) = staged(config, &install, channel) else {
         return Ok(false);
     };
@@ -936,6 +979,10 @@ fn install_staged(config: &Config, staged: Staged, install: Install) -> Result<(
                     bundle = q(&bundle),
                     data = data_arg
                 )
+            }
+            // The new package is already in place.
+            Install::Package => {
+                format!("{wait}; exec {} {data_arg}", q(Path::new(package::BINARY)))
             }
             Install::External => anyhow::bail!("This installation is updated outside Brazap"),
         };

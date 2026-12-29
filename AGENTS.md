@@ -207,6 +207,7 @@ server is opt-in: disabled by default (Settings → MCP or `BRAZAP_MCP=1`).
   when the sidebar is compact. Do not put the update flow in Settings.
 - Apply a verified staged update before the next fresh desktop launch, or when
   the user presses the restart button. Never interrupt a running app silently.
+  The `.deb` needs a password, so it only updates from the button, never at launch.
 
 ## Localization
 

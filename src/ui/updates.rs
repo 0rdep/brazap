@@ -139,6 +139,7 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
             update.manual && !ready
         };
     let downloading = s.updating_server.is_some()
+        || s.installing_update
         || waiting_for_server
         || waiting_for_desktop
         || (!install_server
@@ -161,10 +162,14 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
     };
     let status = locale::tr(if s.updating_server.is_some() {
         "Restarting server…"
+    } else if s.installing_update {
+        "Installing update…"
     } else if downloading {
         "Downloading update…"
     } else if both {
         "Desktop and server"
+    } else if server_only && local.is_some_and(|u| u.manual) {
+        "Updates only the server"
     } else if server_only || local.is_none() {
         "Server update"
     } else {
@@ -207,13 +212,26 @@ pub(super) fn footer(s: &State, reduced_motion: bool) -> Option<El> {
         .role("button")
         .press_on_return()
         .label(locale::tr(action))
-        .help(if both {
+        .help(if both && crate::updates::asks_password() {
+            locale::tr(
+                "After the server restarts, your system will ask for your password to update this device’s app.",
+            )
+        } else if both {
             locale::tr(
                 "Brazap will restart this device’s app after it reconnects to the updated server.",
+            )
+        } else if server_only && local.is_some_and(|u| u.manual) {
+            locale::tr(
+                "The server will restart. This device’s app must be updated separately.",
             )
         } else if install_server {
             locale::tr(
                 "The server will restart. Other devices will reconnect and offer the update.",
+            )
+        } else if ready && crate::updates::asks_password() {
+            locale::format(
+                "Your system will ask for your password to install Brazap {version}.",
+                &[("version", update.latest.clone().unwrap_or_default())],
             )
         } else if ready {
             locale::format(
@@ -299,8 +317,50 @@ fn install(
     channel: crate::updates::UpdateChannel,
     expected: Option<&str>,
 ) {
-    match crate::updates::install(&s.config, channel, expected) {
-        Ok(()) => tx.quit(),
+    if !crate::updates::asks_password() {
+        let result = crate::updates::install(&s.config, channel, expected, "");
+        finish_install(s, tx, result);
+        return;
+    }
+    if s.installing_update {
+        return;
+    }
+    let Some(app) = s.wake.lock().ok().and_then(|wake| wake.app.clone()) else {
+        return;
+    };
+    // The password prompt can stay open for minutes. Its own thread keeps the app usable,
+    // and quitting meanwhile does not wait for it.
+    let config = s.config.clone();
+    let expected = expected.map(str::to_owned);
+    let prompt = locale::tr("Enter your password to update Brazap.");
+    let started = std::thread::Builder::new()
+        .name("package update".into())
+        .spawn(move || {
+            let result = crate::updates::install(&config, channel, expected.as_deref(), &prompt);
+            app.update_if(move |s, tx| {
+                s.installing_update = false;
+                finish_install(s, tx, result);
+                true
+            });
+        });
+    match started {
+        Ok(_) => s.installing_update = true,
+        Err(error) => finish_install(s, tx, Err(error.into())),
+    }
+}
+
+fn finish_install(s: &mut State, tx: &mut Tx, result: anyhow::Result<crate::updates::Installing>) {
+    use crate::updates::Installing;
+    match result {
+        Ok(Installing::Restarting) => tx.quit(),
+        Ok(Installing::Dismissed) => {}
+        Ok(Installing::Command(command)) => {
+            tx.copy_rich(rune::ClipboardContent::new(command));
+            s.error = Some(
+                "Could not ask for your password. The install command was copied. Paste it into a terminal."
+                    .into(),
+            );
+        }
         Err(error) => {
             log::warn!("Could not install update: {error:#}");
             s.error = Some("Could not install the update. Try again.".into());

@@ -246,6 +246,8 @@ pub(super) struct State {
     preferences: preferences::Panel,
     desktop_update: Option<crate::updates::UpdateState>,
     updating_server: Option<updates::Pending>,
+    /// Waiting for a password, or for the system to install the package.
+    installing_update: bool,
     mcp: mcp::Panel,
     picker: picker::Panel,
     contact: Option<Message>,
@@ -497,6 +499,7 @@ pub fn run(config: Config, initial_chat: Option<String>) -> Result<()> {
         preferences: Default::default(),
         desktop_update: None,
         updating_server: None,
+        installing_update: false,
         mcp: Default::default(),
         picker: Default::default(),
         contact: None,

@@ -166,7 +166,7 @@ Keep these names aligned with `src/updates.rs`:
 | Target | For new installs | Updates an installed copy |
 | --- | --- | --- |
 | `x86_64-pc-windows-msvc` | `brazap-windows-x86_64-setup.exe` | `brazap-windows-x86_64.exe` (installer copy and standalone) |
-| `x86_64-unknown-linux-gnu` | `brazap-linux-x86_64.deb`, `brazap-linux-x86_64.AppImage` | `brazap-linux-x86_64.AppImage` (AppImage), `brazap-linux-x86_64` (standalone) |
+| `x86_64-unknown-linux-gnu` | `brazap-linux-x86_64.deb`, `brazap-linux-x86_64.AppImage` | `brazap-linux-x86_64.deb` (Debian package), `brazap-linux-x86_64.AppImage` (AppImage), `brazap-linux-x86_64` (standalone) |
 | `aarch64-apple-darwin` | `brazap-macos-aarch64.dmg` | `brazap-macos-aarch64.app.zip` (app), `brazap-macos-aarch64` (standalone) |
 
 Releases up to v0.1.21 only know the standalone executable names, so keep
@@ -210,7 +210,13 @@ The app picks its download from how it is installed:
   restores the old bundle and discards the download.
 - **AppImage** (`APPIMAGE` set by the AppImage runtime): replaces the AppImage file.
 - **Standalone executable** on macOS or Linux: replaces the executable.
-- **Package-managed or read-only** (`/usr/bin/brazap` from the `.deb`, or any
+- **Debian package** (`/usr/bin/brazap` with `/usr/lib/brazap/install-update`):
+  downloads the `.deb`. After the click, `pkexec` runs that helper, which copies the
+  package, checks its SHA-256 and calls `apt-get`. Without a polkit agent Brazap opens
+  a terminal with `sudo`, and without a terminal it copies the command. The app stays
+  open until the package is installed. A staged package is never applied at launch,
+  which would greet the user with a password prompt.
+- **Package-managed or read-only** (another package's `/usr/bin/brazap`, or any
   directory the user cannot write, such as an app macOS runs from a translocated
   copy): nothing is downloaded. The sidebar shows **Download update**, which opens
   the release page.

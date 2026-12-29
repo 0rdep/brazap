@@ -1,0 +1,37 @@
+#!/bin/sh
+# Installs a downloaded Brazap package as root: install-update <package.deb> <sha256>
+#
+# The desktop app runs this through pkexec or sudo once the user confirms an update.
+# The download sits in a folder the user can write, so a private copy is checked and
+# installed instead of the original.
+set -eu
+umask 077
+if [ "$(id -u)" != 0 ] || [ "$#" != 2 ]; then
+    echo "Usage (as root): $0 <package.deb> <sha256>" >&2
+    exit 1
+fi
+# Closing the terminal or pressing Ctrl+C must not stop dpkg halfway.
+trap '' HUP INT
+
+work="$(mktemp -d /var/tmp/brazap-update.XXXXXX)"
+trap 'rm -rf "$work"' EXIT
+cp -- "$1" "$work/brazap.deb"
+if ! echo "$2  $work/brazap.deb" | sha256sum --check --status; then
+    echo "The downloaded package does not match its checksum." >&2
+    exit 1
+fi
+if [ "$(dpkg-deb --field "$work/brazap.deb" Package)" != brazap ]; then
+    echo "The downloaded package is not Brazap." >&2
+    exit 1
+fi
+# apt reads the verified file as its unprivileged user.
+chmod 755 "$work"
+chmod 644 "$work/brazap.deb"
+
+# apt writes to a file: the app that started this may exit before apt does.
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
+if ! apt-get -o DPkg::Lock::Timeout=60 install -y --no-remove "$work/brazap.deb" \
+    >"$work/log" 2>&1 </dev/null; then
+    tail -n 20 "$work/log" >&2
+    exit 1
+fi
